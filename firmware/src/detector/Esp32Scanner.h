@@ -33,6 +33,8 @@ private:
   static void onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type);
   static void onGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param);
   void setBleError(const char* what, int code);
+  bool openWifiDriver();
+  void closeWifiDriver();
   bool allocateQueue();
   void enqueue(uint8_t transport, int8_t rssi, uint8_t channel, const uint8_t* address, const uint8_t* data,
                size_t len);

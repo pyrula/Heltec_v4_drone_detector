@@ -4,6 +4,7 @@
 
 #include <BLEDevice.h>
 #include <WiFi.h>
+#include <esp_event.h>
 #include <esp_heap_caps.h>
 
 #include "RemoteId.h"
@@ -27,6 +28,11 @@ static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 6, 3, 4, 6, 5, 7, 6, 8, 9, 6, 1
 // WiFi needs the time, because it has 13 channels to visit.
 #define BLE_SCAN_INTERVAL 160
 #define BLE_SCAN_WINDOW   32
+
+// Receive buffers of the WiFi driver. The static ones (1.6 kB each, internal heap) take
+// frames straight from the radio; the count is the one Arduino uses.
+#define WIFI_STATIC_RX_BUFFERS  4
+#define WIFI_DYNAMIC_RX_BUFFERS 32
 
 #define WIFI_SUBTYPE_BEACON 8
 #define WIFI_FCS_LEN        4
@@ -134,6 +140,42 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
   }
 }
 
+// Starts the WiFi driver for listening only. Arduino's WiFi.mode() would also start the
+// IP stack, two network interfaces and its own event task: several kB of the internal
+// heap for things a receiver never uses. With no interface at all (WIFI_MODE_NULL) the
+// driver cannot connect, answer or probe; it can only be put into listen mode.
+bool Esp32Scanner::openWifiDriver() {
+  esp_err_t loop = esp_event_loop_create_default();   // the driver reports its state there
+  if (loop != ESP_OK && loop != ESP_ERR_INVALID_STATE) {   // INVALID_STATE: already exists
+    return false;
+  }
+
+  wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
+  config.static_rx_buf_num = WIFI_STATIC_RX_BUFFERS;
+  config.dynamic_rx_buf_num = WIFI_DYNAMIC_RX_BUFFERS;
+  config.static_tx_buf_num = 0;    // nothing is ever sent: transmit buffers on demand only
+  config.dynamic_tx_buf_num = 32;
+  config.tx_buf_type = 1;
+  config.cache_tx_buf_num = 4;
+  config.ampdu_rx_enable = 0;      // aggregation is for data links
+  config.ampdu_tx_enable = 0;
+  config.nvs_enable = 0;           // nothing to remember between starts
+  if (esp_wifi_init(&config) != ESP_OK) {
+    return false;
+  }
+  if (esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK || esp_wifi_set_mode(WIFI_MODE_NULL) != ESP_OK ||
+      esp_wifi_start() != ESP_OK) {
+    esp_wifi_deinit();
+    return false;
+  }
+  return true;
+}
+
+void Esp32Scanner::closeWifiDriver() {
+  esp_wifi_stop();
+  esp_wifi_deinit();
+}
+
 bool Esp32Scanner::startWifi() {
   if (_wifi_running) {
     return true;
@@ -147,7 +189,7 @@ bool Esp32Scanner::startWifi() {
     _wifi_error = "WiFi is used for the app connection";
     return false;
   }
-  if (!WiFi.mode(WIFI_STA)) {   // starts the radio; without begin() it never connects or probes
+  if (!openWifiDriver()) {
     _wifi_error = "WiFi radio did not start";
     return false;
   }
@@ -166,7 +208,7 @@ bool Esp32Scanner::startWifi() {
   esp_wifi_set_promiscuous_rx_cb(&Esp32Scanner::onWifiFrame);
 
   if (esp_wifi_set_promiscuous(true) != ESP_OK) {
-    WiFi.mode(WIFI_OFF);
+    closeWifiDriver();
     _wifi_error = "WiFi listen mode refused";
     return false;
   }
@@ -188,7 +230,7 @@ void Esp32Scanner::stopWifi() {
   _wifi_running = false;
   esp_wifi_set_promiscuous(false);
   esp_wifi_set_promiscuous_rx_cb(NULL);
-  WiFi.mode(WIFI_OFF);   // radio off, memory released
+  closeWifiDriver();   // radio off, memory released
 }
 
 void Esp32Scanner::loop(uint32_t now_millis) {
