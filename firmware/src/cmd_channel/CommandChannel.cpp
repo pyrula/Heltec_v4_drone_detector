@@ -139,16 +139,17 @@ void CommandChannel::loop(uint32_t now_millis) {
     reply.line("Busy: a command was dropped, send it again.");
   }
 
+  // modules first, so a command handled below sees their state as of this pass
+  for (int i = 0; i < _module_count; i++) {
+    _modules[i]->loop(*this, now_millis);
+  }
+
   if (_pending_count > 0) {   // one command per pass keeps the main loop responsive
     char line[MAX_COMMAND_LEN + 1];
     strcpy(line, _pending[_pending_head]);
     _pending_head = (_pending_head + 1) % MAX_PENDING_COMMANDS;
     _pending_count--;
     execute(line);
-  }
-
-  for (int i = 0; i < _module_count; i++) {
-    _modules[i]->loop(*this, now_millis);
   }
 }
 

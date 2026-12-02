@@ -15,6 +15,10 @@
 #include "CommandChannel.h"
 #include "SystemModule.h"
 
+#ifdef WITH_DETECTOR
+  #include "../detector/DetectorSetup.h"
+#endif
+
 #ifndef CMD_CHANNEL_NAME
   #define CMD_CHANNEL_NAME "NodeCmd"
 #endif
@@ -77,6 +81,9 @@ void MyMesh::setupCmdChannel() {
     createCmdChannel();
   }
   command_channel.addModule(&system_module);
+#ifdef WITH_DETECTOR
+  command_channel.addModule(setupDetectorModule());   // NULL (unsupported platform) is ignored
+#endif
 }
 
 void MyMesh::loopCmdChannel() {
