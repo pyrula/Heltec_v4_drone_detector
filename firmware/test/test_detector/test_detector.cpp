@@ -1,10 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <cstring>
+#include <deque>
 #include <string>
 #include <vector>
 
 #include "../../examples/companion_radio/cmd_channel/CommandChannel.h"
 #include "../../examples/companion_radio/detector/DetectorModule.h"
+#include "../test_remote_id/rid_test_vectors.h"
 
 using cmdch::CommandChannel;
 using det::DetectorModule;
@@ -38,6 +41,7 @@ public:
   int loops = 0;
   std::string ble_late_error;
   ScanCounters counters;
+  std::deque<det::Frame> frames;   // what the radio "received"
 
   bool startWifi() override {
     if (!wifi_can_start) {
@@ -63,6 +67,29 @@ public:
   }
   void loop(uint32_t) override { loops++; }
   void readCounters(ScanCounters& dest) const override { dest = counters; }
+  bool pollFrame(det::Frame& dest) override {
+    if (frames.empty()) {
+      return false;
+    }
+    dest = frames.front();
+    frames.pop_front();
+    return true;
+  }
+
+  template <size_t N>
+  void receive(uint8_t transport, const uint8_t (&data)[N], uint8_t last_address_byte = 0xDC, int8_t rssi = -61,
+               uint8_t channel = 6) {
+    det::Frame frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.transport = transport;
+    frame.rssi = rssi;
+    frame.channel = transport == det::TRANSPORT_WIFI ? channel : 0;
+    const uint8_t address[6] = { 0x02, 0x45, 0x6D, 0xFF, 0xDD, last_address_byte };
+    memcpy(frame.address, address, 6);
+    frame.len = N;
+    memcpy(frame.data, data, N);
+    frames.push_back(frame);
+  }
 };
 
 class FakeStore : public det::SettingsStore {
@@ -305,7 +332,8 @@ TEST(Detector, StatusShowsCountersAndRates) {
   EXPECT_EQ(rig.run("det"),
             "detect ON, autostart off, running 10s\n"
             "wifi: 1500 frames, 900 beacons, 300/s\n"
-            "ble: 250 adverts, 50/s");
+            "ble: 250 adverts, 50/s\n"
+            "rid: 0 decoded, 0 rejected");
   EXPECT_GT(rig.backend.loops, 0);
 }
 
@@ -348,7 +376,7 @@ TEST(Detector, CommandParsingIsForgiving) {
   EXPECT_EQ(rig.run("/det Autostart ON"), "Autostart on");
   EXPECT_EQ(rig.run("det autostart"), "Usage: det autostart on|off");
   EXPECT_EQ(rig.run("det autostart maybe"), "Usage: det autostart on|off");
-  EXPECT_EQ(rig.run("det frobnicate"), "Usage: det [on|off|ch] | det autostart|wifi|ble on|off");
+  EXPECT_EQ(rig.run("det frobnicate"), "Usage: det [on|off|rid|ch|selftest] | det autostart|wifi|ble on|off");
   EXPECT_EQ(rig.run("detect"), "Unknown command 'detect'. Send 'help'.");
 }
 
@@ -359,6 +387,173 @@ TEST(Detector, HelpListsTheCommands) {
   std::string help = rig.run("help");
   EXPECT_NE(help.find("det - detection state; det on|off"), std::string::npos);
   EXPECT_NE(help.find("det autostart on|off"), std::string::npos);
+}
+
+/* --------------------------- Remote ID through the detector --------------------------- */
+
+TEST(DetectorRemoteId, NothingHeardYet) {
+  FakeStore store;
+  Rig rig(store);
+  EXPECT_EQ(rig.run("det rid"), "No Remote ID heard yet");
+}
+
+TEST(DetectorRemoteId, BluetoothMessagesBuildUpOnePicture) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+
+  rig.backend.receive(det::TRANSPORT_BLE, rid_vectors::S1_BLE_LOCATION);
+  rig.advance(100);
+  EXPECT_EQ(rig.detector.decodedFrames(), 1u);
+  EXPECT_EQ(rig.run("det rid"),
+            "(identifier not heard yet)\n"
+            "via BLE, rssi -61, 0s ago\n"
+            "drone 52.22968,21.01223 height 85 m, 12.5 m/s, 215 deg");
+
+  rig.backend.receive(det::TRANSPORT_BLE, rid_vectors::S1_BLE_BASIC_SERIAL);
+  rig.backend.receive(det::TRANSPORT_BLE, rid_vectors::S1_BLE_SYSTEM);
+  rig.backend.receive(det::TRANSPORT_BLE, rid_vectors::S1_BLE_OPERATOR_ID);
+  rig.advance(100);
+  rig.advance(3000);
+  EXPECT_EQ(rig.detector.decodedFrames(), 4u);
+  EXPECT_EQ(rig.run("det rid"),
+            "TEST1234567890ABCDEF multirotor, airborne\n"
+            "via BLE, rssi -61, 3s ago\n"
+            "drone 52.22968,21.01223 height 85 m, 12.5 m/s, 215 deg\n"
+            "takeoff 52.23100,21.00500\n"
+            "operator POL1234567890ABC");
+}
+
+TEST(DetectorRemoteId, WifiBeaconAndNanCarryEverythingAtOnce) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+
+  rig.backend.receive(det::TRANSPORT_WIFI, rid_vectors::S1_WIFI_BEACON, 0xDC, -72, 11);
+  rig.advance(100);
+  EXPECT_EQ(rig.run("det rid"),
+            "TEST1234567890ABCDEF multirotor, airborne\n"
+            "via WiFi ch 11, rssi -72, 0s ago\n"
+            "drone 52.22968,21.01223 height 85 m, 12.5 m/s, 215 deg\n"
+            "takeoff 52.23100,21.00500\n"
+            "operator POL1234567890ABC");
+
+  rig.backend.receive(det::TRANSPORT_WIFI, rid_vectors::S1_WIFI_NAN);
+  rig.advance(100);
+  EXPECT_EQ(rig.detector.decodedFrames(), 2u);
+  EXPECT_NE(rig.run("det rid").find("via WiFi ch 6, rssi -61"), std::string::npos);
+}
+
+TEST(DetectorRemoteId, AnotherTransmitterStartsAFreshPicture) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+
+  rig.backend.receive(det::TRANSPORT_BLE, rid_vectors::S1_BLE_BASIC_SERIAL, 0x01);
+  rig.backend.receive(det::TRANSPORT_BLE, rid_vectors::S1_BLE_LOCATION, 0x02);   // a different address
+  rig.advance(100);
+
+  const det::LastSeen& last = rig.detector.lastSeen();
+  EXPECT_EQ(last.address[5], 0x02);
+  EXPECT_FALSE(last.has_id);          // the identifier belonged to the other transmitter
+  EXPECT_TRUE(last.has_location);
+}
+
+TEST(DetectorRemoteId, DamagedFramesAreCountedAndChangeNothing) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+
+  uint8_t damaged[sizeof(rid_vectors::S1_BLE_LOCATION)];
+  memcpy(damaged, rid_vectors::S1_BLE_LOCATION, sizeof(damaged));
+  int32_t impossible_latitude = 950000000;
+  memcpy(&damaged[6 + 5], &impossible_latitude, 4);   // 6 bytes of advertisement header, then the message
+  rig.backend.receive(det::TRANSPORT_BLE, damaged);
+  rig.advance(100);
+
+  EXPECT_EQ(rig.detector.decodedFrames(), 0u);
+  EXPECT_EQ(rig.detector.rejectedFrames(), 1u);
+  EXPECT_FALSE(rig.detector.lastSeen().valid);
+  EXPECT_NE(rig.run("det").find("rid: 0 decoded, 1 rejected"), std::string::npos);
+}
+
+TEST(DetectorRemoteId, StatusShowsCountsAndAgeOfTheLastFrame) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+  rig.backend.receive(det::TRANSPORT_WIFI, rid_vectors::S1_WIFI_BEACON);
+  rig.backend.counters.dropped_frames = 3;
+  rig.advance(100);
+  rig.advance(42000);
+
+  std::string status = rig.run("det");
+  EXPECT_NE(status.find("rid: 1 decoded, 0 rejected, last 42s ago"), std::string::npos);
+  EXPECT_NE(status.find("dropped: 3 frames"), std::string::npos);
+}
+
+TEST(DetectorRemoteId, ABurstIsWorkedOffOverSeveralPasses) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+  for (int i = 0; i < 3 * det::MAX_FRAMES_PER_PASS; i++) {
+    rig.backend.receive(det::TRANSPORT_BLE, rid_vectors::S1_BLE_LOCATION);
+  }
+
+  rig.advance(10);
+  EXPECT_EQ(rig.detector.decodedFrames(), (uint32_t)det::MAX_FRAMES_PER_PASS);   // the main loop stays responsive
+  rig.advance(10);
+  rig.advance(10);
+  EXPECT_EQ(rig.detector.decodedFrames(), (uint32_t)(3 * det::MAX_FRAMES_PER_PASS));
+  EXPECT_TRUE(rig.backend.frames.empty());
+}
+
+TEST(DetectorRemoteId, FramesAreNotFetchedWhileDetectionIsOff) {
+  FakeStore store;
+  Rig rig(store);
+  rig.backend.receive(det::TRANSPORT_BLE, rid_vectors::S1_BLE_LOCATION);
+  rig.advance(1000);
+  EXPECT_EQ(rig.detector.decodedFrames(), 0u);
+  EXPECT_EQ(rig.backend.frames.size(), 1u);
+}
+
+TEST(DetectorRemoteId, SelfTestPassesWithoutRadioAndLeavesNoTrace) {
+  FakeStore store;
+  Rig rig(store);
+
+  EXPECT_EQ(rig.run("det selftest"),
+            "selftest OK\n"
+            "ble ok, wifi beacon ok, wifi nan ok\n"
+            "damaged frame rejected");
+  EXPECT_FALSE(rig.detector.isRunning());
+  EXPECT_EQ(rig.detector.decodedFrames(), 0u);
+  EXPECT_EQ(rig.detector.rejectedFrames(), 0u);
+  EXPECT_EQ(rig.run("det rid"), "No Remote ID heard yet");
+
+  // with real data present, the self-test must not disturb it
+  rig.run("det on");
+  rig.backend.receive(det::TRANSPORT_WIFI, rid_vectors::S1_WIFI_BEACON, 0x77);
+  rig.advance(100);
+  std::string before = rig.run("det rid");
+  rig.run("det selftest");
+  EXPECT_EQ(rig.run("det rid"), before);
+  EXPECT_EQ(rig.detector.decodedFrames(), 1u);
+  EXPECT_EQ(rig.detector.lastSeen().address[5], 0x77);
+}
+
+TEST(DetectorFormat, Coordinates) {
+  char text[16];
+  det::formatCoordinate(522296756, text, sizeof(text));
+  EXPECT_STREQ(text, "52.22968");
+  det::formatCoordinate(-706482700, text, sizeof(text));
+  EXPECT_STREQ(text, "-70.64827");
+  det::formatCoordinate(50, text, sizeof(text));
+  EXPECT_STREQ(text, "0.00001");
+  det::formatCoordinate(-49, text, sizeof(text));
+  EXPECT_STREQ(text, "-0.00000");
+  det::formatCoordinate(1800000000, text, sizeof(text));
+  EXPECT_STREQ(text, "180.00000");
+  det::formatCoordinate(-2147483647 - 1, text, sizeof(text));   // must not overflow
+  EXPECT_STREQ(text, "-214.74836");
 }
 
 TEST(DetectorSettings, RoundTrip) {

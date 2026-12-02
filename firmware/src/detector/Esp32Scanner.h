@@ -12,8 +12,9 @@
 // Bluetooth advertisements. Receive only: no WiFi frame and no Bluetooth scan request
 // is ever sent.
 //
-// The WiFi and Bluetooth callbacks run in the radio tasks. They only count; anything
-// more goes through the main loop.
+// The WiFi and Bluetooth callbacks run in the radio tasks. They count, pick out the
+// frames that carry Remote ID and put those into a small queue; decoding is done by
+// the main loop, which fetches them with pollFrame().
 class Esp32Scanner : public det::ScanBackend {
 public:
   Esp32Scanner();
@@ -26,11 +27,15 @@ public:
   const char* bleError() const override { return _ble_error; }
   void loop(uint32_t now_millis) override;
   void readCounters(det::ScanCounters& dest) const override;
+  bool pollFrame(det::Frame& dest) override;
 
 private:
   static void onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type);
   static void onGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param);
   void setBleError(const char* what, int code);
+  bool allocateQueue();
+  void enqueue(uint8_t transport, int8_t rssi, uint8_t channel, const uint8_t* address, const uint8_t* data,
+               size_t len);
 
   static Esp32Scanner* _instance;
 
@@ -46,6 +51,13 @@ private:
   volatile uint32_t _wifi_beacons;
   volatile uint32_t _wifi_per_channel[det::WIFI_CHANNEL_COUNT];
   volatile uint32_t _ble_adverts;
+  volatile uint32_t _dropped_frames;
+
+  // ring buffer between the radio tasks (writers) and the main loop (reader)
+  det::Frame* _queue;
+  volatile uint8_t _queue_head;    // next frame to read
+  volatile uint8_t _queue_count;
+  portMUX_TYPE _queue_lock;
 };
 
 #endif

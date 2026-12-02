@@ -1,7 +1,10 @@
 #include "DetectorModule.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+#include "RemoteIdSamples.h"
 
 namespace det {
 
@@ -55,6 +58,14 @@ void formatDuration(uint32_t seconds, char* dest, size_t dest_size) {
   }
 }
 
+void formatCoordinate(int32_t value_e7, char* dest, size_t dest_size) {
+  bool negative = value_e7 < 0;
+  uint32_t magnitude = negative ? (uint32_t)(-(int64_t)value_e7) : (uint32_t)value_e7;
+  uint32_t rounded = (magnitude + 50) / 100;   // to 5 decimals
+  snprintf(dest, dest_size, "%s%u.%05u", negative ? "-" : "", (unsigned)(rounded / 100000),
+           (unsigned)(rounded % 100000));
+}
+
 static const char* onOff(bool value) {
   return value ? "on" : "off";
 }
@@ -104,7 +115,8 @@ static int parseOnOff(const char* word) {
 DetectorModule::DetectorModule(ScanBackend& backend, SettingsStore& store)
     : _backend(backend), _store(store), _running(false), _wifi_active(false), _ble_active(false),
       _now(0), _started_at(0), _first_loop_done(false), _autostart_pending(false), _autostart_at(0),
-      _rate_sample_at(0), _wifi_rate(0), _ble_rate(0) {
+      _rate_sample_at(0), _wifi_rate(0), _ble_rate(0), _rid_decoded(0), _rid_rejected(0) {
+  memset(&_last, 0, sizeof(_last));
 }
 
 void DetectorModule::begin() {
@@ -115,6 +127,8 @@ void DetectorModule::begin() {
 void DetectorModule::help(cmdch::Reply& reply) {
   reply.line("det - detection state; det on|off");
   reply.line("det autostart on|off - start after reboot");
+  reply.line("det rid - last Remote ID heard");
+  reply.line("det selftest - check the decoder");
 }
 
 const char* DetectorModule::saveNote() {
@@ -196,6 +210,17 @@ void DetectorModule::showStatus(cmdch::Reply& reply) {
   } else {
     reply.printf("ble: unavailable (%s)", _backend.bleError());
   }
+
+  if (_last.valid) {
+    char age[16];
+    formatDuration((_now - _last.seen_at) / 1000, age, sizeof(age));
+    reply.printf("rid: %u decoded, %u rejected, last %s ago", (unsigned)_rid_decoded, (unsigned)_rid_rejected, age);
+  } else {
+    reply.printf("rid: %u decoded, %u rejected", (unsigned)_rid_decoded, (unsigned)_rid_rejected);
+  }
+  if (counters.dropped_frames > 0) {
+    reply.printf("dropped: %u frames", (unsigned)counters.dropped_frames);
+  }
 }
 
 void DetectorModule::showChannels(cmdch::Reply& reply) {
@@ -214,6 +239,189 @@ void DetectorModule::showChannels(cmdch::Reply& reply) {
     used += snprintf(&text[used], sizeof(text) - used, " %d:%s", i + 1, count);
   }
   reply.line(text);
+}
+
+/* ----------------------------------- Remote ID ----------------------------------- */
+
+void DetectorModule::remember(const Frame& frame, const rid::Report& report) {
+  if (!_last.valid || memcmp(_last.address, frame.address, sizeof(_last.address)) != 0) {
+    memset(&_last, 0, sizeof(_last));   // another transmitter: start a fresh picture
+    memcpy(_last.address, frame.address, sizeof(_last.address));
+    _last.valid = true;
+  }
+  _last.transport = frame.transport;
+  _last.channel = frame.channel;
+  _last.rssi = frame.rssi;
+  _last.seen_at = _now;
+
+  const rid::BasicId* id = report.primaryId();
+  if (id != NULL) {
+    _last.has_id = true;
+    _last.id = *id;
+  }
+  if (report.present & rid::HAS_LOCATION) {
+    _last.has_location = true;
+    _last.location = report.location;
+  }
+  if (report.present & rid::HAS_SYSTEM) {
+    _last.has_system = true;
+    _last.system = report.system;
+  }
+  if (report.present & rid::HAS_OPERATOR_ID) {
+    _last.has_operator_id = true;
+    _last.operator_id = report.operator_id;
+  }
+}
+
+void DetectorModule::handleFrame(const Frame& frame) {
+  rid::Report report;
+  rid::Result result = frame.transport == TRANSPORT_BLE
+                           ? rid::decodeBleAdvertisement(frame.data, frame.len, report)
+                           : rid::decodeWifiFrame(frame.data, frame.len, report);
+  if (result == rid::MALFORMED) {
+    _rid_rejected++;
+  } else if (result == rid::DECODED) {
+    _rid_decoded++;
+    remember(frame, report);
+  }
+}
+
+void DetectorModule::showRemoteId(cmdch::Reply& reply) {
+  if (!_last.valid) {
+    reply.line("No Remote ID heard yet");
+    return;
+  }
+
+  if (_last.has_id) {
+    if (_last.has_location) {
+      reply.printf("%s %s, %s", _last.id.id, rid::uaTypeName(_last.id.ua_type), rid::statusName(_last.location.status));
+    } else {
+      reply.printf("%s %s", _last.id.id, rid::uaTypeName(_last.id.ua_type));
+    }
+  } else {
+    reply.line("(identifier not heard yet)");
+  }
+
+  char age[16];
+  formatDuration((_now - _last.seen_at) / 1000, age, sizeof(age));
+  if (_last.transport == TRANSPORT_BLE) {
+    reply.printf("via BLE, rssi %d, %s ago", (int)_last.rssi, age);
+  } else {
+    reply.printf("via WiFi ch %u, rssi %d, %s ago", (unsigned)_last.channel, (int)_last.rssi, age);
+  }
+
+  if (_last.has_location && _last.location.position_valid) {
+    const rid::Location& location = _last.location;
+    char lat[16];
+    char lon[16];
+    formatCoordinate(location.lat_e7, lat, sizeof(lat));
+    formatCoordinate(location.lon_e7, lon, sizeof(lon));
+
+    char text[120];
+    int used = snprintf(text, sizeof(text), "drone %s,%s", lat, lon);
+    if (location.height_valid) {
+      used += snprintf(&text[used], sizeof(text) - used, " height %ld m", lroundf(location.height_m));
+    } else if (location.alt_geo_valid) {
+      used += snprintf(&text[used], sizeof(text) - used, " alt %ld m", lroundf(location.alt_geo_m));
+    }
+    if (location.speed_valid) {
+      used += snprintf(&text[used], sizeof(text) - used, ", %.1f m/s", location.speed_mps);
+    }
+    if (location.direction_valid) {
+      snprintf(&text[used], sizeof(text) - used, ", %u deg", (unsigned)location.direction_deg);
+    }
+    reply.line(text);
+  } else if (_last.has_location) {
+    reply.line("drone position unknown");
+  }
+
+  if (_last.has_system && _last.system.operator_position_valid) {
+    char lat[16];
+    char lon[16];
+    formatCoordinate(_last.system.operator_lat_e7, lat, sizeof(lat));
+    formatCoordinate(_last.system.operator_lon_e7, lon, sizeof(lon));
+    const char* what = _last.system.operator_location_type == rid::OPERATOR_AT_TAKEOFF ? "takeoff" : "pilot";
+    reply.printf("%s %s,%s", what, lat, lon);
+  }
+  if (_last.has_operator_id) {
+    reply.printf("operator %s", _last.operator_id.id);
+  }
+}
+
+static void makeSampleFrame(Frame& frame, uint8_t transport, const uint8_t* data, size_t len) {
+  memset(&frame, 0, sizeof(frame));
+  frame.transport = transport;
+  frame.rssi = -50;
+  frame.channel = transport == TRANSPORT_WIFI ? 6 : 0;
+  memcpy(frame.address, rid_samples::TRANSMITTER_ADDRESS, sizeof(frame.address));
+  frame.len = (uint16_t)len;
+  memcpy(frame.data, data, len);
+}
+
+static bool sampleDroneSeen(const LastSeen& last, bool expect_operator) {
+  if (!last.valid || !last.has_id || strcmp(last.id.id, rid_samples::DRONE_ID) != 0) {
+    return false;
+  }
+  if (!last.has_location || !last.location.position_valid || last.location.lat_e7 != rid_samples::DRONE_LAT_E7 ||
+      last.location.lon_e7 != rid_samples::DRONE_LON_E7) {
+    return false;
+  }
+  if (expect_operator) {
+    return last.has_system && last.system.operator_position_valid &&
+           last.system.operator_lat_e7 == rid_samples::OPERATOR_LAT_E7 &&
+           last.system.operator_lon_e7 == rid_samples::OPERATOR_LON_E7;
+  }
+  return true;
+}
+
+// Runs the built-in sample frames through the same path as frames from the radio and
+// checks what comes out. Leaves the counters and the "last heard" record untouched.
+void DetectorModule::selfTest(cmdch::Reply& reply) {
+  LastSeen saved_last = _last;
+  uint32_t saved_decoded = _rid_decoded;
+  uint32_t saved_rejected = _rid_rejected;
+
+  // Bluetooth: identifier and position arrive in separate advertisements
+  _last.valid = false;
+  makeSampleFrame(_frame, TRANSPORT_BLE, rid_samples::BLE_BASIC_ID, sizeof(rid_samples::BLE_BASIC_ID));
+  handleFrame(_frame);
+  makeSampleFrame(_frame, TRANSPORT_BLE, rid_samples::BLE_LOCATION, sizeof(rid_samples::BLE_LOCATION));
+  handleFrame(_frame);
+  bool ble_ok = sampleDroneSeen(_last, false);
+
+  _last.valid = false;
+  makeSampleFrame(_frame, TRANSPORT_WIFI, rid_samples::WIFI_BEACON, sizeof(rid_samples::WIFI_BEACON));
+  handleFrame(_frame);
+  bool beacon_ok = sampleDroneSeen(_last, true);
+
+  _last.valid = false;
+  makeSampleFrame(_frame, TRANSPORT_WIFI, rid_samples::WIFI_NAN, sizeof(rid_samples::WIFI_NAN));
+  handleFrame(_frame);
+  bool nan_ok = sampleDroneSeen(_last, true);
+
+  // a beacon whose Remote ID pack states a wrong message size must be rejected
+  _last.valid = false;
+  uint32_t rejected_before = _rid_rejected;
+  makeSampleFrame(_frame, TRANSPORT_WIFI, rid_samples::WIFI_BEACON, sizeof(rid_samples::WIFI_BEACON));
+  for (size_t i = 36; i + 8 < _frame.len; i++) {
+    if (_frame.data[i] == 0xDD && _frame.data[i + 2] == 0xFA && _frame.data[i + 3] == 0x0B &&
+        _frame.data[i + 4] == 0xBC && _frame.data[i + 5] == 0x0D) {
+      _frame.data[i + 8] = 24;   // element header, OUI and type, counter, pack header: message size
+      break;
+    }
+  }
+  handleFrame(_frame);
+  bool reject_ok = _rid_rejected == rejected_before + 1 && !_last.valid;
+
+  _last = saved_last;
+  _rid_decoded = saved_decoded;
+  _rid_rejected = saved_rejected;
+
+  bool all_ok = ble_ok && beacon_ok && nan_ok && reject_ok;
+  reply.printf("selftest %s", all_ok ? "OK" : "FAILED");
+  reply.printf("ble %s, wifi beacon %s, wifi nan %s", ble_ok ? "ok" : "FAIL", beacon_ok ? "ok" : "FAIL",
+               nan_ok ? "ok" : "FAIL");
+  reply.printf("damaged frame %s", reject_ok ? "rejected" : "NOT rejected");
 }
 
 void DetectorModule::setRadio(bool is_wifi, bool enable, cmdch::Reply& reply) {
@@ -298,6 +506,16 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
     return true;
   }
 
+  if (strcmp(sub, "rid") == 0) {
+    showRemoteId(reply);
+    return true;
+  }
+
+  if (strcmp(sub, "selftest") == 0) {
+    selfTest(reply);
+    return true;
+  }
+
   bool is_autostart = strcmp(sub, "autostart") == 0;
   bool is_wifi = strcmp(sub, "wifi") == 0;
   bool is_ble = strcmp(sub, "ble") == 0;
@@ -316,7 +534,7 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
     return true;
   }
 
-  reply.line("Usage: det [on|off|ch] | det autostart|wifi|ble on|off");
+  reply.line("Usage: det [on|off|rid|ch|selftest] | det autostart|wifi|ble on|off");
   return true;
 }
 
@@ -348,6 +566,10 @@ void DetectorModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
   }
 
   _backend.loop(now_millis);
+
+  for (int i = 0; i < MAX_FRAMES_PER_PASS && _backend.pollFrame(_frame); i++) {
+    handleFrame(_frame);
+  }
 
   uint32_t elapsed = now_millis - _rate_sample_at;
   if (elapsed >= RATE_WINDOW_MILLIS) {

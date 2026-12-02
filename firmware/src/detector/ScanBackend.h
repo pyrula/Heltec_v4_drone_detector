@@ -14,6 +14,26 @@ struct ScanCounters {
   uint32_t wifi_beacons = 0;   // ... of which beacons
   uint32_t ble_adverts = 0;    // Bluetooth advertisements received
   uint32_t wifi_per_channel[WIFI_CHANNEL_COUNT] = { 0 };   // frames by channel, index 0 = channel 1
+  uint32_t dropped_frames = 0; // interesting frames lost: queue full or frame too long
+};
+
+enum Transport : uint8_t {
+  TRANSPORT_WIFI = 0,
+  TRANSPORT_BLE = 1,
+};
+
+// Longest frame handed to the detector. A WiFi beacon with a full Remote ID pack
+// (9 messages) and a long network name stays below this.
+const size_t MAX_FRAME_LEN = 400;
+
+// One received frame that the radio side considered worth a closer look.
+struct Frame {
+  uint8_t transport;       // Transport
+  int8_t rssi;             // dBm
+  uint8_t channel;         // WiFi channel, 0 for Bluetooth
+  uint8_t address[6];      // transmitter address
+  uint16_t len;
+  uint8_t data[MAX_FRAME_LEN];   // WiFi: 802.11 management frame without checksum. Bluetooth: advertisement payload.
 };
 
 // The radio side: listens only, never transmits.
@@ -34,6 +54,10 @@ public:
 
   virtual void loop(uint32_t now_millis) = 0;   // WiFi channel hopping
   virtual void readCounters(ScanCounters& dest) const = 0;
+
+  // Hands over the next frame that looked like it carries something to detect.
+  // The radio side only pre-selects; decoding happens in the main loop.
+  virtual bool pollFrame(Frame& dest) = 0;
 };
 
 struct Settings {

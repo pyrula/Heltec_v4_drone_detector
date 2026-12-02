@@ -75,6 +75,12 @@ void SystemModule::status(cmdch::Reply& reply) {
 #ifdef ESP32
   reply.printf("heap free %u k, min %u k", (unsigned)(ESP.getFreeHeap() / 1024),
                (unsigned)(ESP.getMinFreeHeap() / 1024));
+  if (ESP.getPsramSize() > 0) {   // external RAM, not part of the heap figures above
+    reply.printf("psram free %u k of %u k", (unsigned)(ESP.getFreePsram() / 1024),
+                 (unsigned)(ESP.getPsramSize() / 1024));
+  } else {
+    reply.line("psram: none");
+  }
 #endif
 }
 

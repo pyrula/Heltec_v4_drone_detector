@@ -4,6 +4,9 @@
 
 #include <BLEDevice.h>
 #include <WiFi.h>
+#include <esp_heap_caps.h>
+
+#include "RemoteId.h"
 
 // Time spent on one WiFi channel. A little over the usual 102.4 ms beacon interval,
 // so every access point (and every Remote ID beacon) on the channel is heard once.
@@ -20,17 +23,78 @@ static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 3, 6, 4, 5, 7, 6, 8, 9, 10, 6, 
 #define BLE_SCAN_WINDOW   80
 
 #define WIFI_SUBTYPE_BEACON 8
+#define WIFI_FCS_LEN        4
+
+// Frames waiting for the main loop. A drone sends a handful of Remote ID frames per
+// second and the main loop empties the queue on every pass.
+#define FRAME_QUEUE_SIZE 8
 
 Esp32Scanner* Esp32Scanner::_instance = NULL;
 
 Esp32Scanner::Esp32Scanner()
     : _wifi_running(false), _wifi_error(""), _hop_index(0), _last_hop(0), _ble_wanted(false),
-      _wifi_frames(0), _wifi_beacons(0), _ble_adverts(0) {
+      _wifi_frames(0), _wifi_beacons(0), _ble_adverts(0), _dropped_frames(0), _queue(NULL), _queue_head(0),
+      _queue_count(0) {
+  portMUX_INITIALIZE(&_queue_lock);
   _ble_error[0] = 0;
   for (int i = 0; i < det::WIFI_CHANNEL_COUNT; i++) {
     _wifi_per_channel[i] = 0;
   }
   _instance = this;
+}
+
+/* --------------------------------- frame queue --------------------------------- */
+
+bool Esp32Scanner::allocateQueue() {
+  if (_queue != NULL) {
+    return true;
+  }
+  size_t size = FRAME_QUEUE_SIZE * sizeof(det::Frame);
+  // external RAM when the board has it: the internal heap is the scarce one
+  _queue = (det::Frame*)heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (_queue == NULL) {
+    _queue = (det::Frame*)malloc(size);
+  }
+  return _queue != NULL;
+}
+
+// Called from the WiFi and Bluetooth tasks.
+void Esp32Scanner::enqueue(uint8_t transport, int8_t rssi, uint8_t channel, const uint8_t* address,
+                           const uint8_t* data, size_t len) {
+  if (_queue == NULL || len > det::MAX_FRAME_LEN) {
+    _dropped_frames++;
+    return;
+  }
+  portENTER_CRITICAL(&_queue_lock);
+  if (_queue_count >= FRAME_QUEUE_SIZE) {
+    _dropped_frames++;
+  } else {
+    det::Frame& slot = _queue[(_queue_head + _queue_count) % FRAME_QUEUE_SIZE];
+    slot.transport = transport;
+    slot.rssi = rssi;
+    slot.channel = channel;
+    memcpy(slot.address, address, sizeof(slot.address));
+    slot.len = (uint16_t)len;
+    memcpy(slot.data, data, len);
+    _queue_count++;
+  }
+  portEXIT_CRITICAL(&_queue_lock);
+}
+
+bool Esp32Scanner::pollFrame(det::Frame& dest) {
+  if (_queue == NULL || _queue_count == 0) {
+    return false;
+  }
+  portENTER_CRITICAL(&_queue_lock);
+  bool available = _queue_count > 0;
+  if (available) {
+    const det::Frame& slot = _queue[_queue_head];
+    memcpy(&dest, &slot, offsetof(det::Frame, data) + slot.len);   // only the used part
+    _queue_head = (_queue_head + 1) % FRAME_QUEUE_SIZE;
+    _queue_count--;
+  }
+  portEXIT_CRITICAL(&_queue_lock);
+  return available;
 }
 
 /* ------------------------------------ WiFi ------------------------------------ */
@@ -51,11 +115,25 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
   if (channel >= 1 && channel <= det::WIFI_CHANNEL_COUNT) {
     self->_wifi_per_channel[channel - 1]++;
   }
+
+  size_t len = packet->rx_ctrl.sig_len;   // includes the 4-byte checksum
+  if (len <= WIFI_FCS_LEN) {
+    return;
+  }
+  len -= WIFI_FCS_LEN;
+  if (rid::isWifiRemoteId(packet->payload, len)) {
+    self->enqueue(det::TRANSPORT_WIFI, (int8_t)packet->rx_ctrl.rssi, channel,
+                  rid::wifiSourceAddress(packet->payload, len), packet->payload, len);
+  }
 }
 
 bool Esp32Scanner::startWifi() {
   if (_wifi_running) {
     return true;
+  }
+  if (!allocateQueue()) {
+    _wifi_error = "out of memory";
+    return false;
   }
   if (WiFi.getMode() != WIFI_MODE_NULL) {
     // the companion's own WiFi link to the app owns the radio and its channel
@@ -129,6 +207,11 @@ void Esp32Scanner::onGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
     case ESP_GAP_BLE_SCAN_RESULT_EVT:
       if (param->scan_rst.search_evt == ESP_GAP_SEARCH_INQ_RES_EVT) {
         self->_ble_adverts++;
+        size_t len = param->scan_rst.adv_data_len;
+        if (rid::isBleRemoteId(param->scan_rst.ble_adv, len)) {
+          self->enqueue(det::TRANSPORT_BLE, (int8_t)param->scan_rst.rssi, 0, param->scan_rst.bda,
+                        param->scan_rst.ble_adv, len);
+        }
       } else if (param->scan_rst.search_evt == ESP_GAP_SEARCH_INQ_CMPL_EVT && self->_ble_wanted) {
         esp_ble_gap_start_scanning(0);   // the scan ended by itself: keep listening
       }
@@ -159,6 +242,10 @@ void Esp32Scanner::onGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
 bool Esp32Scanner::startBle() {
   if (_ble_wanted) {
     return true;
+  }
+  if (!allocateQueue()) {
+    setBleError("out of memory", 0);
+    return false;
   }
   if (!BLEDevice::getInitialized()) {
     BLEDevice::init("");   // builds without the Bluetooth app link: bring the stack up for listening
@@ -199,6 +286,7 @@ void Esp32Scanner::readCounters(det::ScanCounters& dest) const {
   dest.wifi_frames = _wifi_frames;
   dest.wifi_beacons = _wifi_beacons;
   dest.ble_adverts = _ble_adverts;
+  dest.dropped_frames = _dropped_frames;
   for (int i = 0; i < det::WIFI_CHANNEL_COUNT; i++) {
     dest.wifi_per_channel[i] = _wifi_per_channel[i];
   }
