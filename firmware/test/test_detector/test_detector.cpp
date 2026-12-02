@@ -541,6 +541,22 @@ TEST(Detector, ChannelCountsAreListed) {
   EXPECT_EQ(answer.find('\n'), std::string::npos);   // one message
 }
 
+TEST(Detector, StatusShowsHowFullTheFrameQueueHasBeen) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+  EXPECT_EQ(rig.run("det").find("queue"), std::string::npos);   // this radio side does not report it
+
+  rig.backend.counters.queue_capacity = 256;
+  rig.backend.counters.queue_peak = 37;
+  EXPECT_NE(rig.run("det").find("\nqueue: peak 37 of 256"), std::string::npos);
+  EXPECT_EQ(rig.run("det").find("dropped"), std::string::npos);
+
+  rig.backend.counters.queue_peak = 256;
+  rig.backend.counters.dropped_frames = 41;
+  EXPECT_NE(rig.run("det").find("\nqueue: peak 256 of 256, dropped 41 frames"), std::string::npos);
+}
+
 TEST(Detector, CommandParsingIsForgiving) {
   FakeStore store;
   Rig rig(store);

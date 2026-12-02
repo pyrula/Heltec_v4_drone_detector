@@ -283,7 +283,14 @@ void DetectorModule::showStatus(cmdch::Reply& reply) {
   }
   reply.printf("%s | alerts: %u", now_text, (unsigned)_alerts_sent);
 
-  if (counters.dropped_frames > 0) {
+  // How full the queue between the radio and the main loop has been: the firmware's own
+  // pauses (it rewrites its contact file in the main loop) show up here.
+  if (counters.queue_capacity > 0 && counters.dropped_frames > 0) {
+    reply.printf("queue: peak %u of %u, dropped %u frames", (unsigned)counters.queue_peak,
+                 (unsigned)counters.queue_capacity, (unsigned)counters.dropped_frames);
+  } else if (counters.queue_capacity > 0) {
+    reply.printf("queue: peak %u of %u", (unsigned)counters.queue_peak, (unsigned)counters.queue_capacity);
+  } else if (counters.dropped_frames > 0) {
     reply.printf("dropped: %u frames", (unsigned)counters.dropped_frames);
   }
   if (_tracker.ignoredFrames() > 0) {

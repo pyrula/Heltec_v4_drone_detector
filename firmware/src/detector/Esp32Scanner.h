@@ -4,6 +4,7 @@
 
 #include <Arduino.h>
 #include <esp_gap_ble_api.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
 
 #include "ScanBackend.h"
@@ -13,8 +14,12 @@
 // is ever sent.
 //
 // The WiFi and Bluetooth callbacks run in the radio tasks. They count, pick out the
-// frames that carry Remote ID and put those into a small queue; decoding is done by
+// frames that carry Remote ID and put those into a queue; decoding is done by
 // the main loop, which fetches them with pollFrame().
+//
+// The main loop of the firmware pauses for several seconds at a time (it rewrites its
+// contact file there). Nothing here depends on it running: the WiFi channel is changed
+// by a timer, and the queue is large enough to hold what arrives during such a pause.
 class Esp32Scanner : public det::ScanBackend {
 public:
   Esp32Scanner();
@@ -32,6 +37,8 @@ public:
 private:
   static void onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type);
   static void onGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param);
+  static void onHopTimer(void* self);
+  void armHopTimer();
   void setBleError(const char* what, int code);
   bool openWifiDriver();
   void closeWifiDriver();
@@ -42,11 +49,10 @@ private:
 
   static Esp32Scanner* _instance;
 
-  bool _wifi_running;
+  volatile bool _wifi_running;
   const char* _wifi_error;
-  uint8_t _hop_index;
-  uint32_t _last_hop;
-  uint32_t _dwell;        // how long to stay on the current channel
+  uint8_t _hop_index;             // used by the hop timer only, once it runs
+  esp_timer_handle_t _hop_timer;
 
   volatile bool _ble_wanted;
   char _ble_error[48];
@@ -68,8 +74,10 @@ private:
 
   // ring buffer between the radio tasks (writers) and the main loop (reader)
   det::Frame* _queue;
-  volatile uint8_t _queue_head;    // next frame to read
-  volatile uint8_t _queue_count;
+  uint16_t _queue_capacity;
+  volatile uint16_t _queue_head;   // next frame to read
+  volatile uint16_t _queue_count;
+  volatile uint16_t _queue_peak;
   portMUX_TYPE _queue_lock;
 };
 

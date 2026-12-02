@@ -15,6 +15,8 @@ struct ScanCounters {
   uint32_t ble_adverts = 0;    // Bluetooth advertisements received
   uint32_t wifi_per_channel[WIFI_CHANNEL_COUNT] = { 0 };   // frames by channel, index 0 = channel 1
   uint32_t dropped_frames = 0; // interesting frames lost: queue full or frame too long
+  uint16_t queue_capacity = 0; // frames the radio side can hold for the main loop; 0 = not reported
+  uint16_t queue_peak = 0;     // the most it has held at once
 };
 
 enum Transport : uint8_t {
@@ -52,7 +54,7 @@ public:
   virtual const char* wifiError() const = 0;
   virtual const char* bleError() const = 0;
 
-  virtual void loop(uint32_t now_millis) = 0;   // WiFi channel hopping
+  virtual void loop(uint32_t now_millis) = 0;   // called on every pass of the main loop
   virtual void readCounters(ScanCounters& dest) const = 0;
 
   // Hands over the next frame that looked like it carries something to detect.

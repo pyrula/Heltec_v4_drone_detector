@@ -42,17 +42,21 @@ static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 6, 3, 4, 6, 5, 7, 6, 8, 9, 6, 1
 #define NETWORK_FRAME_INTERVAL_MILLIS 1000
 #define WIFI_FCS_LEN        4
 
-// Frames waiting for the main loop. A drone sends a handful of Remote ID frames per
-// second and the main loop empties the queue on every pass.
-#define FRAME_QUEUE_SIZE 8
+// Frames waiting for the main loop. Normally it empties the queue many times a second,
+// but the firmware pauses it for up to about 5 s at a time while it rewrites its contact
+// file (measured on 2026-12-02 with 186 contacts; more contacts take longer). One drone
+// sends 10 to 15 frames a second over WiFi and Bluetooth together, so 256 frames cover
+// two drones for more than 8 s. That is 105 kB: affordable in external RAM only. Without
+// it the queue stays small and a pause loses frames, which the counters then show.
+#define FRAME_QUEUE_SIZE_EXTERNAL 256
+#define FRAME_QUEUE_SIZE_INTERNAL 8
 
 Esp32Scanner* Esp32Scanner::_instance = NULL;
 
 Esp32Scanner::Esp32Scanner()
-    : _wifi_running(false), _wifi_error(""), _hop_index(0), _last_hop(0), _dwell(WIFI_DWELL_MIN_MILLIS),
-      _ble_wanted(false),
-      _wifi_frames(0), _wifi_beacons(0), _ble_adverts(0), _dropped_frames(0), _queue(NULL), _queue_head(0),
-      _queue_count(0) {
+    : _wifi_running(false), _wifi_error(""), _hop_index(0), _hop_timer(NULL), _ble_wanted(false),
+      _wifi_frames(0), _wifi_beacons(0), _ble_adverts(0), _dropped_frames(0), _queue(NULL), _queue_capacity(0),
+      _queue_head(0), _queue_count(0), _queue_peak(0) {
   portMUX_INITIALIZE(&_queue_lock);
   memset(_recent_networks, 0, sizeof(_recent_networks));
   _ble_error[0] = 0;
@@ -68,11 +72,15 @@ bool Esp32Scanner::allocateQueue() {
   if (_queue != NULL) {
     return true;
   }
-  size_t size = FRAME_QUEUE_SIZE * sizeof(det::Frame);
   // external RAM when the board has it: the internal heap is the scarce one
-  _queue = (det::Frame*)heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  _queue_capacity = FRAME_QUEUE_SIZE_EXTERNAL;
+  _queue = (det::Frame*)heap_caps_malloc(_queue_capacity * sizeof(det::Frame), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (_queue == NULL) {
-    _queue = (det::Frame*)malloc(size);
+    _queue_capacity = FRAME_QUEUE_SIZE_INTERNAL;
+    _queue = (det::Frame*)malloc(_queue_capacity * sizeof(det::Frame));
+  }
+  if (_queue == NULL) {
+    _queue_capacity = 0;
   }
   return _queue != NULL;
 }
@@ -85,10 +93,10 @@ void Esp32Scanner::enqueue(uint8_t transport, int8_t rssi, uint8_t channel, cons
     return;
   }
   portENTER_CRITICAL(&_queue_lock);
-  if (_queue_count >= FRAME_QUEUE_SIZE) {
+  if (_queue_count >= _queue_capacity) {
     _dropped_frames++;
   } else {
-    det::Frame& slot = _queue[(_queue_head + _queue_count) % FRAME_QUEUE_SIZE];
+    det::Frame& slot = _queue[(_queue_head + _queue_count) % _queue_capacity];
     slot.transport = transport;
     slot.rssi = rssi;
     slot.channel = channel;
@@ -96,6 +104,9 @@ void Esp32Scanner::enqueue(uint8_t transport, int8_t rssi, uint8_t channel, cons
     slot.len = (uint16_t)len;
     memcpy(slot.data, data, len);
     _queue_count++;
+    if (_queue_count > _queue_peak) {
+      _queue_peak = _queue_count;
+    }
   }
   portEXIT_CRITICAL(&_queue_lock);
 }
@@ -109,7 +120,7 @@ bool Esp32Scanner::pollFrame(det::Frame& dest) {
   if (available) {
     const det::Frame& slot = _queue[_queue_head];
     memcpy(&dest, &slot, offsetof(det::Frame, data) + slot.len);   // only the used part
-    _queue_head = (_queue_head + 1) % FRAME_QUEUE_SIZE;
+    _queue_head = (uint16_t)((_queue_head + 1) % _queue_capacity);
     _queue_count--;
   }
   portEXIT_CRITICAL(&_queue_lock);
@@ -249,33 +260,62 @@ bool Esp32Scanner::startWifi() {
     return false;
   }
 
+  if (_hop_timer == NULL) {
+    esp_timer_create_args_t timer_args;
+    memset(&timer_args, 0, sizeof(timer_args));
+    timer_args.callback = &Esp32Scanner::onHopTimer;
+    timer_args.arg = this;
+    timer_args.dispatch_method = ESP_TIMER_TASK;
+    timer_args.name = "det_hop";
+    if (esp_timer_create(&timer_args, &_hop_timer) != ESP_OK) {
+      _hop_timer = NULL;
+      esp_wifi_set_promiscuous(false);
+      esp_wifi_set_promiscuous_rx_cb(NULL);
+      closeWifiDriver();
+      _wifi_error = "no timer for channel hopping";
+      return false;
+    }
+  }
+
   _hop_index = esp_random() % HOP_SEQUENCE_LEN;   // no fixed starting point either
-  _last_hop = millis();
-  _dwell = WIFI_DWELL_MIN_MILLIS;
   esp_wifi_set_channel(HOP_SEQUENCE[_hop_index], WIFI_SECOND_CHAN_NONE);
 
   _wifi_error = "";
   _wifi_running = true;
+  armHopTimer();
   return true;
+}
+
+// The next channel change, after a stay of random length on the current one.
+void Esp32Scanner::armHopTimer() {
+  uint32_t dwell_millis = WIFI_DWELL_MIN_MILLIS + esp_random() % WIFI_DWELL_SPREAD_MILLIS;
+  esp_timer_start_once(_hop_timer, (uint64_t)dwell_millis * 1000);
+}
+
+// Runs in the timer task, so the hopping goes on while the main loop is paused.
+void Esp32Scanner::onHopTimer(void* self_pointer) {
+  Esp32Scanner* self = (Esp32Scanner*)self_pointer;
+  if (!self->_wifi_running) {
+    return;   // stopped in the meantime
+  }
+  self->_hop_index = (uint8_t)((self->_hop_index + 1) % HOP_SEQUENCE_LEN);
+  esp_wifi_set_channel(HOP_SEQUENCE[self->_hop_index], WIFI_SECOND_CHAN_NONE);
+  self->armHopTimer();
 }
 
 void Esp32Scanner::stopWifi() {
   if (!_wifi_running) {
     return;
   }
-  _wifi_running = false;
+  _wifi_running = false;   // the hop timer sees this and does nothing more
+  esp_timer_stop(_hop_timer);
   esp_wifi_set_promiscuous(false);
   esp_wifi_set_promiscuous_rx_cb(NULL);
   closeWifiDriver();   // radio off, memory released
 }
 
 void Esp32Scanner::loop(uint32_t now_millis) {
-  if (_wifi_running && now_millis - _last_hop >= _dwell) {
-    _last_hop = now_millis;
-    _dwell = WIFI_DWELL_MIN_MILLIS + esp_random() % WIFI_DWELL_SPREAD_MILLIS;
-    _hop_index = (_hop_index + 1) % HOP_SEQUENCE_LEN;
-    esp_wifi_set_channel(HOP_SEQUENCE[_hop_index], WIFI_SECOND_CHAN_NONE);
-  }
+  (void)now_millis;   // nothing here needs the main loop: see the note in the header
 }
 
 /* ---------------------------------- Bluetooth ---------------------------------- */
@@ -374,6 +414,8 @@ void Esp32Scanner::readCounters(det::ScanCounters& dest) const {
   dest.wifi_beacons = _wifi_beacons;
   dest.ble_adverts = _ble_adverts;
   dest.dropped_frames = _dropped_frames;
+  dest.queue_capacity = _queue_capacity;
+  dest.queue_peak = _queue_peak;
   for (int i = 0; i < det::WIFI_CHANNEL_COUNT; i++) {
     dest.wifi_per_channel[i] = _wifi_per_channel[i];
   }
