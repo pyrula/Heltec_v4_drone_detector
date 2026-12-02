@@ -69,6 +69,7 @@ struct Settings {
   bool wifi_enabled = true;
   bool ble_enabled = true;
   uint16_t update_secs = DEFAULT_UPDATE_SECS;   // repeat alert for a drone that stays; 0 = off
+  bool possible_enabled = true;   // report WiFi networks that look like a drone's
 };
 
 const size_t SETTINGS_BLOB_SIZE = 8;
@@ -78,11 +79,36 @@ const size_t SETTINGS_BLOB_SIZE = 8;
 void encodeSettings(const Settings& src, uint8_t dest[SETTINGS_BLOB_SIZE]);
 bool decodeSettings(const uint8_t* src, size_t len, Settings& dest);
 
+// Networks the user does not want to hear about: a neighbour's camera of a drone maker,
+// say. They are told apart by the address of the transmitter; the name is kept only to
+// show the list.
+const int IGNORE_CAPACITY = 8;
+const size_t IGNORED_NAME_SIZE = 33;   // a network name of up to 32 characters
+
+struct IgnoredNetwork {
+  uint8_t address[6];
+  char name[IGNORED_NAME_SIZE];   // "" for a network that hides its name
+};
+
+struct IgnoreList {
+  uint8_t count = 0;
+  IgnoredNetwork entries[IGNORE_CAPACITY];
+};
+
+const size_t IGNORE_BLOB_SIZE = 4 + IGNORE_CAPACITY * (6 + IGNORED_NAME_SIZE);
+
+// Fixed-size, versioned record, like the settings. Damaged data decodes to false and
+// leaves 'dest' untouched.
+void encodeIgnoreList(const IgnoreList& src, uint8_t dest[IGNORE_BLOB_SIZE]);
+bool decodeIgnoreList(const uint8_t* src, size_t len, IgnoreList& dest);
+
 class SettingsStore {
 public:
   virtual ~SettingsStore() { }
   virtual bool load(Settings& dest) = 0;   // false: nothing stored, 'dest' untouched
   virtual bool save(const Settings& src) = 0;
+  virtual bool loadIgnoreList(IgnoreList& dest) = 0;   // false: nothing stored, 'dest' untouched
+  virtual bool saveIgnoreList(const IgnoreList& src) = 0;
 };
 
 }  // namespace det

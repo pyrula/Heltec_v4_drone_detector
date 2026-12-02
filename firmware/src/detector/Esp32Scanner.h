@@ -35,6 +35,7 @@ private:
   void setBleError(const char* what, int code);
   bool openWifiDriver();
   void closeWifiDriver();
+  bool networkFrameDue(const uint8_t* address, uint32_t now_millis);
   bool allocateQueue();
   void enqueue(uint8_t transport, int8_t rssi, uint8_t channel, const uint8_t* address, const uint8_t* data,
                size_t len);
@@ -55,6 +56,15 @@ private:
   volatile uint32_t _wifi_per_channel[det::WIFI_CHANNEL_COUNT];
   volatile uint32_t _ble_adverts;
   volatile uint32_t _dropped_frames;
+
+  // networks that look like a drone's, and when a frame of each was last passed on
+  static const int RECENT_NETWORKS = 8;
+  struct RecentNetwork {
+    bool used;
+    uint8_t address[6];
+    uint32_t passed_at;
+  };
+  RecentNetwork _recent_networks[RECENT_NETWORKS];
 
   // ring buffer between the radio tasks (writers) and the main loop (reader)
   det::Frame* _queue;

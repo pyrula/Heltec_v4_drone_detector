@@ -15,6 +15,8 @@
 //   det update <s> | off    how often a drone that stays in range is reported again (stored)
 //   det wifi on | off       use the WiFi radio (stored)
 //   det ble on | off        use the Bluetooth radio (stored)
+//   det possible on | off   report "possible drones": WiFi networks with a drone's name or maker (stored)
+//   det ignore [n | clear]  the networks not reported; add possible drone n of 'det list'; forget all (stored)
 //   det ch                  WiFi frames seen per channel
 //   det selftest            runs sample Remote ID frames through decoder, tracker and alert text
 //
@@ -46,6 +48,7 @@ public:
 
   bool isRunning() const { return _running; }
   const Settings& settings() const { return _settings; }
+  const IgnoreList& ignoreList() const { return _ignored; }
   uint32_t decodedFrames() const { return _rid_decoded; }
   uint32_t rejectedFrames() const { return _rid_rejected; }
   uint32_t alertsSent() const { return _alerts_sent; }
@@ -62,9 +65,13 @@ private:
   void selfTest(cmdch::Reply& reply);
   void setRadio(bool is_wifi, bool enable, cmdch::Reply& reply);
   void setUpdate(const char* value, cmdch::Reply& reply);
+  void setPossible(bool enable, cmdch::Reply& reply);
+  void ignoreCommand(const char* argument, cmdch::Reply& reply);
+  bool isIgnored(const uint8_t* address) const;
   const char* saveNote();
 
   Track* feed(const Frame& frame, Tracker& tracker, uint32_t& decoded, uint32_t& rejected);
+  Track* feedNetwork(const Frame& frame, Tracker& tracker, bool use_ignore_list);
   void driveAlerts(cmdch::CommandChannel& channel);
   bool allowAlert();
 
@@ -73,6 +80,7 @@ private:
   Tracker& _tracker;
   PositionSource& _position;
   Settings _settings;
+  IgnoreList _ignored;
 
   bool _running;
   bool _wifi_active;

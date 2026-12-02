@@ -86,6 +86,20 @@ public:
     return true;
   }
 
+  // A beacon or probe response of a WiFi network: the transmitter address is in the frame.
+  // 'channel' is where the radio was listening when it arrived.
+  void receiveNetwork(const Bytes& data, int8_t rssi = -61, uint8_t channel = 6) {
+    det::Frame frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.transport = det::TRANSPORT_WIFI;
+    frame.rssi = rssi;
+    frame.channel = channel;
+    memcpy(frame.address, &data[10], 6);
+    frame.len = (uint16_t)data.size();
+    memcpy(frame.data, data.data(), data.size());
+    frames.push_back(frame);
+  }
+
   void receive(uint8_t transport, const Bytes& data, uint8_t last_address_byte = 0xDC, int8_t rssi = -61,
                uint8_t channel = 6) {
     det::Frame frame;
@@ -122,6 +136,25 @@ public:
     stored = src;
     has_data = true;
     saves++;
+    return true;
+  }
+
+  bool has_ignore_list = false;
+  det::IgnoreList stored_ignore_list;
+
+  bool loadIgnoreList(det::IgnoreList& dest) override {
+    if (!has_ignore_list) {
+      return false;
+    }
+    dest = stored_ignore_list;
+    return true;
+  }
+  bool saveIgnoreList(const det::IgnoreList& src) override {
+    if (!can_save) {
+      return false;
+    }
+    stored_ignore_list = src;
+    has_ignore_list = true;
     return true;
   }
 };
@@ -174,6 +207,51 @@ Bytes wifiBeacon(const std::string& id = SAMPLE_ID) {
   return withId(bytes(rid_vectors::S1_WIFI_BEACON), id);
 }
 
+/* ------------------------------ frames of made-up networks ------------------------------ */
+
+struct Address {
+  uint8_t bytes[6];
+};
+
+const Address PHONE_HOTSPOT = { { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 } };   // no maker: a private address
+const Address DJI_DEVICE = { { 0x60, 0x60, 0x1F, 0x5A, 0x3F, 0x21 } };
+const Address PARROT_DEVICE = { { 0xA0, 0x14, 0x3D, 0x01, 0x02, 0x03 } };
+const uint8_t SUBTYPE_BEACON = 0x80;
+const uint8_t SUBTYPE_PROBE_RESPONSE = 0x50;
+
+// What an access point sends: header, fixed fields, then elements. The name comes first.
+// 'channel' is the channel the network says it is on; 0 leaves that element out.
+Bytes networkFrame(const std::string& name, const Address& address = PHONE_HOTSPOT,
+                   uint8_t frame_control = SUBTYPE_BEACON, uint8_t channel = 6) {
+  Bytes frame = { frame_control, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+  frame.insert(frame.end(), address.bytes, address.bytes + 6);   // from
+  frame.insert(frame.end(), address.bytes, address.bytes + 6);   // network address
+  frame.insert(frame.end(), { 0x10, 0x00 });                     // sequence
+  frame.insert(frame.end(), { 0, 0, 0, 0, 0, 0, 0, 0, 0x64, 0x00, 0x01, 0x04 });
+  frame.push_back(0x00);
+  frame.push_back((uint8_t)name.size());
+  frame.insert(frame.end(), name.begin(), name.end());
+  frame.insert(frame.end(), { 0x01, 0x04, 0x82, 0x84, 0x8B, 0x96 });   // rates
+  if (channel != 0) {
+    frame.insert(frame.end(), { 0x03, 0x01, channel });
+  }
+  return frame;
+}
+
+bool readsAs(const Bytes& frame, det::Network& network) {
+  return det::readNetwork(frame.data(), frame.size(), network);
+}
+
+// "" when the network would not be reported; otherwise the label of the match.
+std::string matchLabel(const std::string& name, const Address& address = PHONE_HOTSPOT) {
+  det::Network network;
+  det::DroneMatch match;
+  if (!readsAs(networkFrame(name, address), network) || !det::matchDroneNetwork(network, match)) {
+    return "";
+  }
+  return match.label;
+}
+
 // Our own position for the tests with distances: 298 m south of the sample drone.
 const int32_t OWN_LAT_E7 = 522270000;
 const int32_t OWN_LON_E7 = 210122287;
@@ -223,6 +301,14 @@ struct Rig {
   void wait(uint32_t millis, uint32_t step = 500) {
     for (uint32_t passed = 0; passed < millis; passed += step) {
       advance(step);
+    }
+  }
+
+  // A network keeps sending its beacons for a while; the radio side passes on one a second.
+  void hearNetworkFor(uint32_t millis, const Bytes& frame, int8_t rssi = -61) {
+    for (uint32_t passed = 0; passed < millis; passed += 1000) {
+      backend.receiveNetwork(frame, rssi);
+      advance(1000);
     }
   }
 
@@ -464,7 +550,8 @@ TEST(Detector, CommandParsingIsForgiving) {
   EXPECT_EQ(rig.run("det autostart"), "Usage: det autostart on|off");
   EXPECT_EQ(rig.run("det autostart maybe"), "Usage: det autostart on|off");
   EXPECT_EQ(rig.run("det frobnicate"),
-            "Usage: det [on|off|list|log|ch|selftest] | det autostart|wifi|ble on|off | det update <s>|off");
+            "Usage: det [on|off|list|log|ch|selftest] | det autostart|wifi|ble|possible on|off | "
+            "det update <s>|off | det ignore [n|clear]");
   EXPECT_EQ(rig.run("detect"), "Unknown command 'detect'. Send 'help'.");
 }
 
@@ -904,6 +991,7 @@ TEST(DetectorCommands, SelfTestRunsTheWholePathAndLeavesNoTrace) {
             "selftest OK\n"
             "ble ok, wifi beacon ok, wifi nan ok\n"
             "damaged frame rejected\n"
+            "possible drone ok\n"
             "sample alert:\n"
             "DRONE TEST1234567890ABCDEF (RID WiFi) rssi -50\n"
             "drone 52.22968,21.01223 height 85 m, 12.5 m/s\n"
@@ -926,16 +1014,783 @@ TEST(DetectorCommands, SelfTestRunsTheWholePathAndLeavesNoTrace) {
   EXPECT_EQ(rig.sink.alerts().size(), 1u);
 }
 
+/* ------------------------------- stage D: possible drones ------------------------------- */
+
+TEST(DronePatterns, NamesOfDroneNetworksAreRecognised) {
+  EXPECT_EQ(matchLabel("TELLO-5A3F21"), "DJI Tello");
+  EXPECT_EQ(matchLabel("RMTT-A1B2C3"), "DJI RoboMaster TT");
+  EXPECT_EQ(matchLabel("Spark-12ab34"), "DJI Spark");
+  EXPECT_EQ(matchLabel("Mavic-1A2B3C"), "DJI Mavic");
+  EXPECT_EQ(matchLabel("DJI-MINI3-Pro-ABCD"), "DJI Mini 3 Pro");
+  EXPECT_EQ(matchLabel("Phantom3_0a1b2c"), "DJI Phantom 3");
+  EXPECT_EQ(matchLabel("BebopDrone-B012345"), "Parrot Bebop");
+  EXPECT_EQ(matchLabel("Bebop2-012345"), "Parrot Bebop 2");
+  EXPECT_EQ(matchLabel("Anafi-G012345"), "Parrot Anafi");
+  EXPECT_EQ(matchLabel("ardrone2_012345"), "Parrot AR.Drone 2");
+  EXPECT_EQ(matchLabel("SoloLink_ABCDEF"), "3DR Solo");
+  EXPECT_EQ(matchLabel("FPV_WIFI__1A2B"), "toy drone");
+  EXPECT_EQ(matchLabel("Propel Sky Rider"), "toy drone");
+}
+
+TEST(DronePatterns, UpperAndLowerCaseDoNotMatter) {
+  EXPECT_EQ(matchLabel("tello-5a3f21"), "DJI Tello");
+  EXPECT_EQ(matchLabel("ANAFI-G012345"), "Parrot Anafi");
+}
+
+TEST(DronePatterns, OrdinaryNetworksAreNotRecognised) {
+  EXPECT_EQ(matchLabel("HomeNet"), "");
+  EXPECT_EQ(matchLabel("TELLO"), "");            // the pattern is longer than the name
+  EXPECT_EQ(matchLabel("My TELLO-5A3F21"), "");  // only the beginning counts
+  EXPECT_EQ(matchLabel("Propeller-Cafe"), "");
+  EXPECT_EQ(matchLabel("Mavicka"), "");
+  EXPECT_EQ(matchLabel(""), "");
+}
+
+TEST(DronePatterns, MakerOfTheTransmitterIsEnough) {
+  EXPECT_EQ(matchLabel("Kamera-ogrod", DJI_DEVICE), "maker DJI");
+  EXPECT_EQ(matchLabel("whatever", PARROT_DEVICE), "maker Parrot");
+  EXPECT_EQ(matchLabel("x", { { 0x38, 0x1D, 0x14, 1, 2, 3 } }), "maker Skydio");
+  EXPECT_EQ(matchLabel("", DJI_DEVICE), "maker DJI");   // hidden name
+
+  // every prefix registered for SZ DJI Technology and Parrot SA
+  const uint8_t prefixes[][3] = {
+    { 0x04, 0xA8, 0x5A }, { 0x0C, 0x9A, 0xE6 }, { 0x34, 0xD2, 0x62 }, { 0x48, 0x1C, 0xB9 }, { 0x4C, 0x43, 0xF6 },
+    { 0x58, 0xB8, 0x58 }, { 0x60, 0x60, 0x1F }, { 0x88, 0x29, 0x85 }, { 0x8C, 0x58, 0x23 }, { 0xE4, 0x7A, 0x2C },
+    { 0x00, 0x12, 0x1C }, { 0x00, 0x26, 0x7E }, { 0x90, 0x03, 0xB7 }, { 0x90, 0x3A, 0xE6 }, { 0xA0, 0x14, 0x3D },
+  };
+  for (const uint8_t* prefix : prefixes) {
+    Address address = { { prefix[0], prefix[1], prefix[2], 0x10, 0x20, 0x30 } };
+    EXPECT_NE(matchLabel("net", address), "") << std::hex << (int)prefix[0] << (int)prefix[1] << (int)prefix[2];
+  }
+
+  // cameras and gimbals of the DJI group are registered under other companies: no match
+  EXPECT_EQ(matchLabel("OsmoPocket", { { 0x20, 0x1F, 0x55, 1, 2, 3 } }), "");
+  EXPECT_EQ(matchLabel("Ronin", { { 0x24, 0x91, 0x23, 1, 2, 3 } }), "");
+  // only the first three bytes count
+  EXPECT_EQ(matchLabel("net", { { 0x02, 0x60, 0x60, 0x1F, 0x00, 0x00 } }), "");
+}
+
+TEST(DronePatterns, NameAndMakerTogetherAreDescribedByTheName) {
+  det::Network network;
+  det::DroneMatch match;
+  ASSERT_TRUE(readsAs(networkFrame("TELLO-5A3F21", DJI_DEVICE), network));
+  ASSERT_TRUE(det::matchDroneNetwork(network, match));
+  EXPECT_EQ(match.matched_by, det::MATCHED_BY_NAME | det::MATCHED_BY_MAKER);
+  EXPECT_STREQ(match.label, "DJI Tello");
+}
+
+TEST(NetworkFrames, BeaconAndProbeResponseAreRead) {
+  det::Network network;
+  ASSERT_TRUE(readsAs(networkFrame("TELLO-5A3F21", DJI_DEVICE), network));
+  EXPECT_STREQ(network.name, "TELLO-5A3F21");
+  EXPECT_FALSE(network.hidden);
+  EXPECT_EQ(memcmp(network.address, DJI_DEVICE.bytes, 6), 0);
+
+  ASSERT_TRUE(readsAs(networkFrame("Anafi-G012345", PARROT_DEVICE, SUBTYPE_PROBE_RESPONSE), network));
+  EXPECT_STREQ(network.name, "Anafi-G012345");
+
+  std::string longest(det::MAX_NETWORK_NAME_LEN, 'x');
+  ASSERT_TRUE(readsAs(networkFrame(longest), network));
+  EXPECT_EQ(network.name, longest);
+}
+
+TEST(NetworkFrames, OtherFramesAreNotNetworks) {
+  det::Network network;
+  EXPECT_FALSE(readsAs(networkFrame("TELLO-5A3F21", DJI_DEVICE, 0x40), network));   // probe request
+  EXPECT_FALSE(readsAs(networkFrame("TELLO-5A3F21", DJI_DEVICE, 0xD0), network));   // action frame
+  EXPECT_FALSE(readsAs(networkFrame("TELLO-5A3F21", DJI_DEVICE, 0x88), network));   // data frame
+  EXPECT_FALSE(det::isPossibleDroneFrame(NULL, 0, 6));
+}
+
+TEST(NetworkFrames, ChannelTheNetworkNamesIsRead) {
+  det::Network network;
+  ASSERT_TRUE(readsAs(networkFrame("TELLO-5A3F21", DJI_DEVICE, SUBTYPE_BEACON, 11), network));
+  EXPECT_EQ(network.channel, 11);
+  EXPECT_TRUE(det::heardOnOwnChannel(network, 11));
+  EXPECT_FALSE(det::heardOnOwnChannel(network, 10));   // heard next door: weaker, would mislead
+  EXPECT_FALSE(det::heardOnOwnChannel(network, 12));
+
+  ASSERT_TRUE(readsAs(networkFrame("TELLO-5A3F21", DJI_DEVICE, SUBTYPE_BEACON, 0), network));
+  EXPECT_EQ(network.channel, 0);
+  EXPECT_TRUE(det::heardOnOwnChannel(network, 3));     // it does not say: taken wherever it is heard
+
+  ASSERT_TRUE(readsAs(networkFrame("TELLO-5A3F21", DJI_DEVICE, SUBTYPE_BEACON, 14), network));
+  EXPECT_TRUE(det::heardOnOwnChannel(network, 13));    // a channel we never listen on: the same
+
+  Bytes frame = networkFrame("TELLO-5A3F21", DJI_DEVICE, SUBTYPE_BEACON, 11);
+  EXPECT_TRUE(det::isPossibleDroneFrame(frame.data(), frame.size(), 11));
+  EXPECT_FALSE(det::isPossibleDroneFrame(frame.data(), frame.size(), 9));
+}
+
+TEST(NetworkFrames, HiddenNameIsRecognisedAsHidden) {
+  det::Network network;
+  ASSERT_TRUE(readsAs(networkFrame("", DJI_DEVICE), network));
+  EXPECT_TRUE(network.hidden);
+  EXPECT_STREQ(network.name, "");
+
+  ASSERT_TRUE(readsAs(networkFrame(std::string(8, '\0'), DJI_DEVICE), network));   // blanked out with zeros
+  EXPECT_TRUE(network.hidden);
+  EXPECT_STREQ(network.name, "");
+}
+
+TEST(NetworkFrames, BytesThatCannotBeShownAreReplaced) {
+  det::Network network;
+  ASSERT_TRUE(readsAs(networkFrame("Og\xC3\xB3""d\x01\"x"), network));
+  EXPECT_STREQ(network.name, "Og??d?\"x");
+}
+
+TEST(NetworkFrames, NameNeedNotBeTheFirstElement) {
+  Bytes frame = networkFrame("TELLO-5A3F21");
+  Bytes moved(frame.begin(), frame.begin() + 36);
+  moved.insert(moved.end(), { 0x03, 0x01, 0x09 });
+  moved.insert(moved.end(), frame.begin() + 36, frame.end() - 3);   // without the channel at the end
+  det::Network network;
+  ASSERT_TRUE(readsAs(moved, network));
+  EXPECT_STREQ(network.name, "TELLO-5A3F21");
+  EXPECT_EQ(network.channel, 9);
+}
+
+TEST(NetworkFrames, DamagedFramesAreRejected) {
+  det::Network network;
+  Bytes good = networkFrame("TELLO-5A3F21");
+
+  for (size_t len = 0; len < 36 + 2 + 12; len++) {   // cut anywhere before the end of the name
+    EXPECT_FALSE(det::readNetwork(good.data(), len, network)) << "length " << len;
+  }
+  EXPECT_TRUE(det::readNetwork(good.data(), 36 + 2 + 12, network));   // what follows the name does not matter
+
+  Bytes too_long = networkFrame(std::string(det::MAX_NETWORK_NAME_LEN + 1, 'x'));
+  EXPECT_FALSE(readsAs(too_long, network));
+
+  Bytes no_name(good.begin(), good.begin() + 36);
+  no_name.insert(no_name.end(), { 0x03, 0x01, 0x06 });
+  EXPECT_FALSE(readsAs(no_name, network));
+}
+
+TEST(NetworkFrames, RandomAndMutatedFramesAreSafe) {
+  uint32_t state = 12345;
+  auto next = [&state]() {
+    state = state * 1664525u + 1013904223u;
+    return (uint8_t)(state >> 24);
+  };
+  det::Network network;
+  det::DroneMatch match;
+  Bytes good = networkFrame("TELLO-5A3F21", DJI_DEVICE);
+
+  for (int round = 0; round < 20000; round++) {
+    Bytes frame = good;
+    int changes = 1 + next() % 4;
+    for (int i = 0; i < changes; i++) {
+      frame[next() % frame.size()] = next();
+    }
+    frame.resize(next() % (frame.size() + 1));
+    Bytes exact(frame);   // exactly sized, so reading past the end is caught by the sanitizer
+    if (det::readNetwork(exact.data(), exact.size(), network)) {
+      EXPECT_LE(strlen(network.name), det::MAX_NETWORK_NAME_LEN);
+      det::matchDroneNetwork(network, match);
+    }
+
+    Bytes noise(next() % 80);
+    for (uint8_t& byte : noise) {
+      byte = next();
+    }
+    det::isPossibleDroneFrame(noise.data(), noise.size(), (uint8_t)(1 + next() % 13));
+  }
+}
+
+TEST(PossibleDrones, NetworkWithADroneNameIsAnnounced) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+
+  rig.backend.receiveNetwork(networkFrame("TELLO-5A3F21"), -58);
+  rig.advance(100);
+
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "POSSIBLE DRONE: WiFi \"TELLO-5A3F21\" (DJI Tello) rssi -58");
+  EXPECT_EQ(rig.run("det"), "detect ON, autostart off, running 0s\n"
+                            "wifi: 0 frames, 0 beacons, 0/s\n"
+                            "ble: 0 adverts, 0/s\n"
+                            "rid: 0 decoded, 0 rejected\n"
+                            "now: 0 drones, 1 possible | alerts: 1");
+
+  rig.hearNetworkFor(10000, networkFrame("TELLO-5A3F21"));   // it stays: no second announcement
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);
+}
+
+TEST(PossibleDrones, MakerAloneIsEnoughAlsoWithAHiddenName) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+
+  rig.backend.receiveNetwork(networkFrame("Kamera-ogrod", DJI_DEVICE), -61);
+  rig.backend.receiveNetwork(networkFrame("", PARROT_DEVICE), -70);
+  rig.advance(100);
+
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(rig.sink.alerts()[0], "POSSIBLE DRONE: WiFi \"Kamera-ogrod\" (maker DJI) rssi -61");
+  EXPECT_EQ(rig.sink.alerts()[1], "POSSIBLE DRONE: hidden WiFi A0:14:3D:01:02:03 (maker Parrot) rssi -70");
+}
+
+TEST(PossibleDrones, HiddenNetworkThatLaterTellsItsNameIsOneObject) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+
+  rig.backend.receiveNetwork(networkFrame("", DJI_DEVICE));
+  rig.advance(100);
+  rig.backend.receiveNetwork(networkFrame("TELLO-5A3F21", DJI_DEVICE, SUBTYPE_PROBE_RESPONSE));
+  rig.backend.receiveNetwork(networkFrame("", DJI_DEVICE));   // beacons stay nameless
+  rig.advance(100);
+
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.tracker.visibleCount(), 1);
+  EXPECT_EQ(rig.run("det list"), "1. possible \"TELLO-5A3F21\" (DJI Tello) rssi -61, 0s ago");
+}
+
+TEST(PossibleDrones, OrdinaryNetworksLeaveNoTrace) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+
+  rig.backend.receiveNetwork(networkFrame("HomeNet"));
+  rig.backend.receiveNetwork(networkFrame("", PHONE_HOTSPOT));
+  rig.backend.receiveNetwork(networkFrame("Propeller-Cafe", { { 0x00, 0x1A, 0x2B, 1, 2, 3 } }));
+  rig.advance(100);
+  rig.wait(120000);
+
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  EXPECT_EQ(rig.tracker.visibleCount(), 0);
+  EXPECT_EQ(rig.tracker.logCount(), 0);
+  EXPECT_EQ(rig.run("det list"), "No drones heard now");
+  EXPECT_EQ(rig.run("det log"), "No detections yet");
+  EXPECT_EQ(rig.detector.rejectedFrames(), 0u);
+}
+
+TEST(PossibleDrones, UpdatesTellHowTheSignalChanged) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+
+  Bytes tello = networkFrame("TELLO-5A3F21");
+  rig.hearNetworkFor(30000, tello, -70);
+  rig.hearNetworkFor(35000, tello, -50);   // it comes closer
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(rig.sink.alerts()[0], "POSSIBLE DRONE: WiFi \"TELLO-5A3F21\" (DJI Tello) rssi -70");
+  EXPECT_EQ(rig.sink.alerts()[1], "POSSIBLE DRONE \"TELLO-5A3F21\": rssi -50 (was -70), 1m 00s");
+
+  rig.hearNetworkFor(60000, tello, -64);
+  ASSERT_EQ(rig.sink.alerts().size(), 3u);
+  EXPECT_EQ(rig.sink.alerts()[2], "POSSIBLE DRONE \"TELLO-5A3F21\": rssi -64 (was -50), 2m 00s");
+
+  rig.run("det update off");
+  rig.hearNetworkFor(180000, tello, -64);
+  EXPECT_EQ(rig.sink.alerts().size(), 3u);
+}
+
+TEST(PossibleDrones, SignalStrengthIsSmoothed) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+
+  Bytes tello = networkFrame("TELLO-5A3F21");
+  rig.backend.receiveNetwork(tello, -60);
+  rig.advance(100);
+  rig.backend.receiveNetwork(tello, -80);   // one weak frame does not mean it moved away
+  rig.advance(100);
+  EXPECT_EQ(rig.tracker.visible(1)->rssi, -65);
+
+  for (int i = 0; i < 30; i++) {            // a lasting change does show
+    rig.backend.receiveNetwork(tello, -80);
+    rig.advance(100);
+  }
+  EXPECT_EQ(rig.tracker.visible(1)->rssi, -80);
+  EXPECT_EQ(rig.tracker.visible(1)->strongest_rssi, -60);
+}
+
+TEST(PossibleDrones, FramesHeardOnNeighbouringChannelsDoNotCount) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+  Bytes tello = networkFrame("TELLO-5A3F21", PHONE_HOTSPOT, SUBTYPE_BEACON, 11);
+
+  rig.backend.receiveNetwork(tello, -75, 9);    // the hopping reaches channel 9 first: not taken
+  rig.advance(100);
+  EXPECT_EQ(rig.tracker.visibleCount(), 0);
+
+  rig.backend.receiveNetwork(tello, -40, 11);
+  rig.advance(100);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "POSSIBLE DRONE: WiFi \"TELLO-5A3F21\" (DJI Tello) rssi -40");
+
+  for (int round = 0; round < 10; round++) {    // weaker copies from next door change nothing
+    rig.backend.receiveNetwork(tello, -70, 10);
+    rig.backend.receiveNetwork(tello, -72, 12);
+    rig.backend.receiveNetwork(tello, -40, 11);
+    rig.advance(1000);
+  }
+  EXPECT_EQ(rig.tracker.visible(1)->rssi, -40);
+  EXPECT_EQ(rig.tracker.visible(1)->channel, 11);
+}
+
+TEST(PossibleDrones, NetworkThatGoesSilentIsReportedLost) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det update off");
+  rig.run("det on");
+
+  Bytes tello = networkFrame("TELLO-5A3F21");
+  rig.hearNetworkFor(20000, tello, -70);
+  rig.hearNetworkFor(10000, tello, -49);
+  rig.hearNetworkFor(20000, tello, -75);
+  rig.wait(det::LOST_AFTER_MILLIS + 1000);
+
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(rig.sink.alerts()[1], "POSSIBLE DRONE \"TELLO-5A3F21\" lost after 49s, strongest rssi -50");
+  EXPECT_EQ(rig.tracker.visibleCount(), 0);
+  EXPECT_EQ(rig.run("det log"), "2m 20s ago possible \"TELLO-5A3F21\" for 49s");
+}
+
+TEST(PossibleDrones, ListDetailsAndLogMarkThemClearly) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+
+  rig.backend.receive(det::TRANSPORT_WIFI, wifiBeacon());
+  rig.backend.receiveNetwork(networkFrame("TELLO-5A3F21", DJI_DEVICE, SUBTYPE_BEACON, 11), -58, 11);
+  rig.backend.receiveNetwork(networkFrame("", PARROT_DEVICE, SUBTYPE_BEACON, 0), -70, 1);
+  rig.advance(100);
+  rig.advance(5000);
+
+  EXPECT_EQ(rig.run("det list"), "1. TEST1234567890ABCDEF height 85 m, rssi -61, 5s ago\n"
+                                 "2. possible \"TELLO-5A3F21\" (DJI Tello) rssi -58, 5s ago\n"
+                                 "3. possible hidden A0:14:3D:01:02:03 (maker Parrot) rssi -70, 5s ago");
+  EXPECT_EQ(rig.run("det list 2"), "possible drone: WiFi \"TELLO-5A3F21\" (DJI Tello)\n"
+                                   "60:60:1F:5A:3F:21 ch 11, rssi -58, strongest -58\n"
+                                   "tracked 0s, last 5s ago");
+  EXPECT_EQ(rig.run("det list 3"), "possible drone: hidden WiFi (maker Parrot)\n"
+                                   "A0:14:3D:01:02:03 ch 1, rssi -70, strongest -70\n"
+                                   "tracked 0s, last 5s ago");
+  EXPECT_EQ(rig.run("det log"), "5s ago possible hidden A0:14:3D:01:02:03, still here\n"
+                                "5s ago possible \"TELLO-5A3F21\", still here\n"
+                                "5s ago TEST1234567890ABCDEF, still here");
+  EXPECT_NE(rig.run("det").find("now: 1 drone, 2 possible | alerts: 3"), std::string::npos);
+}
+
+TEST(PossibleDrones, CanBeSwitchedOffWithoutTouchingRemoteId) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+  rig.backend.receiveNetwork(networkFrame("TELLO-5A3F21"));
+  rig.advance(100);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+
+  EXPECT_EQ(rig.run("det possible off"), "Possible-drone alerts off");
+  EXPECT_FALSE(rig.store.stored.possible_enabled);
+  EXPECT_EQ(rig.tracker.visibleCount(), 0);            // dropped at once ...
+  rig.hearNetworkFor(5000, networkFrame("TELLO-5A3F21"));
+  rig.wait(det::LOST_AFTER_MILLIS + 1000);
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);             // ... with no "lost" and no new alert
+  EXPECT_NE(rig.run("det").find("now: 0 drones (possible off) | alerts: 1"), std::string::npos);
+
+  rig.backend.receive(det::TRANSPORT_WIFI, wifiBeacon());   // Remote ID works as before
+  rig.advance(100);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(rig.sink.alerts()[1].rfind("DRONE TEST1234567890ABCDEF", 0), 0u);
+
+  EXPECT_EQ(rig.run("det possible on"), "Possible-drone alerts on");
+  rig.backend.receiveNetwork(networkFrame("TELLO-5A3F21"));
+  rig.advance(100);
+  EXPECT_EQ(rig.sink.alerts().size(), 3u);
+
+  EXPECT_EQ(rig.run("det possible"), "Usage: det possible on|off");
+  rig.run("det off");
+  rig.run("det possible off");
+  EXPECT_EQ(rig.run("det"), "detect OFF, autostart off\nradios: wifi on, ble on | updates: 60 s | possible off");
+
+  Rig after_reboot(store);                             // the choice survives a reboot
+  EXPECT_FALSE(after_reboot.detector.settings().possible_enabled);
+}
+
+TEST(PossibleDrones, NeverDisplaceARemoteIdDrone) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det update off");
+  rig.run("det on");
+
+  for (int i = 0; i < det::TRACK_CAPACITY; i++) {
+    rig.backend.receive(det::TRANSPORT_WIFI, wifiBeacon("TEST-FULL-" + std::to_string(i)), (uint8_t)i, -80);
+  }
+  rig.advance(100);
+  ASSERT_EQ(rig.tracker.visibleCount(det::TRACK_REMOTE_ID), det::TRACK_CAPACITY);
+
+  rig.backend.receiveNetwork(networkFrame("TELLO-5A3F21"), -30);   // much stronger, still no room for it
+  rig.advance(100);
+  EXPECT_EQ(rig.tracker.visibleCount(det::TRACK_REMOTE_ID), det::TRACK_CAPACITY);
+  EXPECT_EQ(rig.tracker.visibleCount(det::TRACK_NETWORK), 0);
+  EXPECT_EQ(rig.tracker.ignoredFrames(), 1u);
+  EXPECT_EQ(rig.sink.alerts().size(), 6u);             // the six allowed per minute, all of them drones
+}
+
+TEST(PossibleDrones, MakeRoomForARemoteIdDroneWhateverTheSignal) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det update off");
+  rig.run("det on");
+
+  for (int i = 0; i < det::TRACK_CAPACITY - 1; i++) {
+    rig.backend.receive(det::TRANSPORT_WIFI, wifiBeacon("TEST-FULL-" + std::to_string(i)), (uint8_t)i, -85);
+  }
+  rig.backend.receiveNetwork(networkFrame("TELLO-5A3F21"), -30);
+  rig.advance(100);
+  ASSERT_EQ(rig.tracker.visibleCount(), det::TRACK_CAPACITY);
+  ASSERT_EQ(rig.tracker.visibleCount(det::TRACK_NETWORK), 1);
+
+  rig.backend.receive(det::TRANSPORT_WIFI, wifiBeacon("TEST-LATE"), 0x60, -90);   // weaker than everything
+  rig.advance(100);
+  EXPECT_EQ(rig.tracker.visibleCount(det::TRACK_REMOTE_ID), det::TRACK_CAPACITY);
+  EXPECT_EQ(rig.tracker.visibleCount(det::TRACK_NETWORK), 0);
+  EXPECT_NE(rig.run("det list").find("TEST-LATE"), std::string::npos);
+}
+
+TEST(PossibleDrones, WeakerPossibleDroneMakesRoomForAStrongerOne) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det update off");
+  rig.run("det on");
+
+  for (int i = 0; i < det::TRACK_CAPACITY; i++) {
+    Address address = { { 0x60, 0x60, 0x1F, 0x00, 0x00, (uint8_t)i } };
+    rig.backend.receiveNetwork(networkFrame("TELLO-00000" + std::to_string(i), address), (int8_t)(-60 - i));
+  }
+  rig.advance(100);
+  ASSERT_EQ(rig.tracker.visibleCount(det::TRACK_NETWORK), det::TRACK_CAPACITY);
+
+  rig.backend.receiveNetwork(networkFrame("TELLO-WEAK00"), -90);
+  rig.backend.receiveNetwork(networkFrame("TELLO-STRONG", DJI_DEVICE), -40);
+  rig.advance(100);
+  std::string list = rig.run("det list");
+  EXPECT_EQ(list.find("TELLO-WEAK00"), std::string::npos);
+  EXPECT_NE(list.find("TELLO-STRONG"), std::string::npos);
+  EXPECT_EQ(list.find("TELLO-000007"), std::string::npos);   // the weakest one made room
+}
+
+TEST(PossibleDrones, NetworkOfAKnownRemoteIdDroneIsNotASecondObject) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+
+  // the drone's Remote ID beacons and its control network come from the same address
+  Bytes network = networkFrame("TELLO-5A3F21");
+  det::Frame remote_id;
+  memset(&remote_id, 0, sizeof(remote_id));
+  Bytes beacon = wifiBeacon();
+  remote_id.transport = det::TRANSPORT_WIFI;
+  remote_id.rssi = -61;
+  remote_id.channel = 6;
+  memcpy(remote_id.address, PHONE_HOTSPOT.bytes, 6);
+  remote_id.len = (uint16_t)beacon.size();
+  memcpy(remote_id.data, beacon.data(), beacon.size());
+
+  rig.backend.frames.push_back(remote_id);
+  rig.advance(100);
+  rig.hearNetworkFor(5000, network);
+
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.tracker.visibleCount(det::TRACK_REMOTE_ID), 1);
+  EXPECT_EQ(rig.tracker.visibleCount(det::TRACK_NETWORK), 0);
+}
+
+TEST(PossibleDrones, PossibleDroneThatIdentifiesItselfBecomesADrone) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+
+  rig.hearNetworkFor(5000, networkFrame("TELLO-5A3F21"));
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+
+  det::Frame remote_id;
+  memset(&remote_id, 0, sizeof(remote_id));
+  Bytes beacon = wifiBeacon();
+  remote_id.transport = det::TRANSPORT_WIFI;
+  remote_id.rssi = -61;
+  remote_id.channel = 6;
+  memcpy(remote_id.address, PHONE_HOTSPOT.bytes, 6);
+  remote_id.len = (uint16_t)beacon.size();
+  memcpy(remote_id.data, beacon.data(), beacon.size());
+  rig.backend.frames.push_back(remote_id);
+  rig.advance(100);
+
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);                    // told again, now with everything it says
+  EXPECT_EQ(rig.sink.alerts()[1].rfind("DRONE TEST1234567890ABCDEF (RID WiFi)", 0), 0u);
+  EXPECT_EQ(rig.tracker.visibleCount(), 1);
+  EXPECT_EQ(rig.tracker.visibleCount(det::TRACK_REMOTE_ID), 1);
+
+  rig.hearNetworkFor(5000, networkFrame("TELLO-5A3F21"));     // its network no longer counts separately
+  EXPECT_EQ(rig.tracker.visibleCount(), 1);
+  EXPECT_EQ(rig.run("det log"), "5s ago TEST1234567890ABCDEF, still here\n"
+                                "9s ago possible \"TELLO-5A3F21\" for 4s");
+}
+
+TEST(PossibleDrones, BackSoonAfterLostIsTrackedButReportedOnlyAfterAQuietMinute) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det update off");
+  rig.run("det on");
+  Bytes tello = networkFrame("TELLO-5A3F21");
+
+  rig.hearNetworkFor(10000, tello);
+  rig.wait(det::LOST_AFTER_MILLIS + 1000);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);                    // announced, lost
+
+  rig.run("det update 10");
+  rig.wait(20000);                                            // away a little longer, then back
+  rig.hearNetworkFor(30000, tello);
+  EXPECT_EQ(rig.sink.alerts().size(), 2u);                    // neither "new" nor updates yet
+  EXPECT_EQ(rig.run("det list"), "1. possible \"TELLO-5A3F21\" (DJI Tello) rssi -61, 0s ago, quiet 9s");
+
+  rig.hearNetworkFor(15000, tello);                           // the minute is over: reported
+  ASSERT_EQ(rig.sink.alerts().size(), 3u);
+  EXPECT_EQ(rig.sink.alerts()[2], "POSSIBLE DRONE: WiFi \"TELLO-5A3F21\" (DJI Tello) rssi -61");
+  EXPECT_EQ(rig.run("det list"), "1. possible \"TELLO-5A3F21\" (DJI Tello) rssi -61, 0s ago");
+}
+
+TEST(PossibleDrones, BackAndGoneAgainWithinTheQuietMinuteIsStillReported) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det update off");
+  rig.run("det on");
+  Bytes tello = networkFrame("TELLO-5A3F21");
+
+  rig.hearNetworkFor(10000, tello);
+  rig.wait(det::LOST_AFTER_MILLIS + 1000);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+
+  rig.wait(20000);
+  rig.hearNetworkFor(5000, tello);                            // a short visit during the quiet time
+  EXPECT_EQ(rig.sink.alerts().size(), 2u);
+
+  rig.wait(det::QUIET_AFTER_LOST_MILLIS);                     // the user still learns that it was back
+  ASSERT_EQ(rig.sink.alerts().size(), 3u);
+  EXPECT_EQ(rig.sink.alerts()[2], "POSSIBLE DRONE: WiFi \"TELLO-5A3F21\" (DJI Tello) rssi -61");
+
+  rig.wait(det::LOST_AFTER_MILLIS);
+  ASSERT_EQ(rig.sink.alerts().size(), 4u);
+  EXPECT_EQ(rig.sink.alerts()[3], "POSSIBLE DRONE \"TELLO-5A3F21\" lost after 4s, strongest rssi -61");
+}
+
+TEST(PossibleDrones, BackLongAfterLostIsReportedAtOnce) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det update off");
+  rig.run("det on");
+  Bytes tello = networkFrame("TELLO-5A3F21");
+
+  rig.hearNetworkFor(10000, tello);
+  rig.wait(det::LOST_AFTER_MILLIS + 1000);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+
+  rig.wait(det::QUIET_AFTER_LOST_MILLIS);
+  rig.backend.receiveNetwork(tello);
+  rig.advance(100);
+  ASSERT_EQ(rig.sink.alerts().size(), 3u);
+  EXPECT_EQ(rig.sink.alerts()[2], "POSSIBLE DRONE: WiFi \"TELLO-5A3F21\" (DJI Tello) rssi -61");
+}
+
+TEST(PossibleDrones, StillThereWhenTheQuietTimeEndsIsReportedThen) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det update off");
+  rig.run("det on");
+  Bytes tello = networkFrame("TELLO-5A3F21");
+
+  rig.hearNetworkFor(10000, tello);
+  rig.wait(det::LOST_AFTER_MILLIS + 1000);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+
+  rig.hearNetworkFor(det::QUIET_AFTER_LOST_MILLIS - 5000, tello);
+  EXPECT_EQ(rig.sink.alerts().size(), 2u);
+  rig.hearNetworkFor(10000, tello);
+  ASSERT_EQ(rig.sink.alerts().size(), 3u);
+  EXPECT_EQ(rig.sink.alerts()[2], "POSSIBLE DRONE: WiFi \"TELLO-5A3F21\" (DJI Tello) rssi -61");
+}
+
+TEST(PossibleDrones, SwitchingDetectionOffAndOnMakesEverythingNewAgain) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det update off");
+  rig.run("det on");
+  Bytes tello = networkFrame("TELLO-5A3F21");
+
+  rig.hearNetworkFor(10000, tello);
+  rig.wait(det::LOST_AFTER_MILLIS + 1000);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+
+  rig.run("det off");
+  rig.run("det on");
+  rig.backend.receiveNetwork(tello);
+  rig.advance(100);
+  EXPECT_EQ(rig.sink.alerts().size(), 3u);
+}
+
+TEST(IgnoreList, IgnoredNetworkIsDroppedAndStaysSilent) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det update off");
+  rig.run("det on");
+  Bytes camera = networkFrame("Kamera-ogrod", DJI_DEVICE);
+
+  EXPECT_EQ(rig.run("det ignore"), "Ignore list is empty");
+  rig.hearNetworkFor(5000, camera);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+
+  EXPECT_EQ(rig.run("det ignore 1"), "Ignoring \"Kamera-ogrod\" from now on");
+  EXPECT_EQ(rig.run("det list"), "No drones heard now");
+  EXPECT_EQ(rig.run("det ignore"), "1. \"Kamera-ogrod\" 60:60:1F:5A:3F:21");
+
+  rig.hearNetworkFor(30000, camera);                    // it keeps transmitting
+  rig.wait(det::LOST_AFTER_MILLIS + 1000);              // and then stops
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);              // not a word about either
+  EXPECT_EQ(rig.tracker.visibleCount(), 0);
+
+  // another network of the same maker is still reported
+  rig.backend.receiveNetwork(networkFrame("Kamera-ogrod", { { 0x60, 0x60, 0x1F, 0x00, 0x00, 0x99 } }));
+  rig.advance(100);
+  EXPECT_EQ(rig.sink.alerts().size(), 2u);
+}
+
+TEST(IgnoreList, SurvivesARebootAndCanBeCleared) {
+  FakeStore store;
+  {
+    Rig rig(store);
+    rig.run("det on");
+    rig.backend.receiveNetwork(networkFrame("", PARROT_DEVICE));
+    rig.advance(100);
+    EXPECT_EQ(rig.run("det ignore 1"), "Ignoring hidden A0:14:3D:01:02:03 from now on");
+  }
+
+  Rig rig(store);
+  EXPECT_EQ(rig.run("det ignore"), "1. hidden A0:14:3D:01:02:03");
+  rig.run("det on");
+  rig.hearNetworkFor(5000, networkFrame("", PARROT_DEVICE));
+  EXPECT_TRUE(rig.sink.alerts().empty());
+
+  EXPECT_EQ(rig.run("det ignore clear"), "Ignore list cleared");
+  EXPECT_EQ(rig.run("det ignore"), "Ignore list is empty");
+  rig.backend.receiveNetwork(networkFrame("", PARROT_DEVICE));
+  rig.advance(100);
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(store.stored_ignore_list.count, 0);
+}
+
+TEST(IgnoreList, OnlyPossibleDronesCanBeIgnored) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+  rig.backend.receive(det::TRANSPORT_WIFI, wifiBeacon());
+  rig.advance(100);
+
+  EXPECT_EQ(rig.run("det ignore 1"), "Only a possible drone can be ignored, not one with Remote ID");
+  EXPECT_EQ(rig.run("det ignore 2"), "No drone number 2 (see 'det list')");
+  EXPECT_EQ(rig.run("det ignore x"), "No drone number x (see 'det list')");
+  EXPECT_EQ(rig.detector.ignoreList().count, 0);
+  EXPECT_EQ(rig.tracker.visibleCount(), 1);
+}
+
+TEST(IgnoreList, HoldsEightNetworksAndSaysWhenItIsFull) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det update off");
+  rig.run("det on");
+
+  for (int i = 0; i <= det::IGNORE_CAPACITY; i++) {
+    Address address = { { 0x60, 0x60, 0x1F, 0x00, 0x00, (uint8_t)i } };
+    rig.backend.receiveNetwork(networkFrame("TELLO-00000" + std::to_string(i), address));
+    rig.advance(100);
+    std::string answer = rig.run("det ignore 1");
+    if (i < det::IGNORE_CAPACITY) {
+      EXPECT_EQ(answer, "Ignoring \"TELLO-00000" + std::to_string(i) + "\" from now on");
+    } else {
+      EXPECT_EQ(answer, "Ignore list is full (8). Use 'det ignore clear'");
+    }
+  }
+  EXPECT_EQ(rig.detector.ignoreList().count, det::IGNORE_CAPACITY);
+  EXPECT_EQ(rig.tracker.visibleCount(), 1);   // the ninth is still reported
+}
+
+TEST(IgnoreList, StorageFailureIsVisible) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+  rig.backend.receiveNetwork(networkFrame("TELLO-5A3F21"));
+  rig.advance(100);
+
+  store.can_save = false;
+  EXPECT_EQ(rig.run("det ignore 1"), "Ignoring \"TELLO-5A3F21\" from now on (NOT saved: storage error)");
+  EXPECT_EQ(rig.run("det ignore clear"), "Ignore list cleared (NOT saved: storage error)");
+}
+
+TEST(IgnoreList, SelfTestIsNotAffected) {
+  FakeStore store;
+  store.has_ignore_list = true;
+  store.stored_ignore_list.count = 1;
+  const uint8_t selftest_address[6] = { 0x02, 0x54, 0x45, 0x53, 0x54, 0x01 };
+  memcpy(store.stored_ignore_list.entries[0].address, selftest_address, 6);
+  strcpy(store.stored_ignore_list.entries[0].name, "TELLO-SELFTEST");
+
+  Rig rig(store);
+  rig.run("det possible off");
+  EXPECT_EQ(rig.run("det selftest").rfind("selftest OK", 0), 0u);
+}
+
+TEST(IgnoreList, RoundTripAndDamagedData) {
+  det::IgnoreList original;
+  original.count = 2;
+  memcpy(original.entries[0].address, DJI_DEVICE.bytes, 6);
+  strcpy(original.entries[0].name, std::string(32, 'n').c_str());
+  memcpy(original.entries[1].address, PARROT_DEVICE.bytes, 6);
+  strcpy(original.entries[1].name, "");
+
+  uint8_t blob[det::IGNORE_BLOB_SIZE];
+  det::encodeIgnoreList(original, blob);
+  det::IgnoreList decoded;
+  ASSERT_TRUE(det::decodeIgnoreList(blob, sizeof(blob), decoded));
+  ASSERT_EQ(decoded.count, 2);
+  EXPECT_EQ(memcmp(decoded.entries[0].address, DJI_DEVICE.bytes, 6), 0);
+  EXPECT_EQ(std::string(decoded.entries[0].name), std::string(32, 'n'));
+  EXPECT_EQ(memcmp(decoded.entries[1].address, PARROT_DEVICE.bytes, 6), 0);
+  EXPECT_STREQ(decoded.entries[1].name, "");
+
+  det::IgnoreList untouched;
+  untouched.count = 5;
+  EXPECT_FALSE(det::decodeIgnoreList(blob, sizeof(blob) - 1, untouched));   // truncated file
+  uint8_t damaged[det::IGNORE_BLOB_SIZE];
+  memcpy(damaged, blob, sizeof(blob));
+  damaged[0] = 'X';
+  EXPECT_FALSE(det::decodeIgnoreList(damaged, sizeof(damaged), untouched));
+  memcpy(damaged, blob, sizeof(blob));
+  damaged[3] = det::IGNORE_CAPACITY + 1;                                    // more entries than fit
+  EXPECT_FALSE(det::decodeIgnoreList(damaged, sizeof(damaged), untouched));
+  memcpy(damaged, blob, sizeof(blob));
+  damaged[4 + 6 + 32] = 'x';                                                // a name without an end
+  EXPECT_FALSE(det::decodeIgnoreList(damaged, sizeof(damaged), untouched));
+  memcpy(damaged, blob, sizeof(blob));
+  damaged[4 + 6 + 3] = 0x07;                                                // a name that cannot be shown
+  EXPECT_FALSE(det::decodeIgnoreList(damaged, sizeof(damaged), untouched));
+  EXPECT_EQ(untouched.count, 5);
+}
+
 /* -------------------------------------- settings -------------------------------------- */
 
 TEST(DetectorSettings, RoundTrip) {
   const uint16_t intervals[] = { 0, 10, 60, 3600 };
-  for (int bits = 0; bits < 8; bits++) {
+  for (int bits = 0; bits < 16; bits++) {
     for (uint16_t interval : intervals) {
       Settings original;
       original.autostart = bits & 1;
       original.wifi_enabled = bits & 2;
       original.ble_enabled = bits & 4;
+      original.possible_enabled = bits & 8;
       original.update_secs = interval;
       if (!original.wifi_enabled && !original.ble_enabled) {
         continue;   // not a state the module can reach
@@ -949,8 +1804,22 @@ TEST(DetectorSettings, RoundTrip) {
       EXPECT_EQ(decoded.wifi_enabled, original.wifi_enabled);
       EXPECT_EQ(decoded.ble_enabled, original.ble_enabled);
       EXPECT_EQ(decoded.update_secs, original.update_secs);
+      EXPECT_EQ(decoded.possible_enabled, original.possible_enabled);
     }
   }
+}
+
+TEST(DetectorSettings, FileFromBeforePossibleDronesKeepsThemOn) {
+  // stage C wrote version 2: update interval, but no "possible drone" switch
+  const uint8_t version_2[det::SETTINGS_BLOB_SIZE] = { 'D', 'T', 2, 0x02 | 0x04, 30, 0 };
+  Settings decoded;
+  decoded.possible_enabled = false;
+  ASSERT_TRUE(det::decodeSettings(version_2, sizeof(version_2), decoded));
+  EXPECT_TRUE(decoded.possible_enabled);
+  EXPECT_EQ(decoded.update_secs, 30);
+
+  const uint8_t from_the_future[det::SETTINGS_BLOB_SIZE] = { 'D', 'T', 4, 0x02 | 0x04, 30, 0 };
+  EXPECT_FALSE(det::decodeSettings(from_the_future, sizeof(from_the_future), decoded));
 }
 
 TEST(DetectorSettings, FileFromTheFirstVersionIsStillRead) {

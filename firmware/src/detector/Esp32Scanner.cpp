@@ -7,6 +7,7 @@
 #include <esp_event.h>
 #include <esp_heap_caps.h>
 
+#include "DronePatterns.h"
 #include "RemoteId.h"
 
 // Time spent on one WiFi channel: 90..149 ms, chosen at random for every hop.
@@ -35,6 +36,10 @@ static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 6, 3, 4, 6, 5, 7, 6, 8, 9, 6, 1
 #define WIFI_DYNAMIC_RX_BUFFERS 32
 
 #define WIFI_SUBTYPE_BEACON 8
+
+// A network that looks like a drone's sends about ten beacons a second. One frame a
+// second is enough to track it and leaves the queue to Remote ID.
+#define NETWORK_FRAME_INTERVAL_MILLIS 1000
 #define WIFI_FCS_LEN        4
 
 // Frames waiting for the main loop. A drone sends a handful of Remote ID frames per
@@ -49,6 +54,7 @@ Esp32Scanner::Esp32Scanner()
       _wifi_frames(0), _wifi_beacons(0), _ble_adverts(0), _dropped_frames(0), _queue(NULL), _queue_head(0),
       _queue_count(0) {
   portMUX_INITIALIZE(&_queue_lock);
+  memset(_recent_networks, 0, sizeof(_recent_networks));
   _ble_error[0] = 0;
   for (int i = 0; i < det::WIFI_CHANNEL_COUNT; i++) {
     _wifi_per_channel[i] = 0;
@@ -137,7 +143,37 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
   if (rid::isWifiRemoteId(packet->payload, len)) {
     self->enqueue(det::TRANSPORT_WIFI, (int8_t)packet->rx_ctrl.rssi, channel,
                   rid::wifiSourceAddress(packet->payload, len), packet->payload, len);
+  } else if (det::isPossibleDroneFrame(packet->payload, len, channel)) {
+    const uint8_t* source = rid::wifiSourceAddress(packet->payload, len);
+    if (self->networkFrameDue(source, millis())) {
+      // the network name is at the start of the frame: a long frame may be cut
+      size_t kept = len <= det::MAX_FRAME_LEN ? len : det::MAX_FRAME_LEN;
+      self->enqueue(det::TRANSPORT_WIFI, (int8_t)packet->rx_ctrl.rssi, channel, source, packet->payload, kept);
+    }
   }
+}
+
+// Lets one frame per network through per interval. Called from the WiFi task only.
+bool Esp32Scanner::networkFrameDue(const uint8_t* address, uint32_t now_millis) {
+  RecentNetwork* slot = &_recent_networks[0];
+  for (int i = 0; i < RECENT_NETWORKS; i++) {
+    RecentNetwork& entry = _recent_networks[i];
+    if (entry.used && memcmp(entry.address, address, 6) == 0) {
+      if (now_millis - entry.passed_at < NETWORK_FRAME_INTERVAL_MILLIS) {
+        return false;
+      }
+      entry.passed_at = now_millis;
+      return true;
+    }
+    // remember where a new network can go: a free entry, else the one unused the longest
+    if (slot->used && (!entry.used || now_millis - entry.passed_at > now_millis - slot->passed_at)) {
+      slot = &entry;
+    }
+  }
+  slot->used = true;
+  memcpy(slot->address, address, 6);
+  slot->passed_at = now_millis;
+  return true;
 }
 
 // Starts the WiFi driver for listening only. Arduino's WiFi.mode() would also start the

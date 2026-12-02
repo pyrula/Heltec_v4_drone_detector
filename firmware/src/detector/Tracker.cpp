@@ -82,6 +82,7 @@ Tracker::Tracker(Track* tracks, int capacity, LogEntry* log, int log_capacity)
       _ignored_frames(0), _evicted_tracks(0) {
   memset(_tracks, 0, sizeof(Track) * (size_t)_capacity);
   memset(_log, 0, sizeof(LogEntry) * (size_t)_log_capacity);
+  memset(_quiet, 0, sizeof(_quiet));
 }
 
 void Tracker::clear() {
@@ -90,6 +91,16 @@ void Tracker::clear() {
       release(_tracks[i]);
     }
   }
+  memset(_quiet, 0, sizeof(_quiet));   // a fresh start: everything is new again
+}
+
+void Tracker::dropNetworks() {
+  for (int i = 0; i < _capacity; i++) {
+    if (_tracks[i].state != TRACK_FREE && _tracks[i].kind == TRACK_NETWORK) {
+      release(_tracks[i]);
+    }
+  }
+  memset(_quiet, 0, sizeof(_quiet));
 }
 
 void Tracker::clearLog() {
@@ -139,28 +150,38 @@ void Tracker::addAddress(Track& track, const uint8_t* address) {
 }
 
 // A free slot; or, when the table is full, the slot of a drone that is already gone
-// or weaker than the newcomer.
-Track* Tracker::allocate(int8_t rssi) {
-  Track* weakest = NULL;
+// or weaker than the newcomer. Possible drones rank below Remote ID drones: they never
+// displace one, and they are the first to make room for one, whatever their signal.
+Track* Tracker::allocate(int8_t rssi, uint8_t kind) {
+  Track* victim = NULL;
   for (int i = 0; i < _capacity; i++) {
     Track& track = _tracks[i];
     if (track.state == TRACK_FREE) {
       return &track;
     }
     if (track.state == TRACK_LOST) {   // only waiting for its farewell message
-      weakest = &track;
+      victim = &track;
       break;
     }
-    if (weakest == NULL || track.rssi < weakest->rssi) {
-      weakest = &track;
+    if (kind == TRACK_NETWORK && track.kind != TRACK_NETWORK) {
+      continue;
+    }
+    bool lower_rank = victim != NULL && track.kind == TRACK_NETWORK && victim->kind != TRACK_NETWORK;
+    bool same_rank = victim != NULL && track.kind == victim->kind;
+    if (victim == NULL || lower_rank || (same_rank && track.rssi < victim->rssi)) {
+      victim = &track;
     }
   }
-  if (weakest->state != TRACK_LOST && rssi <= weakest->rssi) {
+  if (victim == NULL) {
     return NULL;
   }
-  release(*weakest);
+  bool outranked = kind != TRACK_NETWORK && victim->kind == TRACK_NETWORK;
+  if (victim->state != TRACK_LOST && !outranked && rssi <= victim->rssi) {
+    return NULL;
+  }
+  release(*victim);
   _evicted_tracks++;
-  return weakest;
+  return victim;
 }
 
 LogEntry* Tracker::logEntryOf(const Track& track) {
@@ -180,6 +201,7 @@ void Tracker::syncLog(const Track& track) {
   if (entry == NULL) {
     return;
   }
+  entry->kind = track.kind;
   entry->seen_via = track.seen_via;
   entry->last_seen = track.last_seen;
   entry->closest_known = track.closest_known;
@@ -230,6 +252,12 @@ Track* Tracker::update(const Frame& frame, const rid::Report& report, uint32_t n
   const rid::BasicId* id = report.primaryId();
 
   Track* by_address = findByAddress(frame.address);
+  if (by_address != NULL && by_address->kind == TRACK_NETWORK) {
+    // Known so far as a possible drone, and now it identifies itself: that entry ends
+    // and the drone is reported afresh, with everything Remote ID says about it.
+    release(*by_address);
+    by_address = NULL;
+  }
   Track* by_id = id != NULL ? findById(*id, NULL) : NULL;
   Track* track;
   if (by_address != NULL && by_id != NULL && by_address != by_id) {
@@ -240,13 +268,14 @@ Track* Tracker::update(const Frame& frame, const rid::Report& report, uint32_t n
   }
 
   if (track == NULL) {
-    track = allocate(frame.rssi);
+    track = allocate(frame.rssi, TRACK_REMOTE_ID);
     if (track == NULL) {
       _ignored_frames++;
       return NULL;
     }
     memset(track, 0, sizeof(*track));
     track->state = TRACK_NEW;
+    track->kind = TRACK_REMOTE_ID;
     track->first_seen = now;
   } else if (track->state == TRACK_LOST) {
     track->state = TRACK_ANNOUNCED;   // it is back before we said goodbye
@@ -294,10 +323,79 @@ Track* Tracker::update(const Frame& frame, const rid::Report& report, uint32_t n
   return track;
 }
 
+Track* Tracker::updateNetwork(const Frame& frame, const Network& network, const DroneMatch& match, uint32_t now) {
+  Track* track = findByAddress(frame.address);
+  if (track != NULL && track->kind != TRACK_NETWORK) {
+    return track;   // this transmitter is a drone we know by its Remote ID: nothing to add
+  }
+
+  if (track == NULL) {
+    track = allocate(frame.rssi, TRACK_NETWORK);
+    if (track == NULL) {
+      _ignored_frames++;
+      return NULL;
+    }
+    memset(track, 0, sizeof(*track));
+    track->state = TRACK_NEW;
+    track->kind = TRACK_NETWORK;
+    track->first_seen = now;
+    track->rssi = frame.rssi;
+    track->rssi_x8 = (int16_t)(frame.rssi * 8);
+    track->strongest_rssi = frame.rssi;
+    track->reported_rssi = frame.rssi;
+    track->match_label = match.label;
+    for (int i = 0; i < QUIET_CAPACITY; i++) {
+      if (_quiet[i].used && memcmp(_quiet[i].address, frame.address, 6) == 0) {
+        track->quiet = true;
+        track->quiet_until = _quiet[i].until;
+      }
+    }
+  } else {
+    if (track->state == TRACK_LOST) {
+      track->state = TRACK_ANNOUNCED;   // it is back before we said goodbye
+    }
+    // each frame moves the value a quarter of the way: an average over about four frames
+    track->rssi_x8 = (int16_t)(track->rssi_x8 + (frame.rssi * 8 - track->rssi_x8) / 4);
+    track->rssi = (int8_t)((track->rssi_x8 >= 0 ? track->rssi_x8 + 4 : track->rssi_x8 - 4) / 8);
+    if (track->rssi > track->strongest_rssi) {
+      track->strongest_rssi = track->rssi;
+    }
+  }
+
+  addAddress(*track, frame.address);
+  track->seen_via |= SEEN_WIFI;
+  track->channel = network.channel != 0 ? network.channel : frame.channel;
+  track->last_seen = now;
+  track->heard_since_alert = true;
+
+  // A network can hide its name in beacons and still tell it in a probe response.
+  if (!network.hidden) {
+    strncpy(track->network_name, network.name, sizeof(track->network_name) - 1);
+    track->network_name[sizeof(track->network_name) - 1] = 0;
+  }
+  bool had_name_match = (track->matched_by & MATCHED_BY_NAME) != 0;
+  track->matched_by |= match.matched_by;
+  if ((match.matched_by & MATCHED_BY_NAME) || !had_name_match) {
+    track->match_label = match.label;   // the name says more than the maker
+  }
+  syncLog(*track);
+  return track;
+}
+
 int Tracker::visibleCount() const {
   int count = 0;
   for (int i = 0; i < _capacity; i++) {
     if (_tracks[i].state == TRACK_NEW || _tracks[i].state == TRACK_ANNOUNCED) {
+      count++;
+    }
+  }
+  return count;
+}
+
+int Tracker::visibleCount(uint8_t kind) const {
+  int count = 0;
+  for (int i = 0; i < _capacity; i++) {
+    if ((_tracks[i].state == TRACK_NEW || _tracks[i].state == TRACK_ANNOUNCED) && _tracks[i].kind == kind) {
       count++;
     }
   }
@@ -319,6 +417,9 @@ bool Tracker::readyToAnnounce(const Track& track, uint32_t now) const {
   if (track.state != TRACK_NEW) {
     return false;
   }
+  if (track.kind == TRACK_NETWORK) {
+    return quietMillisLeft(track, now) == 0;   // one frame says all there is to say
+  }
   uint32_t waited = now - track.first_seen;
   if (track.has_id && track.has_location) {
     return track.has_system || waited >= ANNOUNCE_COMPLETE_MILLIS;   // a WiFi frame brings all three at once
@@ -329,10 +430,56 @@ bool Tracker::readyToAnnounce(const Track& track, uint32_t now) const {
   return waited >= ANNOUNCE_ANYWAY_MILLIS;
 }
 
+void Tracker::markUpdated(Track& track, uint32_t now) {
+  track.last_alert_at = now;
+  track.heard_since_alert = false;
+  track.reported_rssi = track.rssi;
+}
+
+uint32_t Tracker::quietMillisLeft(const Track& track, uint32_t now) const {
+  if (!track.quiet) {
+    return 0;
+  }
+  int32_t left = (int32_t)(track.quiet_until - now);   // stays correct when millis() wraps around
+  return left > 0 ? (uint32_t)left : 0;
+}
+
+void Tracker::releaseLost(Track& track, uint32_t now) {
+  if (track.kind == TRACK_NETWORK && track.address_count > 0) {
+    // Remember it for a while: in its own entry if it has one, else in a free or
+    // expired one, else in the one that expires first.
+    QuietNetwork* slot = NULL;
+    for (int i = 0; i < QUIET_CAPACITY && slot == NULL; i++) {
+      if (_quiet[i].used && memcmp(_quiet[i].address, track.addresses[0], 6) == 0) {
+        slot = &_quiet[i];
+      }
+    }
+    for (int i = 0; i < QUIET_CAPACITY && slot == NULL; i++) {
+      if (!_quiet[i].used || (int32_t)(_quiet[i].until - now) <= 0) {
+        slot = &_quiet[i];
+      }
+    }
+    if (slot == NULL) {
+      slot = &_quiet[0];
+      for (int i = 1; i < QUIET_CAPACITY; i++) {
+        if ((int32_t)(_quiet[i].until - slot->until) < 0) {
+          slot = &_quiet[i];
+        }
+      }
+    }
+    slot->used = true;
+    memcpy(slot->address, track.addresses[0], 6);
+    slot->until = now + QUIET_AFTER_LOST_MILLIS;
+  }
+  release(track);
+}
+
 void Tracker::markAnnounced(Track& track, uint32_t now) {
   track.state = TRACK_ANNOUNCED;
   track.last_alert_at = now;
   track.heard_since_alert = false;
+  track.reported_rssi = track.rssi;
+  track.quiet = false;
 
   // the oldest entry makes room
   LogEntry* slot = &_log[0];
@@ -400,7 +547,22 @@ const LogEntry* Tracker::logEntry(int age_rank) const {
 
 /* --------------------------------------- texts --------------------------------------- */
 
+static void formatAddress(const uint8_t* address, char* dest, size_t dest_size) {
+  snprintf(dest, dest_size, "%02X:%02X:%02X:%02X:%02X:%02X", address[0], address[1], address[2], address[3],
+           address[4], address[5]);
+}
+
 void trackLabel(const Track& track, char* dest, size_t dest_size) {
+  if (track.kind == TRACK_NETWORK) {
+    if (track.network_name[0]) {
+      snprintf(dest, dest_size, "\"%s\"", track.network_name);
+    } else {
+      char address[18];
+      formatAddress(track.addresses[0], address, sizeof(address));
+      snprintf(dest, dest_size, "hidden %s", address);
+    }
+    return;
+  }
   if (track.has_id) {
     snprintf(dest, dest_size, "%s", track.id.id);
   } else if (track.address_count > 0) {
@@ -500,6 +662,16 @@ static void addRelativeLine(const Track& track, const Position& own, cmdch::Repl
 void describeNew(const Track& track, const Position& own, cmdch::Reply& reply) {
   char label[2 * rid::ID_SIZE + 1];
   trackLabel(track, label, sizeof(label));
+  if (track.kind == TRACK_NETWORK) {
+    if (track.network_name[0]) {
+      reply.printf("POSSIBLE DRONE: WiFi %s (%s) rssi %d", label, track.match_label, (int)track.rssi);
+    } else {
+      char address[18];
+      formatAddress(track.addresses[0], address, sizeof(address));
+      reply.printf("POSSIBLE DRONE: hidden WiFi %s (%s) rssi %d", address, track.match_label, (int)track.rssi);
+    }
+    return;
+  }
   reply.printf("DRONE %s (%s) rssi %d", label, seenViaName(track.seen_via), (int)track.rssi);
   if (track.has_location && track.location.position_valid) {
     addDronePositionLine(track, false, reply);
@@ -511,6 +683,13 @@ void describeUpdate(const Track& track, const Position& own, cmdch::Reply& reply
   char label[2 * rid::ID_SIZE + 1];
   trackLabel(track, label, sizeof(label));
 
+  if (track.kind == TRACK_NETWORK) {
+    char tracked_for[16];
+    formatDuration((track.last_seen - track.first_seen) / 1000, tracked_for, sizeof(tracked_for));
+    reply.printf("POSSIBLE DRONE %s: rssi %d (was %d), %s", label, (int)track.rssi, (int)track.reported_rssi,
+                 tracked_for);
+    return;
+  }
   if (!track.has_location || !track.location.position_valid) {
     reply.printf("DRONE %s: still heard, rssi %d", label, (int)track.rssi);
     return;
@@ -534,6 +713,11 @@ void describeLost(const Track& track, cmdch::Reply& reply) {
   trackLabel(track, label, sizeof(label));
   char tracked_for[16];
   formatDuration((track.last_seen - track.first_seen) / 1000, tracked_for, sizeof(tracked_for));
+  if (track.kind == TRACK_NETWORK) {
+    reply.printf("POSSIBLE DRONE %s lost after %s, strongest rssi %d", label, tracked_for,
+                 (int)track.strongest_rssi);
+    return;
+  }
   if (track.closest_known) {
     char closest[16];
     formatDistance(track.closest_m, closest, sizeof(closest));
@@ -548,6 +732,18 @@ void describeListLine(const Track& track, int number, const Position& own, uint3
   trackLabel(track, label, sizeof(label));
   char age[16];
   formatDuration((now - track.last_seen) / 1000, age, sizeof(age));
+
+  if (track.kind == TRACK_NETWORK) {
+    char quiet[24] = "";
+    if (track.quiet && (int32_t)(track.quiet_until - now) > 0) {   // back soon after "lost": no alerts yet
+      char left[16];
+      formatDuration((track.quiet_until - now) / 1000, left, sizeof(left));
+      snprintf(quiet, sizeof(quiet), ", quiet %s", left);
+    }
+    reply.printf("%d. possible %s (%s) rssi %d, %s ago%s", number, label, track.match_label, (int)track.rssi, age,
+                 quiet);
+    return;
+  }
 
   // "180 m E, height 60 m, " - each part only when it is known
   char where[72] = "";
@@ -566,7 +762,29 @@ void describeListLine(const Track& track, int number, const Position& own, uint3
   reply.printf("%d. %s %srssi %d, %s ago", number, label, where, (int)track.rssi, age);
 }
 
+static void describeNetworkDetails(const Track& track, uint32_t now, cmdch::Reply& reply) {
+  char address[18];
+  formatAddress(track.addresses[0], address, sizeof(address));
+  if (track.network_name[0]) {
+    reply.printf("possible drone: WiFi \"%s\" (%s)", track.network_name, track.match_label);
+  } else {
+    reply.printf("possible drone: hidden WiFi (%s)", track.match_label);
+  }
+  reply.printf("%s ch %u, rssi %d, strongest %d", address, (unsigned)track.channel, (int)track.rssi,
+               (int)track.strongest_rssi);
+
+  char tracked_for[16];
+  char age[16];
+  formatDuration((track.last_seen - track.first_seen) / 1000, tracked_for, sizeof(tracked_for));
+  formatDuration((now - track.last_seen) / 1000, age, sizeof(age));
+  reply.printf("tracked %s, last %s ago", tracked_for, age);
+}
+
 void describeDetails(const Track& track, const Position& own, uint32_t now, cmdch::Reply& reply) {
+  if (track.kind == TRACK_NETWORK) {
+    describeNetworkDetails(track, now, reply);
+    return;
+  }
   char label[2 * rid::ID_SIZE + 1];
   trackLabel(track, label, sizeof(label));
   if (track.has_id && track.has_location) {
@@ -621,10 +839,11 @@ void describeLogLine(const LogEntry& entry, uint32_t now, cmdch::Reply& reply) {
     formatDistance(entry.closest_m, meters, sizeof(meters));
     snprintf(closest, sizeof(closest), ", closest %s", meters);
   }
+  const char* kind = entry.kind == TRACK_NETWORK ? "possible " : "";
   if (entry.active) {
-    reply.printf("%s ago %s, still here%s", age, entry.label, closest);
+    reply.printf("%s ago %s%s, still here%s", age, kind, entry.label, closest);
   } else {
-    reply.printf("%s ago %s for %s%s", age, entry.label, tracked_for, closest);
+    reply.printf("%s ago %s%s for %s%s", age, kind, entry.label, tracked_for, closest);
   }
 }
 

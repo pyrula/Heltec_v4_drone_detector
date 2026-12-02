@@ -13,6 +13,7 @@
 #include "Esp32Scanner.h"
 
 #define DETECTOR_SETTINGS_FILE "/detector.cfg"
+#define DETECTOR_IGNORE_FILE   "/detector.ign"
 
 // Keeps the detector settings in their own small file, next to the companion's files.
 class SpiffsSettingsStore : public det::SettingsStore {
@@ -32,6 +33,29 @@ public:
     uint8_t blob[det::SETTINGS_BLOB_SIZE];
     det::encodeSettings(src, blob);
     File file = SPIFFS.open(DETECTOR_SETTINGS_FILE, "w", true);
+    if (!file) {
+      return false;
+    }
+    size_t written = file.write(blob, sizeof(blob));
+    file.close();
+    return written == sizeof(blob);
+  }
+
+  bool loadIgnoreList(det::IgnoreList& dest) override {
+    File file = SPIFFS.open(DETECTOR_IGNORE_FILE, "r");
+    if (!file) {
+      return false;
+    }
+    static uint8_t blob[det::IGNORE_BLOB_SIZE];   // too large for the stack of the main task to be comfortable
+    size_t len = file.read(blob, sizeof(blob));
+    file.close();
+    return det::decodeIgnoreList(blob, len, dest);
+  }
+
+  bool saveIgnoreList(const det::IgnoreList& src) override {
+    static uint8_t blob[det::IGNORE_BLOB_SIZE];
+    det::encodeIgnoreList(src, blob);
+    File file = SPIFFS.open(DETECTOR_IGNORE_FILE, "w", true);
     if (!file) {
       return false;
     }

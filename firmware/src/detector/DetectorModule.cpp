@@ -12,11 +12,12 @@ namespace det {
 
 static const uint8_t SETTINGS_MAGIC_0 = 'D';
 static const uint8_t SETTINGS_MAGIC_1 = 'T';
-static const uint8_t SETTINGS_VERSION = 2;   // version 1 had no update interval
+static const uint8_t SETTINGS_VERSION = 3;   // 1: no update interval; 2: no "possible drone" switch
 
 static const uint8_t FLAG_AUTOSTART = 0x01;
 static const uint8_t FLAG_WIFI = 0x02;
 static const uint8_t FLAG_BLE = 0x04;
+static const uint8_t FLAG_POSSIBLE = 0x08;
 
 void encodeSettings(const Settings& src, uint8_t dest[SETTINGS_BLOB_SIZE]) {
   memset(dest, 0, SETTINGS_BLOB_SIZE);
@@ -24,7 +25,7 @@ void encodeSettings(const Settings& src, uint8_t dest[SETTINGS_BLOB_SIZE]) {
   dest[1] = SETTINGS_MAGIC_1;
   dest[2] = SETTINGS_VERSION;
   dest[3] = (src.autostart ? FLAG_AUTOSTART : 0) | (src.wifi_enabled ? FLAG_WIFI : 0) |
-            (src.ble_enabled ? FLAG_BLE : 0);
+            (src.ble_enabled ? FLAG_BLE : 0) | (src.possible_enabled ? FLAG_POSSIBLE : 0);
   dest[4] = (uint8_t)(src.update_secs & 0xFF);
   dest[5] = (uint8_t)(src.update_secs >> 8);
 }
@@ -34,7 +35,7 @@ bool decodeSettings(const uint8_t* src, size_t len, Settings& dest) {
     return false;
   }
   uint8_t version = src[2];
-  if (version != 1 && version != SETTINGS_VERSION) {
+  if (version < 1 || version > SETTINGS_VERSION) {
     return false;
   }
   uint8_t flags = src[3];
@@ -52,6 +53,50 @@ bool decodeSettings(const uint8_t* src, size_t len, Settings& dest) {
   dest.wifi_enabled = (flags & FLAG_WIFI) != 0;
   dest.ble_enabled = (flags & FLAG_BLE) != 0;
   dest.update_secs = update_secs;
+  dest.possible_enabled = version < 3 || (flags & FLAG_POSSIBLE) != 0;   // older files: the default, on
+  return true;
+}
+
+static const uint8_t IGNORE_MAGIC_0 = 'D';
+static const uint8_t IGNORE_MAGIC_1 = 'I';
+static const uint8_t IGNORE_VERSION = 1;
+static const size_t IGNORE_ENTRY_SIZE = 6 + IGNORED_NAME_SIZE;
+
+void encodeIgnoreList(const IgnoreList& src, uint8_t dest[IGNORE_BLOB_SIZE]) {
+  memset(dest, 0, IGNORE_BLOB_SIZE);
+  dest[0] = IGNORE_MAGIC_0;
+  dest[1] = IGNORE_MAGIC_1;
+  dest[2] = IGNORE_VERSION;
+  dest[3] = src.count;
+  for (int i = 0; i < src.count && i < IGNORE_CAPACITY; i++) {
+    uint8_t* entry = &dest[4 + i * IGNORE_ENTRY_SIZE];
+    memcpy(entry, src.entries[i].address, 6);
+    strncpy((char*)&entry[6], src.entries[i].name, IGNORED_NAME_SIZE - 1);
+  }
+}
+
+bool decodeIgnoreList(const uint8_t* src, size_t len, IgnoreList& dest) {
+  if (len < IGNORE_BLOB_SIZE || src[0] != IGNORE_MAGIC_0 || src[1] != IGNORE_MAGIC_1 || src[2] != IGNORE_VERSION ||
+      src[3] > IGNORE_CAPACITY) {
+    return false;
+  }
+  for (int i = 0; i < src[3]; i++) {
+    const uint8_t* name = &src[4 + i * IGNORE_ENTRY_SIZE + 6];
+    if (name[IGNORED_NAME_SIZE - 1] != 0) {
+      return false;   // a name without an end
+    }
+    for (size_t k = 0; k < IGNORED_NAME_SIZE && name[k] != 0; k++) {
+      if (name[k] < 0x20 || name[k] >= 0x7F) {
+        return false;   // names are stored as they are shown: printable ASCII only
+      }
+    }
+  }
+  dest.count = src[3];
+  for (int i = 0; i < dest.count; i++) {
+    const uint8_t* entry = &src[4 + i * IGNORE_ENTRY_SIZE];
+    memcpy(dest.entries[i].address, entry, 6);
+    memcpy(dest.entries[i].name, &entry[6], IGNORED_NAME_SIZE);
+  }
   return true;
 }
 
@@ -122,6 +167,7 @@ DetectorModule::DetectorModule(ScanBackend& backend, SettingsStore& store, Track
 
 void DetectorModule::begin() {
   _store.load(_settings);   // defaults stay when nothing valid is stored
+  _store.loadIgnoreList(_ignored);
   _autostart_pending = _settings.autostart;
 }
 
@@ -130,6 +176,8 @@ void DetectorModule::help(cmdch::Reply& reply) {
   reply.line("det list [n] - drones heard now");
   reply.line("det log [all] - past detections");
   reply.line("det autostart on|off; det update <s>|off");
+  reply.line("det possible on|off - WiFi that looks like a drone");
+  reply.line("det ignore [n|clear] - possible drones not to report");
   reply.line("det selftest - check decoder and alert");
 }
 
@@ -188,12 +236,13 @@ void DetectorModule::describeStart(char* dest, size_t dest_size) const {
 void DetectorModule::showStatus(cmdch::Reply& reply) {
   if (!_running) {
     reply.printf("detect OFF, autostart %s", onOff(_settings.autostart));
+    const char* possible = _settings.possible_enabled ? "" : " | possible off";
     if (_settings.update_secs > 0) {
-      reply.printf("radios: wifi %s, ble %s | updates: %u s", onOff(_settings.wifi_enabled),
-                   onOff(_settings.ble_enabled), (unsigned)_settings.update_secs);
+      reply.printf("radios: wifi %s, ble %s | updates: %u s%s", onOff(_settings.wifi_enabled),
+                   onOff(_settings.ble_enabled), (unsigned)_settings.update_secs, possible);
     } else {
-      reply.printf("radios: wifi %s, ble %s | updates: off", onOff(_settings.wifi_enabled),
-                   onOff(_settings.ble_enabled));
+      reply.printf("radios: wifi %s, ble %s | updates: off%s", onOff(_settings.wifi_enabled),
+                   onOff(_settings.ble_enabled), possible);
     }
     return;
   }
@@ -223,8 +272,16 @@ void DetectorModule::showStatus(cmdch::Reply& reply) {
   }
 
   reply.printf("rid: %u decoded, %u rejected", (unsigned)_rid_decoded, (unsigned)_rid_rejected);
-  int visible = _tracker.visibleCount();
-  reply.printf("now: %d %s | alerts: %u", visible, visible == 1 ? "drone" : "drones", (unsigned)_alerts_sent);
+  int drones = _tracker.visibleCount(TRACK_REMOTE_ID);
+  int possible = _tracker.visibleCount(TRACK_NETWORK);
+  char now_text[48];
+  int used = snprintf(now_text, sizeof(now_text), "now: %d %s", drones, drones == 1 ? "drone" : "drones");
+  if (!_settings.possible_enabled) {
+    snprintf(&now_text[used], sizeof(now_text) - used, " (possible off)");
+  } else if (possible > 0) {
+    snprintf(&now_text[used], sizeof(now_text) - used, ", %d possible", possible);
+  }
+  reply.printf("%s | alerts: %u", now_text, (unsigned)_alerts_sent);
 
   if (counters.dropped_frames > 0) {
     reply.printf("dropped: %u frames", (unsigned)counters.dropped_frames);
@@ -341,6 +398,76 @@ void DetectorModule::setUpdate(const char* value, cmdch::Reply& reply) {
   reply.printf("Updates every %u s%s", (unsigned)_settings.update_secs, saveNote());
 }
 
+void DetectorModule::setPossible(bool enable, cmdch::Reply& reply) {
+  _settings.possible_enabled = enable;
+  if (!enable) {
+    _tracker.dropNetworks();   // no "lost" alerts for what we stop looking at ourselves
+  }
+  reply.printf("Possible-drone alerts %s%s", onOff(enable), saveNote());
+}
+
+bool DetectorModule::isIgnored(const uint8_t* address) const {
+  for (int i = 0; i < _ignored.count; i++) {
+    if (memcmp(_ignored.entries[i].address, address, 6) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// "det ignore": show the list; "det ignore clear": empty it; "det ignore <n>": add
+// possible drone number n of 'det list'.
+void DetectorModule::ignoreCommand(const char* argument, cmdch::Reply& reply) {
+  if (*argument == 0) {
+    if (_ignored.count == 0) {
+      reply.line("Ignore list is empty");
+      return;
+    }
+    for (int i = 0; i < _ignored.count; i++) {
+      const IgnoredNetwork& entry = _ignored.entries[i];
+      const uint8_t* a = entry.address;
+      if (entry.name[0]) {
+        reply.printf("%d. \"%s\" %02X:%02X:%02X:%02X:%02X:%02X", i + 1, entry.name, a[0], a[1], a[2], a[3], a[4], a[5]);
+      } else {
+        reply.printf("%d. hidden %02X:%02X:%02X:%02X:%02X:%02X", i + 1, a[0], a[1], a[2], a[3], a[4], a[5]);
+      }
+    }
+    return;
+  }
+
+  if (strcmp(argument, "clear") == 0) {
+    _ignored.count = 0;
+    reply.printf("Ignore list cleared%s", _store.saveIgnoreList(_ignored) ? "" : " (NOT saved: storage error)");
+    return;
+  }
+
+  long number = parseNumber(argument);
+  const Track* track = number > 0 ? _tracker.visible((int)number) : NULL;
+  if (track == NULL) {
+    reply.printf("No drone number %s (see 'det list')", argument);
+    return;
+  }
+  if (track->kind != TRACK_NETWORK) {
+    reply.line("Only a possible drone can be ignored, not one with Remote ID");
+    return;
+  }
+  if (_ignored.count >= IGNORE_CAPACITY) {
+    reply.printf("Ignore list is full (%d). Use 'det ignore clear'", IGNORE_CAPACITY);
+    return;
+  }
+
+  IgnoredNetwork& entry = _ignored.entries[_ignored.count++];
+  memcpy(entry.address, track->addresses[0], 6);
+  strncpy(entry.name, track->network_name, sizeof(entry.name) - 1);
+  entry.name[sizeof(entry.name) - 1] = 0;
+
+  char label[2 * rid::ID_SIZE + 1];
+  trackLabel(*track, label, sizeof(label));
+  _tracker.release(_tracker.at((int)(track - &_tracker.at(0))));   // gone from the list, without a "lost" alert
+  reply.printf("Ignoring %s from now on%s", label,
+               _store.saveIgnoreList(_ignored) ? "" : " (NOT saved: storage error)");
+}
+
 /* ------------------------------ frames, tracking, alerts ------------------------------ */
 
 // Decodes one frame and hands the result to a tracker. The same path serves the radio
@@ -355,7 +482,9 @@ Track* DetectorModule::feed(const Frame& frame, Tracker& tracker, uint32_t& deco
     return NULL;
   }
   if (result != rid::DECODED) {
-    return NULL;
+    // not Remote ID; it can still be a network that looks like a drone's
+    bool look = frame.transport == TRANSPORT_WIFI && _settings.possible_enabled;
+    return look ? feedNetwork(frame, tracker, true) : NULL;
   }
   decoded++;
   const uint8_t trackable = rid::HAS_BASIC_ID | rid::HAS_LOCATION | rid::HAS_SYSTEM | rid::HAS_OPERATOR_ID;
@@ -363,6 +492,21 @@ Track* DetectorModule::feed(const Frame& frame, Tracker& tracker, uint32_t& deco
     return NULL;   // only free text or authentication data: nothing to track
   }
   return tracker.update(frame, report, _now, _position.ownPosition());
+}
+
+// A WiFi frame without Remote ID: is it a network with a drone's name or maker?
+// Any other network is forgotten here; nothing about it is kept.
+Track* DetectorModule::feedNetwork(const Frame& frame, Tracker& tracker, bool use_ignore_list) {
+  Network network;
+  DroneMatch match;
+  if (!readNetwork(frame.data, frame.len, network) || !heardOnOwnChannel(network, frame.channel) ||
+      !matchDroneNetwork(network, match)) {
+    return NULL;
+  }
+  if (use_ignore_list && isIgnored(network.address)) {
+    return NULL;
+  }
+  return tracker.updateNetwork(frame, network, match, _now);
 }
 
 // At most ALERTS_PER_MINUTE alerts in any minute. Whoever is refused tries again later.
@@ -400,15 +544,14 @@ void DetectorModule::driveAlerts(cmdch::CommandChannel& channel) {
                  _now - track.last_alert_at >= (uint32_t)_settings.update_secs * 1000 && allowAlert()) {
         cmdch::Reply alert(channel.sink(), channel.maxMessageLen(), true);
         describeUpdate(track, own, alert);
-        track.last_alert_at = _now;
-        track.heard_since_alert = false;
+        _tracker.markUpdated(track, _now);
       }
     }
 
     if (track.state == TRACK_LOST && allowAlert()) {
       cmdch::Reply alert(channel.sink(), channel.maxMessageLen(), true);
       describeLost(track, alert);
-      _tracker.release(track);
+      _tracker.releaseLost(track, _now);
     }
   }
 }
@@ -423,6 +566,27 @@ static void makeSampleFrame(Frame& frame, uint8_t transport, const uint8_t* data
   memcpy(frame.address, rid_samples::TRANSMITTER_ADDRESS, sizeof(frame.address));
   frame.len = (uint16_t)len;
   memcpy(frame.data, data, len);
+}
+
+// A beacon of a network called "TELLO-SELFTEST", from an address of no particular maker.
+static void makeSampleNetworkFrame(Frame& frame) {
+  static const uint8_t BEACON[] = {
+    0x80, 0x00, 0x00, 0x00,                          // beacon
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,              // to everybody
+    0x02, 0x54, 0x45, 0x53, 0x54, 0x01,              // from
+    0x02, 0x54, 0x45, 0x53, 0x54, 0x01,              // network address
+    0x00, 0x00,                                      // sequence
+    0, 0, 0, 0, 0, 0, 0, 0, 0x64, 0x00, 0x01, 0x04,  // timestamp, interval, capabilities
+    0x00, 14, 'T', 'E', 'L', 'L', 'O', '-', 'S', 'E', 'L', 'F', 'T', 'E', 'S', 'T',
+    0x03, 0x01, 0x06,                                // channel 6
+  };
+  memset(&frame, 0, offsetof(Frame, data));
+  frame.transport = TRANSPORT_WIFI;
+  frame.rssi = -50;
+  frame.channel = 6;
+  memcpy(frame.address, &BEACON[10], sizeof(frame.address));
+  frame.len = sizeof(BEACON);
+  memcpy(frame.data, BEACON, sizeof(BEACON));
 }
 
 static bool sampleDroneTracked(const Tracker& tracker, bool expect_operator) {
@@ -481,17 +645,27 @@ void DetectorModule::selfTest(cmdch::Reply& reply) {
   feed(_frame, tracker, decoded, rejected);
   bool reject_ok = rejected == rejected_before + 1 && tracker.visibleCount() == 0;
 
+  // a network with a drone's name becomes a possible drone, whatever the 'det possible' setting
+  tracker.clear();
+  makeSampleNetworkFrame(_frame);
+  feedNetwork(_frame, tracker, false);
+  bool network_ok = tracker.visibleCount(TRACK_NETWORK) == 1 &&
+                    strcmp(tracker.visible(1)->network_name, "TELLO-SELFTEST") == 0 &&
+                    strcmp(tracker.visible(1)->match_label, "DJI Tello") == 0;
+
   // the intact beacon last: its drone stays in the table for the sample alert
+  tracker.clear();
   makeSampleFrame(_frame, TRANSPORT_WIFI, rid_samples::WIFI_BEACON, sizeof(rid_samples::WIFI_BEACON));
   feed(_frame, tracker, decoded, rejected);
   bool beacon_ok = sampleDroneTracked(tracker, true);
   bool alert_ok = beacon_ok && tracker.readyToAnnounce(*tracker.visible(1), _now);
 
-  bool all_ok = ble_ok && beacon_ok && nan_ok && reject_ok && alert_ok;
+  bool all_ok = ble_ok && beacon_ok && nan_ok && reject_ok && network_ok && alert_ok;
   reply.printf("selftest %s", all_ok ? "OK" : "FAILED");
   reply.printf("ble %s, wifi beacon %s, wifi nan %s", ble_ok ? "ok" : "FAIL", beacon_ok ? "ok" : "FAIL",
                nan_ok ? "ok" : "FAIL");
   reply.printf("damaged frame %s", reject_ok ? "rejected" : "NOT rejected");
+  reply.printf("possible drone %s", network_ok ? "ok" : "FAIL");
   if (alert_ok) {
     reply.line("sample alert:");
     describeNew(*tracker.visible(1), _position.ownPosition(), reply);
@@ -563,11 +737,16 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
     setUpdate(value, reply);
     return true;
   }
+  if (strcmp(sub, "ignore") == 0) {
+    ignoreCommand(value, reply);
+    return true;
+  }
 
   bool is_autostart = strcmp(sub, "autostart") == 0;
   bool is_wifi = strcmp(sub, "wifi") == 0;
   bool is_ble = strcmp(sub, "ble") == 0;
-  if (is_autostart || is_wifi || is_ble) {
+  bool is_possible = strcmp(sub, "possible") == 0;
+  if (is_autostart || is_wifi || is_ble || is_possible) {
     int choice = parseOnOff(value);
     if (choice < 0) {
       reply.printf("Usage: det %s on|off", sub);
@@ -576,13 +755,16 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
     if (is_autostart) {
       _settings.autostart = choice == 1;
       reply.printf("Autostart %s%s", onOff(_settings.autostart), saveNote());
+    } else if (is_possible) {
+      setPossible(choice == 1, reply);
     } else {
       setRadio(is_wifi, choice == 1, reply);
     }
     return true;
   }
 
-  reply.line("Usage: det [on|off|list|log|ch|selftest] | det autostart|wifi|ble on|off | det update <s>|off");
+  reply.line("Usage: det [on|off|list|log|ch|selftest] | det autostart|wifi|ble|possible on|off | "
+             "det update <s>|off | det ignore [n|clear]");
   return true;
 }
 

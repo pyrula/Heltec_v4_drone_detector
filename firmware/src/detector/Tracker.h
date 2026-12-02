@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "../cmd_channel/CommandChannel.h"
+#include "DronePatterns.h"
 #include "RemoteId.h"
 #include "ScanBackend.h"
 
@@ -14,6 +15,10 @@
 // its position arrive in separate frames. The tracker puts those pieces together:
 // frames from a known address go to that drone, and two pictures that turn out to
 // carry the same identifier are merged into one.
+//
+// Besides drones that identify themselves (Remote ID), it tracks "possible drones":
+// WiFi networks whose name or maker is typical for a drone. Those have no position;
+// the signal strength is all there is to report.
 //
 // No hardware dependencies. The tables live in memory handed in by the owner, so on
 // the ESP32 they can be placed in external RAM.
@@ -26,6 +31,15 @@ const uint32_t ANNOUNCE_COMPLETE_MILLIS = 2000;  // identifier and position know
 const uint32_t ANNOUNCE_WITH_ID_MILLIS = 3000;   // identifier known: wait this long for a position
 const uint32_t ANNOUNCE_ANYWAY_MILLIS = 6000;    // no identifier yet: report the drone anyway after this
 const uint32_t LOST_AFTER_MILLIS = 90000;        // silence after which a drone counts as gone
+
+// A possible drone that was reported lost is not reported again for this long, so a
+// network at the edge of range cannot cause a series of alerts. It is still tracked
+// and listed in the meantime, and reported when the time is over.
+// Kept short on purpose: a drone that comes back after a battery change must not go
+// unreported for long. Being silent for LOST_AFTER_MILLIS before "lost" already
+// spaces the alerts of one network.
+const uint32_t QUIET_AFTER_LOST_MILLIS = 60000;
+const int QUIET_CAPACITY = 8;                    // networks remembered that way
 
 const int MAX_TRACK_ADDRESSES = 2;
 const int TRACK_CAPACITY = 8;
@@ -49,6 +63,11 @@ enum SeenVia : uint8_t {
   SEEN_BLE = 0x02,
 };
 
+enum TrackKind : uint8_t {
+  TRACK_REMOTE_ID = 0,   // a drone that identifies itself
+  TRACK_NETWORK,         // a WiFi network that looks like a drone's: a "possible drone"
+};
+
 enum TrackState : uint8_t {
   TRACK_FREE = 0,
   TRACK_NEW,         // heard, first alert not sent yet
@@ -58,6 +77,7 @@ enum TrackState : uint8_t {
 
 struct Track {
   uint8_t state;
+  uint8_t kind;                                  // TrackKind
   uint8_t seen_via;                              // SeenVia bits
   uint8_t address_count;
   uint8_t addresses[MAX_TRACK_ADDRESSES][6];
@@ -80,11 +100,23 @@ struct Track {
 
   bool closest_known;
   float closest_m;                               // smallest distance to us so far
+
+  // TRACK_NETWORK only. Its 'rssi' is smoothed over the latest frames, because
+  // the change of the signal strength is the only hint of its movement.
+  char network_name[MAX_NETWORK_NAME_LEN + 1];   // "" while the name is hidden
+  uint8_t matched_by;                            // MatchedBy bits
+  const char* match_label;                       // "DJI Tello", "maker DJI"
+  int16_t rssi_x8;                               // the smoothed value in steps of 1/8 dBm
+  int8_t strongest_rssi;
+  int8_t reported_rssi;                          // what the previous alert said
+  bool quiet;                                    // came back soon after "lost": no alerts ...
+  uint32_t quiet_until;                          // ... before this time
 };
 
 struct LogEntry {
   uint16_t serial;                               // 0 = unused; counts up with every detection
   bool active;                                   // still being tracked
+  uint8_t kind;                                  // TrackKind
   uint8_t seen_via;
   uint32_t first_seen;
   uint32_t last_seen;
@@ -117,16 +149,26 @@ public:
   // is full and this transmitter is weaker than every tracked one.
   Track* update(const Frame& frame, const rid::Report& report, uint32_t now, const Position& own);
 
+  // Takes in one frame of a network that matched a drone pattern. Returns its track;
+  // the track of the Remote ID drone when that transmitter is already known as one;
+  // or NULL when the table is full. A possible drone never displaces a Remote ID drone.
+  Track* updateNetwork(const Frame& frame, const Network& network, const DroneMatch& match, uint32_t now);
+  void dropNetworks();   // forget the possible drones without a word
+
   int capacity() const { return _capacity; }
   Track& at(int index) { return _tracks[index]; }
   const Track& at(int index) const { return _tracks[index]; }
   int visibleCount() const;                      // drones heard recently (not yet counted as lost)
+  int visibleCount(uint8_t kind) const;          // ... of one TrackKind
   const Track* visible(int number) const;        // 1-based, in table order; NULL if there is no such drone
 
   bool readyToAnnounce(const Track& track, uint32_t now) const;
   void markAnnounced(Track& track, uint32_t now);
+  void markUpdated(Track& track, uint32_t now);  // an update alert went out
   bool hasGoneSilent(const Track& track, uint32_t now) const;
   void release(Track& track);                    // drone gone: close its log entry, free the slot
+  void releaseLost(Track& track, uint32_t now);  // the same after its "lost" alert went out
+  uint32_t quietMillisLeft(const Track& track, uint32_t now) const;   // 0 = alerts are not held back
 
   int logCount() const;
   const LogEntry* logEntry(int age_rank) const;  // 0 = newest
@@ -137,7 +179,7 @@ public:
 private:
   Track* findByAddress(const uint8_t* address);
   Track* findById(const rid::BasicId& id, const Track* except);
-  Track* allocate(int8_t rssi);
+  Track* allocate(int8_t rssi, uint8_t kind);
   void addAddress(Track& track, const uint8_t* address);
   void merge(Track& from, Track& into);
   LogEntry* logEntryOf(const Track& track);
@@ -150,9 +192,17 @@ private:
   uint16_t _next_serial;
   uint32_t _ignored_frames;
   uint32_t _evicted_tracks;
+
+  struct QuietNetwork {   // a possible drone that was reported lost a short while ago
+    bool used;
+    uint8_t address[6];
+    uint32_t until;
+  };
+  QuietNetwork _quiet[QUIET_CAPACITY];
 };
 
 // What to call a drone: its identifier, or "noID-" plus the end of its address.
+// A possible drone: its network name in quotes, or "hidden" plus its address.
 void trackLabel(const Track& track, char* dest, size_t dest_size);
 
 // Texts for the command channel. Each adds lines to 'reply'.
