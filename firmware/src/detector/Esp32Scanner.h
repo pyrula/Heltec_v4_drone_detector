@@ -43,6 +43,7 @@ private:
   const char* _wifi_error;
   uint8_t _hop_index;
   uint32_t _last_hop;
+  uint32_t _dwell;        // how long to stay on the current channel
 
   volatile bool _ble_wanted;
   char _ble_error[48];

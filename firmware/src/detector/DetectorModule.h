@@ -3,17 +3,23 @@
 #include "../cmd_channel/CommandChannel.h"
 #include "RemoteId.h"
 #include "ScanBackend.h"
+#include "Tracker.h"
 
 // The "det" commands of the command channel: WiFi/Bluetooth detection.
 //
 //   det                     state and counters
 //   det on | off            start / stop listening (not kept across a reboot)
+//   det list [n]            drones heard now; with a number, everything known about one
+//   det log [all]           past detections, newest first
 //   det autostart on | off  whether detection starts by itself after a reboot (stored)
+//   det update <s> | off    how often a drone that stays in range is reported again (stored)
 //   det wifi on | off       use the WiFi radio (stored)
 //   det ble on | off        use the Bluetooth radio (stored)
 //   det ch                  WiFi frames seen per channel
-//   det rid                 the Remote ID transmitter heard last
-//   det selftest            runs sample Remote ID frames through the decoder, no radio needed
+//   det selftest            runs sample Remote ID frames through decoder, tracker and alert text
+//
+// Alerts are sent by the module itself: when a drone appears, while it stays (at the
+// update interval) and when it has gone.
 //
 // This class has no hardware dependencies; the radio is behind det::ScanBackend.
 
@@ -21,31 +27,15 @@ namespace det {
 
 const uint32_t AUTOSTART_DELAY_MILLIS = 8000;   // lets the rest of the firmware start first
 const uint32_t RATE_WINDOW_MILLIS = 5000;
-const int MAX_FRAMES_PER_PASS = 8;   // frames decoded in one main loop pass
+const int MAX_FRAMES_PER_PASS = 8;              // frames decoded in one main loop pass
 
-// The Remote ID transmitter heard last. Bluetooth sends one message per advertisement,
-// so the picture of one transmitter builds up over several frames.
-struct LastSeen {
-  bool valid;
-  uint8_t transport;
-  uint8_t channel;
-  int8_t rssi;
-  uint8_t address[6];
-  uint32_t seen_at;        // millis of the latest frame
-
-  bool has_id;
-  rid::BasicId id;
-  bool has_location;
-  rid::Location location;
-  bool has_system;
-  rid::System system;
-  bool has_operator_id;
-  rid::OperatorId operator_id;
-};
+const int ALERTS_PER_MINUTE = 6;                // so a busy sky cannot flood the message queue
+const uint32_t ALERT_WINDOW_MILLIS = 60000;
+const int LOG_LINES_DEFAULT = 5;
 
 class DetectorModule : public cmdch::Module {
 public:
-  DetectorModule(ScanBackend& backend, SettingsStore& store);
+  DetectorModule(ScanBackend& backend, SettingsStore& store, Tracker& tracker, PositionSource& position);
 
   void begin();   // loads the settings; call once at boot
 
@@ -55,10 +45,11 @@ public:
   void loop(cmdch::CommandChannel& channel, uint32_t now_millis) override;
 
   bool isRunning() const { return _running; }
+  const Settings& settings() const { return _settings; }
   uint32_t decodedFrames() const { return _rid_decoded; }
   uint32_t rejectedFrames() const { return _rid_rejected; }
-  const LastSeen& lastSeen() const { return _last; }
-  const Settings& settings() const { return _settings; }
+  uint32_t alertsSent() const { return _alerts_sent; }
+  const Tracker& tracker() const { return _tracker; }
 
 private:
   bool start();
@@ -66,21 +57,27 @@ private:
   void describeStart(char* dest, size_t dest_size) const;
   void showStatus(cmdch::Reply& reply);
   void showChannels(cmdch::Reply& reply);
-  void showRemoteId(cmdch::Reply& reply);
+  void showList(const char* argument, cmdch::Reply& reply);
+  void showLog(const char* argument, cmdch::Reply& reply);
   void selfTest(cmdch::Reply& reply);
-  void handleFrame(const Frame& frame);
-  void remember(const Frame& frame, const rid::Report& report);
   void setRadio(bool is_wifi, bool enable, cmdch::Reply& reply);
+  void setUpdate(const char* value, cmdch::Reply& reply);
   const char* saveNote();
+
+  Track* feed(const Frame& frame, Tracker& tracker, uint32_t& decoded, uint32_t& rejected);
+  void driveAlerts(cmdch::CommandChannel& channel);
+  bool allowAlert();
 
   ScanBackend& _backend;
   SettingsStore& _store;
+  Tracker& _tracker;
+  PositionSource& _position;
   Settings _settings;
 
   bool _running;
   bool _wifi_active;
   bool _ble_active;
-  uint32_t _now;          // time of the last loop() pass
+  uint32_t _now;          // time of the latest loop() pass
   uint32_t _started_at;
 
   bool _first_loop_done;
@@ -94,14 +91,12 @@ private:
 
   uint32_t _rid_decoded;     // Remote ID frames read successfully
   uint32_t _rid_rejected;    // frames that claimed to be Remote ID but were damaged
-  LastSeen _last;
   Frame _frame;              // work buffer for the frame being handled
+
+  uint32_t _alerts_sent;
+  uint32_t _alert_times[ALERTS_PER_MINUTE];   // when the latest alerts went out (ring)
+  int _alert_next;
+  int _alerts_recorded;
 };
-
-// "45s", "12m 05s", "3h 07m", "2d 04h"
-void formatDuration(uint32_t seconds, char* dest, size_t dest_size);
-
-// Degrees * 10^7 as text with 5 decimals (about 1 m), e.g. "52.22968" or "-70.64827"
-void formatCoordinate(int32_t value_e7, char* dest, size_t dest_size);
 
 }  // namespace det

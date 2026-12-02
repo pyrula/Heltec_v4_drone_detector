@@ -60,10 +60,15 @@ public:
   virtual bool pollFrame(Frame& dest) = 0;
 };
 
+const uint16_t DEFAULT_UPDATE_SECS = 60;
+const int MIN_UPDATE_SECS = 10;
+const int MAX_UPDATE_SECS = 3600;
+
 struct Settings {
   bool autostart = false;      // start detection by itself after a reboot
   bool wifi_enabled = true;
   bool ble_enabled = true;
+  uint16_t update_secs = DEFAULT_UPDATE_SECS;   // repeat alert for a drone that stays; 0 = off
 };
 
 const size_t SETTINGS_BLOB_SIZE = 8;

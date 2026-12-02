@@ -8,19 +8,25 @@
 
 #include "RemoteId.h"
 
-// Time spent on one WiFi channel. A little over the usual 102.4 ms beacon interval,
-// so every access point (and every Remote ID beacon) on the channel is heard once.
-#define WIFI_DWELL_MILLIS 110
+// Time spent on one WiFi channel: 90..149 ms, chosen at random for every hop.
+// A fixed time would give the hopping a fixed rhythm, and a drone that transmits in
+// a similar rhythm (once a second, say) could stay out of step with our visits to
+// its channel for a long time. Measured before this change: always about 10 s.
+#define WIFI_DWELL_MIN_MILLIS    90
+#define WIFI_DWELL_SPREAD_MILLIS 60
 
-// Channel 6 comes round every fourth step: Remote ID over WiFi NAN is always there,
-// and most Remote ID beacons are too.
-static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 3, 6, 4, 5, 7, 6, 8, 9, 10, 6, 11, 12, 13 };
+// Channel 6 gets every third step. Remote ID over WiFi NAN is always there, and the
+// standard lets a drone send its beacons there just once a second; on any other
+// channel it has to send five a second, so a shorter share is enough to catch one.
+static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 6, 3, 4, 6, 5, 7, 6, 8, 9, 6, 10, 11, 6, 12, 13 };
 #define HOP_SEQUENCE_LEN (sizeof(HOP_SEQUENCE) / sizeof(HOP_SEQUENCE[0]))
 
-// Bluetooth scan timing, in units of 0.625 ms: listen 50 ms out of every 100 ms.
-// The rest is left for the connection to the phone and for WiFi.
+// Bluetooth scan timing, in units of 0.625 ms: listen 20 ms out of every 100 ms.
+// One radio serves WiFi and Bluetooth in turns. Bluetooth Remote ID repeats several
+// times a second on three channels and is caught quickly even with a small share;
+// WiFi needs the time, because it has 13 channels to visit.
 #define BLE_SCAN_INTERVAL 160
-#define BLE_SCAN_WINDOW   80
+#define BLE_SCAN_WINDOW   32
 
 #define WIFI_SUBTYPE_BEACON 8
 #define WIFI_FCS_LEN        4
@@ -32,7 +38,8 @@ static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 3, 6, 4, 5, 7, 6, 8, 9, 10, 6, 
 Esp32Scanner* Esp32Scanner::_instance = NULL;
 
 Esp32Scanner::Esp32Scanner()
-    : _wifi_running(false), _wifi_error(""), _hop_index(0), _last_hop(0), _ble_wanted(false),
+    : _wifi_running(false), _wifi_error(""), _hop_index(0), _last_hop(0), _dwell(WIFI_DWELL_MIN_MILLIS),
+      _ble_wanted(false),
       _wifi_frames(0), _wifi_beacons(0), _ble_adverts(0), _dropped_frames(0), _queue(NULL), _queue_head(0),
       _queue_count(0) {
   portMUX_INITIALIZE(&_queue_lock);
@@ -164,8 +171,9 @@ bool Esp32Scanner::startWifi() {
     return false;
   }
 
-  _hop_index = 0;
+  _hop_index = esp_random() % HOP_SEQUENCE_LEN;   // no fixed starting point either
   _last_hop = millis();
+  _dwell = WIFI_DWELL_MIN_MILLIS;
   esp_wifi_set_channel(HOP_SEQUENCE[_hop_index], WIFI_SECOND_CHAN_NONE);
 
   _wifi_error = "";
@@ -184,8 +192,9 @@ void Esp32Scanner::stopWifi() {
 }
 
 void Esp32Scanner::loop(uint32_t now_millis) {
-  if (_wifi_running && now_millis - _last_hop >= WIFI_DWELL_MILLIS) {
+  if (_wifi_running && now_millis - _last_hop >= _dwell) {
     _last_hop = now_millis;
+    _dwell = WIFI_DWELL_MIN_MILLIS + esp_random() % WIFI_DWELL_SPREAD_MILLIS;
     _hop_index = (_hop_index + 1) % HOP_SEQUENCE_LEN;
     esp_wifi_set_channel(HOP_SEQUENCE[_hop_index], WIFI_SECOND_CHAN_NONE);
   }
