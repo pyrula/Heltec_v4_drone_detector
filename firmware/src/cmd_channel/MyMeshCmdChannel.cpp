@@ -151,9 +151,20 @@ void MyMesh::deliverCmdChannelText(const char* text, bool notify_ui) {
 
   if (_listener) {
     if (notify_ui) {   // alerts also go to the display (and buzzer), answers do not
+      // The display font has no degree sign and would show a block for it: spell it out.
       char preview[MAX_TEXT_LEN + 1];
-      memcpy(preview, message, message_len);
-      preview[message_len] = 0;
+      int preview_len = 0;
+      for (int k = 0; k < message_len && preview_len < MAX_TEXT_LEN; k++) {
+        bool degree_sign = (uint8_t)message[k] == 0xC2 && k + 1 < message_len && (uint8_t)message[k + 1] == 0xB0;
+        if (degree_sign && preview_len + 3 <= MAX_TEXT_LEN) {
+          memcpy(&preview[preview_len], "deg", 3);
+          preview_len += 3;
+          k++;   // the second byte of the sign
+        } else {
+          preview[preview_len++] = message[k];
+        }
+      }
+      preview[preview_len] = 0;
 
       ChannelDetails details;
       getChannel(channel_idx, details);

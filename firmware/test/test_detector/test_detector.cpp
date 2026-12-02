@@ -600,7 +600,7 @@ TEST(DetectorAlerts, DistanceAndDirectionWhenOwnPositionIsKnown) {
   EXPECT_EQ(rig.sink.alerts()[0],
             "DRONE TEST1234567890ABCDEF (RID WiFi) rssi -61\n"
             "drone 52.22968,21.01223 height 85 m, 12.5 m/s\n"
-            "300 m N of you | takeoff 660 m NW");
+            "300 m N (0\xC2\xB0) of you | takeoff 660 m NW (312\xC2\xB0)");
 }
 
 TEST(DetectorAlerts, BluetoothAlertWaitsForIdentifierAndPosition) {
@@ -750,8 +750,8 @@ TEST(DetectorTracking, TwoDronesAreKeptApart) {
 
   EXPECT_EQ(rig.sink.alerts().size(), 2u);
   EXPECT_EQ(rig.run("det list"),
-            "1. TEST-ALPHA 300 m N, height 85 m, rssi -55, 2s ago\n"
-            "2. TEST-BRAVO 570 m NE, height 85 m, rssi -80, 2s ago");
+            "1. TEST-ALPHA 300 m N (0\xC2\xB0), height 85 m, rssi -55, 2s ago\n"
+            "2. TEST-BRAVO 570 m NE (67\xC2\xB0), height 85 m, rssi -80, 2s ago");
   EXPECT_NE(rig.run("det").find("now: 2 drones | alerts: 2"), std::string::npos);
 }
 
@@ -768,7 +768,7 @@ TEST(DetectorAlerts, UpdatesComeAtTheConfiguredIntervalWhileTheDroneStays) {
 
   rig.hearBeaconFor(3000);
   ASSERT_EQ(rig.sink.alerts().size(), 2u);
-  EXPECT_EQ(rig.sink.alerts()[1], "DRONE TEST1234567890ABCDEF: 300 m N, height 85 m, rssi -61");
+  EXPECT_EQ(rig.sink.alerts()[1], "DRONE TEST1234567890ABCDEF: 300 m N (0\xC2\xB0), height 85 m, rssi -61");
 
   rig.hearBeaconFor(60000);
   EXPECT_EQ(rig.sink.alerts().size(), 3u);
@@ -928,13 +928,13 @@ TEST(DetectorCommands, ListAndDetails) {
   rig.advance(100);
   rig.advance(7000);
 
-  EXPECT_EQ(rig.run("det list"), "1. TEST1234567890ABCDEF 300 m N, height 85 m, rssi -72, 7s ago");
+  EXPECT_EQ(rig.run("det list"), "1. TEST1234567890ABCDEF 300 m N (0\xC2\xB0), height 85 m, rssi -72, 7s ago");
   EXPECT_EQ(rig.run("det list 1"),
             "TEST1234567890ABCDEF multirotor, airborne\n"
             "RID WiFi ch 11, rssi -72, tracked 0s, last 7s ago\n"
             "drone 52.22968,21.01223 height 85 m, 12.5 m/s, 215 deg\n"
             "takeoff 52.23100,21.00500\n"
-            "300 m N of you | takeoff 660 m NW\n"
+            "300 m N (0\xC2\xB0) of you | takeoff 660 m NW (312\xC2\xB0)\n"
             "operator POL1234567890ABC");
   EXPECT_EQ(rig.run("det list 2"), "No drone number 2 (see 'det list')");
   EXPECT_EQ(rig.run("det list x"), "No drone number x (see 'det list')");

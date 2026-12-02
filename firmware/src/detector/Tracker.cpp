@@ -588,7 +588,9 @@ static const char* operatorWord(const rid::System& system) {
   return system.operator_location_type == rid::OPERATOR_AT_TAKEOFF ? "takeoff" : "pilot";
 }
 
-// "310 m NE"
+// "310 m NE (42°)": the compass point to grasp it at a glance, the degrees to be exact.
+// The degree sign is UTF-8, two bytes; the display, which has no such character, gets
+// "deg" instead (see MyMesh::deliverCmdChannelText).
 static bool formatBearing(const Position& own, int32_t lat_e7, int32_t lon_e7, char* dest, size_t dest_size) {
   Distance distance = distanceTo(own, lat_e7, lon_e7);
   if (!distance.valid) {
@@ -596,7 +598,8 @@ static bool formatBearing(const Position& own, int32_t lat_e7, int32_t lon_e7, c
   }
   char meters[16];
   formatDistance(distance.meters, meters, sizeof(meters));
-  snprintf(dest, dest_size, "%s %s", meters, compassPoint(distance.bearing_deg));
+  snprintf(dest, dest_size, "%s %s (%u\xC2\xB0)", meters, compassPoint(distance.bearing_deg),
+           (unsigned)distance.bearing_deg);
   return true;
 }
 
