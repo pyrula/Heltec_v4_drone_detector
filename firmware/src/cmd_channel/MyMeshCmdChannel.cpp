@@ -1,0 +1,162 @@
+#ifdef WITH_CMD_CHANNEL
+
+// Glue between MyMesh (the companion firmware) and the command channel.
+//
+// The channel is an ordinary group channel named CMD_CHANNEL_NAME. It is created on first
+// boot with a random secret, so nobody else can send to it. Text the app sends on it is
+// never transmitted: it is executed as a command instead. Answers and alerts are put into
+// the same message queue that holds received channel messages, so the app shows them as
+// messages from CMD_CHANNEL_SENDER, also after it was disconnected for a while.
+
+#include "../MyMesh.h"
+
+#include <string.h>
+
+#include "CommandChannel.h"
+#include "SystemModule.h"
+
+#ifndef CMD_CHANNEL_NAME
+  #define CMD_CHANNEL_NAME "NodeCmd"
+#endif
+#ifndef CMD_CHANNEL_SENDER
+  #define CMD_CHANNEL_SENDER "node"
+#endif
+
+// Companion protocol codes. Same values as the private #defines in MyMesh.cpp.
+#define CC_RESP_CODE_CHANNEL_MSG_RECV      8
+#define CC_RESP_CODE_CHANNEL_MSG_RECV_V3  17
+#define CC_PUSH_CODE_MSG_WAITING        0x83
+
+#define CC_SENDER_PREFIX      CMD_CHANNEL_SENDER ": "
+#define CC_SENDER_PREFIX_LEN  (sizeof(CC_SENDER_PREFIX) - 1)
+
+class MeshSink : public cmdch::Sink {
+public:
+  void deliver(const char* text, bool is_alert) override {
+    the_mesh.deliverCmdChannelText(text, is_alert);
+  }
+};
+
+static MeshSink mesh_sink;
+static cmdch::CommandChannel command_channel(mesh_sink, MAX_TEXT_LEN - CC_SENDER_PREFIX_LEN);
+static SystemModule system_module;
+
+int MyMesh::findCmdChannelIdx() {
+  ChannelDetails details;
+  for (int idx = 0; getChannel(idx, details); idx++) {
+    if (strncmp(details.name, CMD_CHANNEL_NAME, sizeof(details.name)) == 0) {
+      return idx;
+    }
+  }
+  return -1;
+}
+
+int MyMesh::createCmdChannel() {
+  static const uint8_t zeroes[16] = { 0 };
+
+  ChannelDetails details;
+  for (int idx = 0; getChannel(idx, details); idx++) {
+    bool is_free = details.name[0] == 0 && memcmp(details.channel.secret, zeroes, sizeof(zeroes)) == 0;
+    if (!is_free) {
+      continue;
+    }
+    memset(&details, 0, sizeof(details));
+    StrHelper::strncpy(details.name, CMD_CHANNEL_NAME, sizeof(details.name));
+    getRNG()->random(details.channel.secret, 16);   // 128-bit key, known to this node only
+    if (!setChannel(idx, details)) {
+      return -1;
+    }
+    saveChannels();
+    return idx;
+  }
+  return -1;   // all channel slots are in use
+}
+
+void MyMesh::setupCmdChannel() {
+  if (findCmdChannelIdx() < 0) {
+    createCmdChannel();
+  }
+  command_channel.addModule(&system_module);
+}
+
+void MyMesh::loopCmdChannel() {
+  command_channel.loop(millis());
+}
+
+bool MyMesh::interceptCmdChannelMsg(uint8_t channel_idx, const char* text, int len) {
+  ChannelDetails details;
+  if (!getChannel(channel_idx, details)) {
+    return false;
+  }
+  if (strncmp(details.name, CMD_CHANNEL_NAME, sizeof(details.name)) != 0) {
+    return false;
+  }
+  if (len > 0) {
+    command_channel.submit(text, len);
+  }
+  return true;   // handled here, must not be transmitted
+}
+
+void MyMesh::deliverCmdChannelText(const char* text, bool notify_ui) {
+  int channel_idx = findCmdChannelIdx();
+  if (channel_idx < 0) {   // deleted in the app while running
+    channel_idx = createCmdChannel();
+  }
+  if (channel_idx < 0) {
+    return;
+  }
+
+  // same frame layout as MyMesh::onChannelMessageRecv()
+  uint8_t frame[MAX_FRAME_SIZE];
+  int i = 0;
+  if (app_target_ver >= 3) {
+    frame[i++] = CC_RESP_CODE_CHANNEL_MSG_RECV_V3;
+    frame[i++] = 0;   // SNR: not received over the radio
+    frame[i++] = 0;   // reserved1
+    frame[i++] = 0;   // reserved2
+  } else {
+    frame[i++] = CC_RESP_CODE_CHANNEL_MSG_RECV;
+  }
+  frame[i++] = (uint8_t)channel_idx;
+  frame[i++] = 0xFF;   // path_len: not a flood packet
+  frame[i++] = TXT_TYPE_PLAIN;
+  uint32_t timestamp = getRTCClock()->getCurrentTime();
+  memcpy(&frame[i], &timestamp, 4);
+  i += 4;
+
+  char* message = (char*)&frame[i];   // "<sender>: <text>", like any channel message
+  int text_len = strlen(text);
+  if (text_len > (int)(MAX_TEXT_LEN - CC_SENDER_PREFIX_LEN)) {
+    text_len = MAX_TEXT_LEN - CC_SENDER_PREFIX_LEN;
+  }
+  memcpy(message, CC_SENDER_PREFIX, CC_SENDER_PREFIX_LEN);
+  memcpy(message + CC_SENDER_PREFIX_LEN, text, text_len);
+  int message_len = CC_SENDER_PREFIX_LEN + text_len;
+  i += message_len;
+
+  addToOfflineQueue(frame, i);
+
+  if (_serial && _serial->isConnected()) {
+    uint8_t tickle[1];
+    tickle[0] = CC_PUSH_CODE_MSG_WAITING;   // tells the app to fetch the message
+    _serial->writeFrame(tickle, 1);
+  }
+
+  if (_listener) {
+    if (notify_ui) {   // alerts also go to the display (and buzzer), answers do not
+      char preview[MAX_TEXT_LEN + 1];
+      memcpy(preview, message, message_len);
+      preview[message_len] = 0;
+
+      ChannelDetails details;
+      getChannel(channel_idx, details);
+
+      mesh::Packet local_packet;   // the display only reads the route type from it
+      local_packet.header = ROUTE_TYPE_DIRECT;
+      _listener->onChannelMessageRecv(&local_packet, details, preview);
+    }
+    _listener->onQueueSizeChanged(offline_queue_len);
+  }
+}
+
+#endif   // WITH_CMD_CHANNEL

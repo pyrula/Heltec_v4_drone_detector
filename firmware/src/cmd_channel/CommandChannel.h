@@ -1,0 +1,115 @@
+#pragma once
+
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// Local command channel for the companion firmware.
+//
+// The phone app sends plain chat messages on one dedicated channel. Instead of being
+// transmitted over LoRa they are handed to this class, which parses them as commands,
+// lets the registered modules answer, and delivers the answers (and unsolicited alerts)
+// back as ordinary messages on the same channel.
+//
+// This file has no Arduino or MeshCore dependencies, so it can be unit tested on a PC.
+//
+// Threading: everything here runs in the main loop(). A module that collects data in
+// another task (WiFi or BLE callbacks) must hand it over to its own loop() first.
+
+namespace cmdch {
+
+const size_t MAX_COMMAND_LEN = 160;   // longest command line accepted from the app
+const size_t MAX_MESSAGE_LEN = 160;   // upper bound of one outgoing message
+const int MAX_PENDING_COMMANDS = 4;   // commands waiting for the next loop()
+const int MAX_MODULES = 8;
+
+// Where outgoing messages go. Implemented by the firmware glue (and by tests).
+class Sink {
+public:
+  virtual ~Sink() { }
+  // Delivers one complete message. 'is_alert' is true for messages nobody asked for.
+  virtual void deliver(const char* text, bool is_alert) = 0;
+};
+
+// Collects the lines of one answer and packs them into as few messages as possible.
+// Lines are joined with '\n'. A message is sent when the next line would not fit,
+// and whatever is left is sent when the Reply goes out of scope.
+class Reply {
+public:
+  Reply(Sink& sink, size_t max_message_len, bool is_alert = false);
+  ~Reply();
+
+  void line(const char* text);
+  void printf(const char* format, ...) __attribute__((format(printf, 2, 3)));
+  void vprintf(const char* format, va_list args);
+  void flush();
+
+  int messageCount() const { return _message_count; }
+
+private:
+  Reply(const Reply&);
+  Reply& operator=(const Reply&);
+
+  void sendChunk(const char* text, size_t len);
+
+  Sink& _sink;
+  size_t _max_len;
+  size_t _len;
+  int _message_count;
+  bool _is_alert;
+  char _buffer[MAX_MESSAGE_LEN + 1];
+};
+
+class CommandChannel;
+
+// A group of related commands. Add new firmware features by writing a Module.
+class Module {
+public:
+  virtual ~Module() { }
+  virtual const char* name() const = 0;
+
+  // Adds one line per command, e.g. "status - battery, radio, counters".
+  virtual void help(Reply& reply) = 0;
+
+  // 'command' is lower case, 'args' is the rest of the line ("" when there is none).
+  // Returns false when the command belongs to another module.
+  virtual bool handleCommand(const char* command, const char* args, Reply& reply) = 0;
+
+  // Called on every main loop pass. Raise alerts with channel.alert().
+  virtual void loop(CommandChannel& channel, uint32_t now_millis) { }
+};
+
+class CommandChannel {
+public:
+  CommandChannel(Sink& sink, size_t max_message_len);
+
+  bool addModule(Module* module);
+
+  // Queues a command line typed by the user. Executed on the next loop().
+  // Returns false when the queue is full; the user is told about it.
+  bool submit(const char* text, size_t len);
+
+  void loop(uint32_t now_millis);
+
+  // Sends an unsolicited message right away.
+  void alert(const char* format, ...) __attribute__((format(printf, 2, 3)));
+
+  bool hasPendingCommands() const { return _pending_count > 0 || _dropped; }
+  size_t maxMessageLen() const { return _max_message_len; }
+
+private:
+  void execute(const char* line);
+
+  Sink& _sink;
+  size_t _max_message_len;
+
+  Module* _modules[MAX_MODULES];
+  int _module_count;
+
+  char _pending[MAX_PENDING_COMMANDS][MAX_COMMAND_LEN + 1];   // ring buffer
+  int _pending_head;
+  int _pending_count;
+  bool _dropped;
+};
+
+}  // namespace cmdch

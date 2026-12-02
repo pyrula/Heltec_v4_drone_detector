@@ -1,0 +1,59 @@
+diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
+index f32ea67a..9bf43ced 100644
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -1001,6 +1001,9 @@ void MyMesh::begin() {
+   bootstrapRTCfromContacts();
+   addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure public channel
+   _store->loadChannels(this);
++#ifdef WITH_CMD_CHANNEL
++  setupCmdChannel();
++#endif
+ 
+   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+   radio_driver.setTxPower(_prefs.tx_power_dbm);
+@@ -1186,6 +1189,10 @@ void MyMesh::handleCmdFrame(size_t len) {
+ 
+     if (txt_type != TXT_TYPE_PLAIN) {
+       writeErrFrame(ERR_CODE_UNSUPPORTED_CMD);
++#ifdef WITH_CMD_CHANNEL
++    } else if (interceptCmdChannelMsg(channel_idx, text, len - i)) {
++      writeOKFrame(); // executed locally as a command, never transmitted
++#endif
+     } else {
+       ChannelDetails channel;
+       bool success = getChannel(channel_idx, channel);
+@@ -2425,6 +2432,9 @@ void MyMesh::loop() {
+     checkCLIRescueCmd();
+ #endif
+   }
++#ifdef WITH_CMD_CHANNEL
++  loopCmdChannel();
++#endif
+ 
+   // is there are pending dirty contacts write needed?
+   if (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) {
+diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
+index 944790df..fcd213db 100644
+--- a/examples/companion_radio/MyMesh.h
++++ b/examples/companion_radio/MyMesh.h
+@@ -215,6 +215,19 @@ public:
+   // To check if there is pending work
+   bool hasPendingWork() const;
+ 
++#ifdef WITH_CMD_CHANNEL
++  // Local command channel, implemented in cmd_channel/MyMeshCmdChannel.cpp
++  void deliverCmdChannelText(const char* text, bool notify_ui);
++  int getOfflineQueueLen() const { return offline_queue_len; }
++
++private:
++  void setupCmdChannel();
++  void loopCmdChannel();
++  bool interceptCmdChannelMsg(uint8_t channel_idx, const char* text, int len);
++  int findCmdChannelIdx();
++  int createCmdChannel();
++#endif
++
+ private:
+   void writeOKFrame();
+   void writeErrFrame(uint8_t err_code);
