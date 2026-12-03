@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../guard/GuardFrames.h"
+
 // Interfaces between the detector logic and the hardware, so the logic can be tested on a PC.
 
 namespace det {
@@ -60,6 +62,19 @@ public:
   // Hands over the next frame that looked like it carries something to detect.
   // The radio side only pre-selects; decoding happens in the main loop.
   virtual bool pollFrame(Frame& dest) = 0;
+
+  // Whether frames are collected for pollFrame() at all. Off while nobody fetches them
+  // (the radio may be listening for the WiFi guard only); switching it on starts with
+  // an empty queue, so nothing old is handed out.
+  virtual void setFrameQueue(bool on) { (void)on; }
+
+  // The WiFi guard's part: counting the frames that disconnect devices. False from
+  // takeDisconnects() means this radio side does not count them.
+  virtual void setGuardListening(bool on) { (void)on; }
+  virtual bool takeDisconnects(guard::DisconnectReport& dest) {
+    (void)dest;
+    return false;
+  }
 };
 
 const uint16_t DEFAULT_UPDATE_SECS = 60;

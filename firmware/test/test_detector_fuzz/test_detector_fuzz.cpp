@@ -33,6 +33,8 @@
 #include "../../examples/companion_radio/detector/RemoteIdSamples.h"
 #include "../../examples/companion_radio/detector/SealedStore.h"
 #include "../../examples/companion_radio/detector/Tracker.h"
+#include "../../examples/companion_radio/guard/GuardFrames.h"
+#include "../../examples/companion_radio/guard/GuardModule.h"
 #include "../test_remote_id/rid_test_vectors.h"
 
 namespace {
@@ -248,6 +250,12 @@ static void fuzzDecoders(const std::vector<Seed>& seeds, long iterations, long c
       }
     }
     det::isPossibleDroneFrame(copy.block, copy.len, (uint8_t)randomBelow(16));
+
+    guard::Disconnect disconnect;
+    if (guard::readDisconnect(copy.block, copy.len, disconnect)) {
+      CHECK(copy.len >= 24, "a disconnect frame of %zu bytes", copy.len);
+      CHECK(disconnect.kind <= guard::DISCONNECT_DISASSOC, "kind %u", disconnect.kind);
+    }
   }
 }
 
@@ -412,6 +420,13 @@ public:
   const char* bleError() const override { return fail_ble ? "scan setup failed, code 259" : ""; }
   void loop(uint32_t) override { }
   void readCounters(det::ScanCounters& dest) const override { dest = counters; }
+  // the guard's counts: whatever the test put into 'collector' since the last visit
+  bool takeDisconnects(guard::DisconnectReport& dest) override {
+    collector.take(dest);
+    return true;
+  }
+  guard::DisconnectCollector collector;
+
   bool pollFrame(det::Frame& dest) override {
     if (queue.empty()) {
       return false;
@@ -560,6 +575,7 @@ static std::string makeCommand() {
     "det update 3600", "det update off", "det update 5", "det wifi on", "det wifi off", "det ble on", "det ble off",
     "det possible on", "det possible off", "det ignore", "det ignore 1", "det ignore 2", "det ignore clear",
     "det ch", "det selftest", "DET LIST", "/det", "!det list 1", "det  list   3 ", "det list -1",
+    "guard", "guard on", "guard off", "guard list", "guard bogus", "GUARD LIST",
     "det list 99999999999999999999", "det update 99999999999999999999", "det ignore 0", "det bogus",
   };
   if (!chance(6)) {
@@ -609,13 +625,19 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
     det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
     det::SealedStore store(files, store_work, det::STORE_WORK_SIZE);
     det::DetectorModule detector(backend, store, tracker, position, clock);
+    guard::GuardModule guard_module(backend);
+    cmdch::AlertBudget budget;
+    detector.shareAlertBudget(budget);
+    guard_module.shareAlertBudget(budget);
     cmdch::CommandChannel channel(sink, max_message_len);
     channel.addModule(&detector);
+    channel.addModule(&guard_module);
     detector.begin();
 
     // start close to the point where the millisecond counter wraps around, half the time
     uint32_t now = chance(2) ? 0xFFFFFFFFu - randomBelow(600000) : randomBelow(100000);
     channel.submit("det on", 6);
+    channel.submit("guard on", 8);
 
     for (long step = 0; step < steps; step++) {
       uint32_t kind = randomBelow(100);
@@ -626,6 +648,18 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
           backend.counters.wifi_frames += 1 + randomBelow(50);
           backend.counters.ble_adverts += randomBelow(200);
           totals.frames++;
+        }
+        if (chance(4)) {   // disconnect frames, from a single one to a flood over many networks
+          int count = 1 + (int)randomBelow(chance(10) ? 3000 : 12);
+          for (int i = 0; i < count; i++) {
+            guard::Disconnect disconnect;
+            disconnect.kind = (uint8_t)randomBelow(2);
+            disconnect.to_everyone = chance(3);
+            disconnect.reason = (uint16_t)rng();
+            memset(disconnect.network, 0x02, 6);
+            disconnect.network[5] = (uint8_t)randomBelow(chance(5) ? 200 : 3);
+            backend.collector.add(disconnect, (int8_t)(rng() & 0xFF), (uint8_t)randomBelow(16));
+          }
         }
       } else if (kind < 85) {
         std::string command = makeCommand();
@@ -649,6 +683,8 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
       int visible = tracker.visibleCount();
       CHECK(visible >= 0 && visible <= det::TRACK_CAPACITY, "visible %d", visible);
       CHECK(tracker.logCount() <= det::LOG_CAPACITY, "log count %d", tracker.logCount());
+      int attacks = guard_module.attacksNow();
+      CHECK(attacks >= 0 && attacks <= guard::INCIDENT_CAPACITY + 1, "attacks %d", attacks);
       for (int i = 0; i < tracker.capacity(); i++) {
         const det::Track& track = tracker.at(i);
         CHECK(track.state <= det::TRACK_LOST, "track state %u", track.state);

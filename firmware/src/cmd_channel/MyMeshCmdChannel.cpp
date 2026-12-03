@@ -83,6 +83,7 @@ void MyMesh::setupCmdChannel() {
   command_channel.addModule(&system_module);
 #ifdef WITH_DETECTOR
   command_channel.addModule(setupDetectorModule());   // NULL (unsupported platform) is ignored
+  command_channel.addModule(setupGuardModule());
 #endif
 }
 

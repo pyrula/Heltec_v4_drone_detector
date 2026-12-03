@@ -166,12 +166,11 @@ DetectorModule::DetectorModule(ScanBackend& backend, SettingsStore& store, Track
       _wifi_active(false), _ble_active(false), _now(0), _started_at(0), _first_loop_done(false),
       _autostart_pending(false), _autostart_at(0), _rate_sample_at(0), _wifi_rate(0), _ble_rate(0),
       _rid_decoded(0), _rid_rejected(0), _saved_log_revision(0), _log_change_pending(false), _log_changed_at(0),
-      _log_saved_before(false), _log_saved_at(0), _log_save_failed(false), _alerts_sent(0), _alert_next(0),
-      _alerts_recorded(0) {
+      _log_saved_before(false), _log_saved_at(0), _log_save_failed(false), _alerts_sent(0),
+      _budget(&_own_budget) {
   memset(_ignored.entries, 0, sizeof(_ignored.entries));
   memset(&_frame, 0, sizeof(_frame));
   memset(_log_blob, 0, sizeof(_log_blob));
-  memset(_alert_times, 0, sizeof(_alert_times));
 }
 
 void DetectorModule::begin() {
@@ -549,13 +548,8 @@ Track* DetectorModule::feedNetwork(const Frame& frame, Tracker& tracker, bool us
 
 // At most ALERTS_PER_MINUTE alerts in any minute. Whoever is refused tries again later.
 bool DetectorModule::allowAlert() {
-  if (_alerts_recorded >= ALERTS_PER_MINUTE && _now - _alert_times[_alert_next] < ALERT_WINDOW_MILLIS) {
-    return false;   // the oldest of the last alerts is still inside the window
-  }
-  _alert_times[_alert_next] = _now;
-  _alert_next = (_alert_next + 1) % ALERTS_PER_MINUTE;
-  if (_alerts_recorded < ALERTS_PER_MINUTE) {
-    _alerts_recorded++;
+  if (!_budget->allow(_now)) {
+    return false;
   }
   _alerts_sent++;
   return true;

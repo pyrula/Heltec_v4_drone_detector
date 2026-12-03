@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../cmd_channel/AlertBudget.h"
 #include "../cmd_channel/CommandChannel.h"
 #include "RemoteId.h"
 #include "ScanBackend.h"
@@ -31,8 +32,8 @@ const uint32_t AUTOSTART_DELAY_MILLIS = 8000;   // lets the rest of the firmware
 const uint32_t RATE_WINDOW_MILLIS = 5000;
 const int MAX_FRAMES_PER_PASS = 8;              // frames decoded in one main loop pass
 
-const int ALERTS_PER_MINUTE = 6;                // so a busy sky cannot flood the message queue
-const uint32_t ALERT_WINDOW_MILLIS = 60000;
+const int ALERTS_PER_MINUTE = cmdch::ALERTS_PER_MINUTE;   // so a busy sky cannot flood the message queue
+const uint32_t ALERT_WINDOW_MILLIS = cmdch::ALERT_WINDOW_MILLIS;
 const int LOG_LINES_DEFAULT = 5;
 
 // The log goes to flash when it has changed: a little after the change, so that events
@@ -47,6 +48,9 @@ public:
                  TimeSource& clock);
 
   void begin();   // loads the settings and the saved log; call once at boot
+
+  // Makes this module count its alerts against a limit it shares with other modules.
+  void shareAlertBudget(cmdch::AlertBudget& shared) { _budget = &shared; }
 
   const char* name() const override { return "detector"; }
   void help(cmdch::Reply& reply) override;
@@ -119,9 +123,8 @@ private:
   uint8_t _log_blob[LOG_BLOB_MAX_SIZE];   // work buffer for reading and writing the log
 
   uint32_t _alerts_sent;
-  uint32_t _alert_times[ALERTS_PER_MINUTE];   // when the latest alerts went out (ring)
-  int _alert_next;
-  int _alerts_recorded;
+  cmdch::AlertBudget _own_budget;   // used unless a shared one is set
+  cmdch::AlertBudget* _budget;
 };
 
 }  // namespace det

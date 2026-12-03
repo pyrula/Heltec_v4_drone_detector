@@ -1,0 +1,380 @@
+#include "GuardModule.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "../detector/Tracker.h"   // formatDuration(), appendText()
+
+namespace guard {
+
+/* ------------------------------------ counting ------------------------------------ */
+
+// Moves on to the current half; counts older than the two halves are dropped.
+static void roll(RecentCount& recent, uint32_t now) {
+  uint32_t age = now - recent.half_started;
+  if (age >= 2 * WINDOW_HALF_MILLIS) {
+    recent.in_last_half = 0;
+    recent.in_this_half = 0;
+    recent.half_started = now;
+  } else if (age >= WINDOW_HALF_MILLIS) {
+    recent.in_last_half = recent.in_this_half;
+    recent.in_this_half = 0;
+    recent.half_started += WINDOW_HALF_MILLIS;
+  }
+}
+
+void RecentCount::add(uint32_t now, uint32_t count) {
+  roll(*this, now);
+  in_this_half += count;
+}
+
+uint32_t RecentCount::total(uint32_t now) {
+  roll(*this, now);
+  return in_this_half + in_last_half;
+}
+
+/* -------------------------------------- texts -------------------------------------- */
+
+static void formatAddress(const uint8_t* address, char* dest, size_t dest_size) {
+  snprintf(dest, dest_size, "%02X:%02X:%02X:%02X:%02X:%02X", address[0], address[1], address[2], address[3],
+           address[4], address[5]);
+}
+
+// "deauth flood" when most frames are deauthentications, as attack tools send them.
+static const char* floodName(const Incident& incident, bool many_networks) {
+  if (many_networks) {
+    return "disconnect flood";
+  }
+  return incident.deauth * 2 >= incident.frames ? "deauth flood" : "disassociation flood";
+}
+
+// "AA:BB:CC:DD:EE:FF ch 6", or "many networks"
+static void formatTarget(const Incident& incident, bool many_networks, char* dest, size_t dest_size) {
+  if (many_networks) {
+    snprintf(dest, dest_size, "many networks");
+    return;
+  }
+  char address[18];
+  formatAddress(incident.network, address, sizeof(address));
+  snprintf(dest, dest_size, "%s ch %u", address, (unsigned)incident.channel);
+}
+
+void describeAttack(const Incident& incident, bool many_networks, uint32_t now, char* dest, size_t dest_size) {
+  char target[32];
+  formatTarget(incident, many_networks, target, sizeof(target));
+
+  // "14 frames in 8 s": what was heard since the first frame, at most the counting window
+  Incident copy = incident;
+  uint32_t recent = copy.recent_frames.total(now);
+  uint32_t seconds = (now - incident.first_frame_at + 999) / 1000;
+  uint32_t window_seconds = 2 * WINDOW_HALF_MILLIS / 1000;
+  if (seconds > window_seconds) {
+    seconds = window_seconds;
+  }
+  if (seconds == 0) {
+    seconds = 1;
+  }
+  bool mostly_to_everyone = !many_networks && incident.to_everyone * 2 >= incident.frames;
+  snprintf(dest, dest_size, "WIFI ATTACK: %s on %s, %u frames in %u s%s, rssi %d", floodName(incident, many_networks),
+           target, (unsigned)recent, (unsigned)seconds, mostly_to_everyone ? " (to all devices)" : "",
+           (int)incident.strongest_rssi);
+}
+
+void describeAttackGoingOn(const Incident& incident, bool many_networks, uint32_t now, char* dest, size_t dest_size) {
+  char target[32];
+  char going_for[16];
+  formatTarget(incident, many_networks, target, sizeof(target));
+  det::formatDuration((now - incident.first_frame_at) / 1000, going_for, sizeof(going_for));
+  snprintf(dest, dest_size, "WIFI ATTACK goes on: %s on %s, %s, %u frames, strongest rssi %d",
+           floodName(incident, many_networks), target, going_for, (unsigned)incident.frames,
+           (int)incident.strongest_rssi);
+}
+
+void describeAttackOver(const Incident& incident, bool many_networks, char* dest, size_t dest_size) {
+  char target[32];
+  char lasted[16];
+  formatTarget(incident, many_networks, target, sizeof(target));
+  det::formatDuration((incident.last_frame_at - incident.first_frame_at) / 1000, lasted, sizeof(lasted));
+  snprintf(dest, dest_size, "WIFI ATTACK over: %s on %s, lasted %s, %u frames, strongest rssi %d",
+           floodName(incident, many_networks), target, lasted, (unsigned)incident.frames,
+           (int)incident.strongest_rssi);
+}
+
+/* ----------------------------------- GuardModule ----------------------------------- */
+
+GuardModule::GuardModule(det::ScanBackend& backend)
+    : _backend(backend), _running(false), _now(0), _started_at(0), _taken_at(0), _frames_total(0),
+      _to_everyone_total(0), _alerts_sent(0), _budget(&_own_budget) {
+  memset(_incidents, 0, sizeof(_incidents));
+  memset(&_many, 0, sizeof(_many));
+}
+
+void GuardModule::help(cmdch::Reply& reply) {
+  reply.line("guard - WiFi attack watch; guard on|off");
+  reply.line("guard list - attacks going on now");
+}
+
+bool GuardModule::start() {
+  if (!_backend.startWifi()) {
+    return false;
+  }
+  _backend.setGuardListening(true);
+  DisconnectReport stale;
+  _backend.takeDisconnects(stale);   // nothing counted before this moment is ours
+  _running = true;
+  _started_at = _now;
+  _taken_at = _now;
+  return true;
+}
+
+void GuardModule::stop() {
+  _backend.setGuardListening(false);
+  _backend.stopWifi();
+  _running = false;
+  memset(_incidents, 0, sizeof(_incidents));   // no summaries: we stopped listening ourselves
+  memset(&_many, 0, sizeof(_many));
+}
+
+int GuardModule::attacksNow() const {
+  int count = 0;
+  for (int i = 0; i < INCIDENT_CAPACITY; i++) {
+    if (_incidents[i].state == INCIDENT_ATTACK_NEW || _incidents[i].state == INCIDENT_ATTACK) {
+      count++;
+    }
+  }
+  if (_many.state == INCIDENT_ATTACK_NEW || _many.state == INCIDENT_ATTACK) {
+    count++;
+  }
+  return count;
+}
+
+void GuardModule::showStatus(cmdch::Reply& reply) {
+  if (!_running) {
+    reply.line("guard OFF");
+    return;
+  }
+  char running_for[16];
+  det::formatDuration((_now - _started_at) / 1000, running_for, sizeof(running_for));
+  reply.printf("guard ON, running %s", running_for);
+  reply.printf("disconnect frames: %u (%u to all devices)", (unsigned)_frames_total, (unsigned)_to_everyone_total);
+  reply.printf("attacks now: %d | alerts: %u", attacksNow(), (unsigned)_alerts_sent);
+}
+
+void GuardModule::showList(cmdch::Reply& reply) {
+  int shown = 0;
+  char text[cmdch::MAX_MESSAGE_LEN];
+  for (int i = 0; i <= INCIDENT_CAPACITY; i++) {
+    bool many_networks = i == INCIDENT_CAPACITY;
+    const Incident& incident = many_networks ? _many : _incidents[i];
+    if (incident.state != INCIDENT_ATTACK_NEW && incident.state != INCIDENT_ATTACK) {
+      continue;
+    }
+    // the same wording as the reminder, without its heading
+    describeAttackGoingOn(incident, many_networks, _now, text, sizeof(text));
+    const char* body = strstr(text, ": ");
+    reply.printf("%d. %s", ++shown, body != NULL ? body + 2 : text);
+  }
+  if (shown == 0) {
+    reply.line(_running ? "No attacks now" : "No attacks: guard is OFF");
+  }
+}
+
+bool GuardModule::handleCommand(const char* command, const char* args, cmdch::Reply& reply) {
+  if (strcmp(command, "guard") != 0) {
+    return false;
+  }
+  // the first word of the arguments, lower case
+  char sub[16];
+  size_t len = 0;
+  while (args[len] != 0 && args[len] != ' ' && args[len] != '\t' && len < sizeof(sub) - 1) {
+    char c = args[len];
+    sub[len++] = c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
+  }
+  sub[len] = 0;
+
+  if (sub[0] == 0) {
+    showStatus(reply);
+  } else if (strcmp(sub, "on") == 0) {
+    if (_running) {
+      reply.line("Guard is already ON");
+    } else if (start()) {
+      reply.line("Guard ON: watching WiFi for attacks");
+    } else {
+      reply.printf("Guard NOT started: wifi unavailable (%s)", _backend.wifiError());
+    }
+  } else if (strcmp(sub, "off") == 0) {
+    if (_running) {
+      stop();
+      reply.line("Guard OFF");
+    } else {
+      reply.line("Guard is already OFF");
+    }
+  } else if (strcmp(sub, "list") == 0) {
+    showList(reply);
+  } else {
+    reply.line("Usage: guard [on|off|list]");
+  }
+  return true;
+}
+
+bool GuardModule::allowAlert() {
+  if (!_budget->allow(_now)) {
+    return false;
+  }
+  _alerts_sent++;
+  return true;
+}
+
+// The entry of a network: its own, or a new one in a free place, or in the place of the
+// network that has been quiet the longest without being under attack. NULL when every
+// place is taken by an attack or a network heard just now.
+Incident* GuardModule::incidentFor(const uint8_t* network) {
+  Incident* free_place = NULL;
+  Incident* quietest = NULL;
+  for (int i = 0; i < INCIDENT_CAPACITY; i++) {
+    Incident& incident = _incidents[i];
+    if (incident.state == INCIDENT_FREE) {
+      if (free_place == NULL) {
+        free_place = &incident;
+      }
+      continue;
+    }
+    if (memcmp(incident.network, network, 6) == 0) {
+      return &incident;
+    }
+    if (incident.state == INCIDENT_WATCHED && incident.last_frame_at != _now &&
+        (quietest == NULL || _now - incident.last_frame_at > _now - quietest->last_frame_at)) {
+      quietest = &incident;
+    }
+  }
+  Incident* place = free_place != NULL ? free_place : quietest;
+  if (place == NULL) {
+    return NULL;
+  }
+  memset(place, 0, sizeof(*place));
+  memcpy(place->network, network, 6);
+  place->state = INCIDENT_WATCHED;
+  place->first_frame_at = _now;
+  place->strongest_rssi = -128;
+  return place;
+}
+
+void GuardModule::count(Incident& incident, uint32_t frames, uint32_t to_everyone, uint32_t deauth, int8_t rssi) {
+  if (incident.state == INCIDENT_FREE) {   // (the entry for "many networks" starts here)
+    memset(&incident, 0, sizeof(incident));
+    incident.state = INCIDENT_WATCHED;
+    incident.first_frame_at = _now;
+    incident.strongest_rssi = -128;
+  }
+  incident.last_frame_at = _now;
+  incident.frames += frames;
+  incident.to_everyone += to_everyone;
+  incident.deauth += deauth;
+  if (rssi > incident.strongest_rssi) {
+    incident.strongest_rssi = rssi;
+  }
+  incident.recent_frames.add(_now, frames);
+  incident.recent_to_everyone.add(_now, to_everyone);
+  if (incident.state == INCIDENT_OVER) {   // it is back before we said it was over
+    incident.state = incident.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
+  }
+}
+
+void GuardModule::absorb(const DisconnectReport& report) {
+  for (int i = 0; i < report.count; i++) {
+    const DisconnectBucket& bucket = report.buckets[i];
+    _frames_total += bucket.frames;
+    _to_everyone_total += bucket.to_everyone;
+
+    Incident* incident = incidentFor(bucket.network);
+    if (incident != NULL) {
+      if (bucket.strongest_rssi >= incident->strongest_rssi) {
+        incident->channel = bucket.channel;   // the loudest reception tells the real channel
+      }
+      count(*incident, bucket.frames, bucket.to_everyone, bucket.deauth, bucket.strongest_rssi);
+      if (incident->state == INCIDENT_WATCHED &&
+          (incident->recent_frames.total(_now) >= FLOOD_FRAMES ||
+           incident->recent_to_everyone.total(_now) >= FLOOD_FRAMES_TO_EVERYONE)) {
+        incident->state = INCIDENT_ATTACK_NEW;
+      }
+    }
+    // Frames about a network that is not under attack by itself also count towards
+    // "many networks": an attacker can spread the frames thinly over a lot of them.
+    bool own_attack = incident != NULL && incident->state != INCIDENT_WATCHED;
+    if (!own_attack) {
+      count(_many, bucket.frames, bucket.to_everyone, bucket.deauth, bucket.strongest_rssi);
+    }
+  }
+  if (report.other_frames > 0) {
+    _frames_total += report.other_frames;
+    count(_many, report.other_frames, 0, report.other_frames, report.other_strongest_rssi);
+  }
+  if (_many.state == INCIDENT_WATCHED && _many.recent_frames.total(_now) >= FLOOD_FRAMES_MANY_NETWORKS) {
+    _many.state = INCIDENT_ATTACK_NEW;
+  }
+}
+
+// Sends what is due for one entry and moves it on.
+void GuardModule::drive(Incident& incident, bool many_networks, cmdch::CommandChannel& channel) {
+  char text[cmdch::MAX_MESSAGE_LEN];
+  uint32_t silent_for = _now - incident.last_frame_at;
+
+  switch (incident.state) {
+    case INCIDENT_WATCHED:
+      if (silent_for >= 2 * WINDOW_HALF_MILLIS) {
+        incident.state = INCIDENT_FREE;   // a few frames and nothing more: normal life of a network
+      }
+      break;
+
+    case INCIDENT_ATTACK_NEW:
+      if (silent_for >= ATTACK_OVER_MILLIS) {
+        incident.state = INCIDENT_OVER;   // over before we could say it began: the summary tells it all
+      } else if (allowAlert()) {
+        describeAttack(incident, many_networks, _now, text, sizeof(text));
+        channel.alert("%s", text);
+        incident.state = INCIDENT_ATTACK;
+        incident.announced = true;
+        incident.last_alert_at = _now;
+      }
+      break;
+
+    case INCIDENT_ATTACK:
+      if (silent_for >= ATTACK_OVER_MILLIS) {
+        incident.state = INCIDENT_OVER;
+      } else if (_now - incident.last_alert_at >= REMINDER_MILLIS && allowAlert()) {
+        describeAttackGoingOn(incident, many_networks, _now, text, sizeof(text));
+        channel.alert("%s", text);
+        incident.last_alert_at = _now;
+      }
+      break;
+
+    default:
+      break;
+  }
+
+  if (incident.state == INCIDENT_OVER && allowAlert()) {
+    describeAttackOver(incident, many_networks, text, sizeof(text));
+    channel.alert("%s", text);
+    incident.state = INCIDENT_FREE;
+  }
+}
+
+void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
+  _now = now_millis;
+  if (!_running) {
+    return;
+  }
+  if (now_millis - _taken_at >= TAKE_INTERVAL_MILLIS) {
+    _taken_at = now_millis;
+    DisconnectReport report;
+    if (_backend.takeDisconnects(report)) {
+      absorb(report);
+    }
+  }
+  for (int i = 0; i < INCIDENT_CAPACITY; i++) {
+    drive(_incidents[i], false, channel);
+  }
+  drive(_many, true, channel);
+}
+
+}  // namespace guard

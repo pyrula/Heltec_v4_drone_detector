@@ -10,7 +10,9 @@
 #include <esp_heap_caps.h>
 #include <target.h>   // sensors: where MeshCore keeps this node's position
 
+#include "../guard/GuardModule.h"
 #include "Esp32Scanner.h"
+#include "RadioShare.h"
 #include "SealedStore.h"
 
 // The detector's files live next to the companion's own, in the same file system.
@@ -104,6 +106,22 @@ static void* allocateTable(size_t size) {
   return memory != NULL ? memory : malloc(size);
 }
 
+// The radio is one; the drone detector and the WiFi guard share it, and the limit on
+// alerts as well.
+static det::RadioShare& radioShare() {
+  static Esp32Scanner scanner;
+  static det::RadioShare share(scanner);
+  return share;
+}
+
+static cmdch::AlertBudget& alertBudget() {
+  static cmdch::AlertBudget budget;
+  return budget;
+}
+
+static const uint8_t RADIO_USER_DETECTOR = 0x01;
+static const uint8_t RADIO_USER_GUARD = 0x02;
+
 cmdch::Module* setupDetectorModule() {
   det::Track* tracks = (det::Track*)allocateTable(sizeof(det::Track) * det::TRACK_CAPACITY);
   det::LogEntry* log = (det::LogEntry*)allocateTable(sizeof(det::LogEntry) * det::LOG_CAPACITY);
@@ -112,22 +130,35 @@ cmdch::Module* setupDetectorModule() {
     return NULL;   // no detector rather than a crash
   }
 
-  static Esp32Scanner scanner;
+  static det::RadioUser radio(radioShare(), RADIO_USER_DETECTOR, true);
   static SpiffsFiles files;
   static det::SealedStore settings_store(files, store_work, det::STORE_WORK_SIZE);
   static NodePosition node_position;
   static NodeClock node_clock;
   static det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
-  static det::DetectorModule detector_module(scanner, settings_store, tracker, node_position, node_clock);
+  static det::DetectorModule detector_module(radio, settings_store, tracker, node_position, node_clock);
 
+  detector_module.shareAlertBudget(alertBudget());
   detector_module.begin();
   return &detector_module;
+}
+
+cmdch::Module* setupGuardModule() {
+  static det::RadioUser radio(radioShare(), RADIO_USER_GUARD, false);   // counts in the radio task, fetches no frames
+  static guard::GuardModule guard_module(radio);
+
+  guard_module.shareAlertBudget(alertBudget());
+  return &guard_module;
 }
 
 #else
 
 cmdch::Module* setupDetectorModule() {
   return NULL;   // no WiFi/Bluetooth scanner for this platform yet
+}
+
+cmdch::Module* setupGuardModule() {
+  return NULL;
 }
 
 #endif

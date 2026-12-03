@@ -17,6 +17,9 @@
 // frames that carry Remote ID and put those into a queue; decoding is done by
 // the main loop, which fetches them with pollFrame().
 //
+// For the WiFi guard the frames that disconnect devices are only counted, per network,
+// right in the WiFi task: a flood of them must not fill the queue of drone frames.
+//
 // The main loop of the firmware pauses for several seconds at a time (it rewrites its
 // contact file there). Nothing here depends on it running: the WiFi channel is changed
 // by a timer, and the queue is large enough to hold what arrives during such a pause.
@@ -33,6 +36,9 @@ public:
   void loop(uint32_t now_millis) override;
   void readCounters(det::ScanCounters& dest) const override;
   bool pollFrame(det::Frame& dest) override;
+  void setFrameQueue(bool on) override;
+  void setGuardListening(bool on) override;
+  bool takeDisconnects(guard::DisconnectReport& dest) override;
 
 private:
   static void onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type);
@@ -77,10 +83,15 @@ private:
   // ring buffer between the radio tasks (writers) and the main loop (reader)
   det::Frame* _queue;
   uint16_t _queue_capacity;
+  volatile bool _queue_enabled;    // frames are collected: somebody fetches them
   volatile uint16_t _queue_head;   // next frame to read
   volatile uint16_t _queue_count;
   volatile uint16_t _queue_peak;
-  mutable portMUX_TYPE _queue_lock;   // guards the queue, the lost-frame counter and the Bluetooth error text
+  mutable portMUX_TYPE _queue_lock;   // guards the queue, the lost-frame counter, the Bluetooth error text
+                                      // and the disconnect counts
+
+  volatile bool _guard_listening;
+  guard::DisconnectCollector _disconnects;
 };
 
 #endif

@@ -56,7 +56,7 @@ Esp32Scanner* Esp32Scanner::_instance = NULL;
 Esp32Scanner::Esp32Scanner()
     : _wifi_running(false), _wifi_error(""), _hop_index(0), _hop_timer(NULL), _ble_wanted(false),
       _wifi_frames(0), _wifi_beacons(0), _ble_adverts(0), _dropped_frames(0), _queue(NULL), _queue_capacity(0),
-      _queue_head(0), _queue_count(0), _queue_peak(0) {
+      _queue_enabled(false), _queue_head(0), _queue_count(0), _queue_peak(0), _guard_listening(false) {
   portMUX_INITIALIZE(&_queue_lock);
   memset(_recent_networks, 0, sizeof(_recent_networks));
   memset(_ble_error, 0, sizeof(_ble_error));
@@ -90,7 +90,9 @@ bool Esp32Scanner::allocateQueue() {
 void Esp32Scanner::enqueue(uint8_t transport, int8_t rssi, uint8_t channel, const uint8_t* address,
                            const uint8_t* data, size_t len) {
   portENTER_CRITICAL(&_queue_lock);
-  if (_queue == NULL || len > det::MAX_FRAME_LEN || _queue_count >= _queue_capacity) {
+  if (!_queue_enabled) {
+    // nobody fetches frames now (the radio listens for the WiFi guard only): not a loss
+  } else if (_queue == NULL || len > det::MAX_FRAME_LEN || _queue_count >= _queue_capacity) {
     _dropped_frames++;   // counted under the lock: the WiFi and the Bluetooth task both come here
   } else {
     det::Frame& slot = _queue[(_queue_head + _queue_count) % _queue_capacity];
@@ -124,6 +126,27 @@ bool Esp32Scanner::pollFrame(det::Frame& dest) {
   return available;
 }
 
+void Esp32Scanner::setFrameQueue(bool on) {
+  portENTER_CRITICAL(&_queue_lock);
+  _queue_enabled = on;
+  if (on) {   // start empty: whatever is still in there is from an earlier time
+    _queue_head = 0;
+    _queue_count = 0;
+  }
+  portEXIT_CRITICAL(&_queue_lock);
+}
+
+void Esp32Scanner::setGuardListening(bool on) {
+  _guard_listening = on;
+}
+
+bool Esp32Scanner::takeDisconnects(guard::DisconnectReport& dest) {
+  portENTER_CRITICAL(&_queue_lock);
+  _disconnects.take(dest);
+  portEXIT_CRITICAL(&_queue_lock);
+  return true;
+}
+
 /* ------------------------------------ WiFi ------------------------------------ */
 
 void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
@@ -147,6 +170,16 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
   uint8_t channel = packet->rx_ctrl.channel;
   if (channel >= 1 && channel <= det::WIFI_CHANNEL_COUNT) {
     self->_wifi_per_channel[channel - 1]++;
+  }
+
+  if (self->_guard_listening) {
+    guard::Disconnect disconnect;
+    if (guard::readDisconnect(packet->payload, len, disconnect)) {
+      portENTER_CRITICAL(&self->_queue_lock);
+      self->_disconnects.add(disconnect, (int8_t)packet->rx_ctrl.rssi, channel);
+      portEXIT_CRITICAL(&self->_queue_lock);
+      return;   // counted; such a frame carries nothing else of interest
+    }
   }
 
   if (rid::isWifiRemoteId(packet->payload, len)) {
