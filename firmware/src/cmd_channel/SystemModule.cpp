@@ -8,8 +8,56 @@
 
 #include "../MyMesh.h"   // the_mesh, board, radio_driver, FIRMWARE_VERSION
 
+#ifdef ESP32
+  #include <esp_rom_sys.h>   // the chip's own, more detailed reset cause
+#endif
+
 #define TEST_ALERT_DEFAULT_SECS 10
 #define TEST_ALERT_MAX_SECS     3600
+
+// The alert about an unusual restart waits until the rest of the firmware has started.
+#define RESTART_ALERT_DELAY_MILLIS 10000
+
+// Why the module last restarted, in a few words; 'unusual' tells whether it is worth an alert.
+static const char* restartReason(bool& unusual) {
+  unusual = false;
+#ifdef ESP32
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:
+      return "power on";   // also the reset button and a firmware upload
+    case ESP_RST_SW:
+      return "restart command";
+    case ESP_RST_DEEPSLEEP:
+      return "wake from sleep";
+    case ESP_RST_EXT:
+      return "external reset";
+    case ESP_RST_BROWNOUT:
+      unusual = true;
+      return "supply voltage dropped (brownout)";
+    case ESP_RST_PANIC:
+      unusual = true;
+      return "firmware crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:
+      unusual = true;
+      return "watchdog (firmware hung)";
+    default: {
+      // The framework does not name every cause. The chip's own code tells more: on the
+      // ESP32-S3 a reset over USB (firmware upload, serial tool) is 21 or 22.
+      int chip_code = (int)esp_rom_get_reset_reason(0);
+      if (chip_code == 0x15 || chip_code == 0x16) {
+        return "reset over USB";
+      }
+      static char text[32];
+      snprintf(text, sizeof(text), "unknown (code %d/%d)", (int)esp_reset_reason(), chip_code);
+      return text;
+    }
+  }
+#else
+  return "unknown";
+#endif
+}
 
 void SystemModule::help(cmdch::Reply& reply) {
   reply.line("ping - check the channel");
@@ -55,6 +103,15 @@ void SystemModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     _test_alert_armed = false;
     channel.alert("ALERT: test (requested %u s ago)", (unsigned)_test_alert_delay_secs);
   }
+
+  if (!_restart_reported && now_millis >= RESTART_ALERT_DELAY_MILLIS) {
+    _restart_reported = true;
+    bool unusual;
+    const char* reason = restartReason(unusual);
+    if (unusual) {
+      channel.alert("Module restarted: %s", reason);
+    }
+  }
 }
 
 void SystemModule::status(cmdch::Reply& reply) {
@@ -66,6 +123,8 @@ void SystemModule::status(cmdch::Reply& reply) {
   reply.printf("%s (%s)", FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
   reply.printf("up %ud %02u:%02u, bat %.2f V", (unsigned)days, (unsigned)hours, (unsigned)minutes,
                board.getBattMilliVolts() / 1000.0f);
+  bool unusual;
+  reply.printf("last restart: %s", restartReason(unusual));
   reply.printf("noise %d dBm, last rx %d dBm / snr %.1f", (int)radio_driver.getNoiseFloor(),
                (int)radio_driver.getLastRSSI(), radio_driver.getLastSNR());
   reply.printf("rx %u (err %u), tx %u, tx air %u s", (unsigned)radio_driver.getPacketsRecv(),

@@ -10,7 +10,7 @@
 //   det                     state and counters
 //   det on | off            start / stop listening (not kept across a reboot)
 //   det list [n]            drones heard now; with a number, everything known about one
-//   det log [all]           past detections, newest first
+//   det log [all | clear]   past detections, newest first; kept in flash, so they survive a restart
 //   det autostart on | off  whether detection starts by itself after a reboot (stored)
 //   det update <s> | off    how often a drone that stays in range is reported again (stored)
 //   det wifi on | off       use the WiFi radio (stored)
@@ -35,11 +35,18 @@ const int ALERTS_PER_MINUTE = 6;                // so a busy sky cannot flood th
 const uint32_t ALERT_WINDOW_MILLIS = 60000;
 const int LOG_LINES_DEFAULT = 5;
 
+// The log goes to flash when it has changed: a little after the change, so that events
+// that come together make one write, and not more often than once in a while, because
+// a write pauses the firmware for about a second.
+const uint32_t LOG_SAVE_DELAY_MILLIS = 2000;
+const uint32_t LOG_SAVE_INTERVAL_MILLIS = 30000;
+
 class DetectorModule : public cmdch::Module {
 public:
-  DetectorModule(ScanBackend& backend, SettingsStore& store, Tracker& tracker, PositionSource& position);
+  DetectorModule(ScanBackend& backend, SettingsStore& store, Tracker& tracker, PositionSource& position,
+                 TimeSource& clock);
 
-  void begin();   // loads the settings; call once at boot
+  void begin();   // loads the settings and the saved log; call once at boot
 
   const char* name() const override { return "detector"; }
   void help(cmdch::Reply& reply) override;
@@ -74,11 +81,13 @@ private:
   Track* feedNetwork(const Frame& frame, Tracker& tracker, bool use_ignore_list);
   void driveAlerts(cmdch::CommandChannel& channel);
   bool allowAlert();
+  void saveLogWhenDue();
 
   ScanBackend& _backend;
   SettingsStore& _store;
   Tracker& _tracker;
   PositionSource& _position;
+  TimeSource& _clock;
   Settings _settings;
   IgnoreList _ignored;
 
@@ -100,6 +109,14 @@ private:
   uint32_t _rid_decoded;     // Remote ID frames read successfully
   uint32_t _rid_rejected;    // frames that claimed to be Remote ID but were damaged
   Frame _frame;              // work buffer for the frame being handled
+
+  uint32_t _saved_log_revision;   // what is in flash
+  bool _log_change_pending;
+  uint32_t _log_changed_at;
+  bool _log_saved_before;
+  uint32_t _log_saved_at;
+  bool _log_save_failed;
+  uint8_t _log_blob[LOG_BLOB_MAX_SIZE];   // work buffer for reading and writing the log
 
   uint32_t _alerts_sent;
   uint32_t _alert_times[ALERTS_PER_MINUTE];   // when the latest alerts went out (ring)

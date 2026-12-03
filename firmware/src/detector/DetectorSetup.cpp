@@ -14,6 +14,7 @@
 
 #define DETECTOR_SETTINGS_FILE "/detector.cfg"
 #define DETECTOR_IGNORE_FILE   "/detector.ign"
+#define DETECTOR_LOG_FILE      "/detector.log"
 
 // Keeps the detector settings in their own small file, next to the companion's files.
 class SpiffsSettingsStore : public det::SettingsStore {
@@ -63,6 +64,65 @@ public:
     file.close();
     return written == sizeof(blob);
   }
+
+  size_t loadLog(uint8_t* dest, size_t max_len) override {
+    File file = SPIFFS.open(DETECTOR_LOG_FILE, "r");
+    if (!file) {
+      return 0;
+    }
+    size_t len = file.read(dest, max_len);
+    file.close();
+    return len;
+  }
+
+  bool saveLog(const uint8_t* src, size_t len) override {
+    File file = SPIFFS.open(DETECTOR_LOG_FILE, "w", true);
+    if (!file) {
+      return false;
+    }
+    size_t written = file.write(src, len);
+    file.close();
+    return written == len;
+  }
+};
+
+// The firmware's clock. After a power cut it starts from a fixed date in the past and
+// runs from there until the app or the GPS sets it. A clock that shows a time before
+// this program was built has therefore not been set.
+class NodeClock : public det::TimeSource {
+public:
+  NodeClock() : _built_at(buildTime()) { }
+
+  uint32_t epochSeconds() override {
+    uint32_t now = rtc_clock.getCurrentTime();
+    return now >= _built_at ? now : 0;
+  }
+
+private:
+  // __DATE__ is "Dec  3 2026": the start of that day, seconds since 1970.
+  static uint32_t buildTime() {
+    static const char MONTHS[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    const char* date = __DATE__;
+    int month = 1;
+    for (int i = 0; i < 12; i++) {
+      if (memcmp(date, &MONTHS[i * 3], 3) == 0) {
+        month = i + 1;
+      }
+    }
+    int day = atoi(&date[4]);
+    int year = atoi(&date[7]);
+
+    // days since 1970-01-01 (civil calendar)
+    int y = month <= 2 ? year - 1 : year;
+    int era = y / 400;
+    int year_of_era = y - era * 400;
+    int day_of_year = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    int day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    long days = (long)era * 146097 + day_of_era - 719468;
+    return (uint32_t)days * 86400UL;
+  }
+
+  uint32_t _built_at;
 };
 
 // MeshCore keeps the node's position in 'sensors': the GPS fix when there is one,
@@ -94,8 +154,9 @@ cmdch::Module* setupDetectorModule() {
   static Esp32Scanner scanner;
   static SpiffsSettingsStore settings_store;
   static NodePosition node_position;
+  static NodeClock node_clock;
   static det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
-  static det::DetectorModule detector_module(scanner, settings_store, tracker, node_position);
+  static det::DetectorModule detector_module(scanner, settings_store, tracker, node_position, node_clock);
 
   detector_module.begin();
   return &detector_module;

@@ -158,23 +158,33 @@ static long parseNumber(const char* word) {
 
 /* -------------------------------- DetectorModule -------------------------------- */
 
-DetectorModule::DetectorModule(ScanBackend& backend, SettingsStore& store, Tracker& tracker, PositionSource& position)
-    : _backend(backend), _store(store), _tracker(tracker), _position(position), _running(false),
+DetectorModule::DetectorModule(ScanBackend& backend, SettingsStore& store, Tracker& tracker, PositionSource& position,
+                               TimeSource& clock)
+    : _backend(backend), _store(store), _tracker(tracker), _position(position), _clock(clock), _running(false),
       _wifi_active(false), _ble_active(false), _now(0), _started_at(0), _first_loop_done(false),
       _autostart_pending(false), _autostart_at(0), _rate_sample_at(0), _wifi_rate(0), _ble_rate(0),
-      _rid_decoded(0), _rid_rejected(0), _alerts_sent(0), _alert_next(0), _alerts_recorded(0) {
+      _rid_decoded(0), _rid_rejected(0), _saved_log_revision(0), _log_change_pending(false), _log_changed_at(0),
+      _log_saved_before(false), _log_saved_at(0), _log_save_failed(false), _alerts_sent(0), _alert_next(0),
+      _alerts_recorded(0) {
 }
 
 void DetectorModule::begin() {
   _store.load(_settings);   // defaults stay when nothing valid is stored
   _store.loadIgnoreList(_ignored);
+
+  // Detections from before the restart. Damaged data is ignored: an empty log then.
+  size_t log_len = _store.loadLog(_log_blob, sizeof(_log_blob));
+  if (log_len > 0) {
+    _tracker.importLog(_log_blob, log_len);
+  }
+  _saved_log_revision = _tracker.logRevision();
   _autostart_pending = _settings.autostart;
 }
 
 void DetectorModule::help(cmdch::Reply& reply) {
   reply.line("det - detection state; det on|off");
   reply.line("det list [n] - drones heard now");
-  reply.line("det log [all] - past detections");
+  reply.line("det log [all|clear] - past detections");
   reply.line("det autostart on|off; det update <s>|off");
   reply.line("det possible on|off - WiFi that looks like a drone");
   reply.line("det ignore [n|clear] - possible drones not to report");
@@ -296,6 +306,9 @@ void DetectorModule::showStatus(cmdch::Reply& reply) {
   if (_tracker.ignoredFrames() > 0) {
     reply.printf("table full: %u frames ignored", (unsigned)_tracker.ignoredFrames());
   }
+  if (_log_save_failed) {
+    reply.line("log NOT saved: storage error");
+  }
 }
 
 void DetectorModule::showChannels(cmdch::Reply& reply) {
@@ -341,17 +354,23 @@ void DetectorModule::showList(const char* argument, cmdch::Reply& reply) {
 }
 
 void DetectorModule::showLog(const char* argument, cmdch::Reply& reply) {
+  if (strcmp(argument, "clear") == 0) {
+    _tracker.clearLog();   // goes to flash with the next save; drones heard now stay on 'det list'
+    reply.line("Log cleared");
+    return;
+  }
   int total = _tracker.logCount();
   if (total == 0) {
     reply.line("No detections yet");
     return;
   }
+  uint32_t now_epoch = _clock.epochSeconds();
   int shown = strcmp(argument, "all") == 0 ? total : LOG_LINES_DEFAULT;
   if (shown > total) {
     shown = total;
   }
   for (int rank = 0; rank < shown; rank++) {
-    describeLogLine(*_tracker.logEntry(rank), _now, reply);
+    describeLogLine(*_tracker.logEntry(rank), _now, now_epoch, reply);
   }
   if (shown < total) {
     reply.printf("+%d older, use 'det log all'", total - shown);
@@ -542,7 +561,7 @@ void DetectorModule::driveAlerts(cmdch::CommandChannel& channel) {
       } else if (_tracker.readyToAnnounce(track, _now) && allowAlert()) {
         cmdch::Reply alert(channel.sink(), channel.maxMessageLen(), true);
         describeNew(track, own, alert);
-        _tracker.markAnnounced(track, _now);
+        _tracker.markAnnounced(track, _now, _clock.epochSeconds());
       }
     } else if (track.state == TRACK_ANNOUNCED) {
       if (_tracker.hasGoneSilent(track, _now)) {
@@ -561,6 +580,30 @@ void DetectorModule::driveAlerts(cmdch::CommandChannel& channel) {
       _tracker.releaseLost(track, _now);
     }
   }
+}
+
+// Writes the log to flash when it has changed, with the delays explained in the header.
+void DetectorModule::saveLogWhenDue() {
+  uint32_t revision = _tracker.logRevision();
+  if (revision == _saved_log_revision) {
+    _log_change_pending = false;
+    return;
+  }
+  if (!_log_change_pending) {
+    _log_change_pending = true;
+    _log_changed_at = _now;
+  }
+  bool settled = _now - _log_changed_at >= LOG_SAVE_DELAY_MILLIS;
+  bool spaced = !_log_saved_before || _now - _log_saved_at >= LOG_SAVE_INTERVAL_MILLIS;
+  if (!settled || !spaced) {
+    return;
+  }
+  size_t len = _tracker.exportLog(_log_blob, _now, _clock.epochSeconds());
+  _log_save_failed = !_store.saveLog(_log_blob, len);
+  _saved_log_revision = revision;   // also after a failure: the next change tries again
+  _log_change_pending = false;
+  _log_saved_before = true;
+  _log_saved_at = _now;
 }
 
 /* ------------------------------------ self-test ------------------------------------ */
@@ -771,7 +814,7 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
   }
 
   reply.line("Usage: det [on|off|list|log|ch|selftest] | det autostart|wifi|ble|possible on|off | "
-             "det update <s>|off | det ignore [n|clear]");
+             "det update <s>|off | det ignore [n|clear] | det log [all|clear]");
   return true;
 }
 
@@ -793,6 +836,8 @@ void DetectorModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
       channel.alert(started ? "Detect started after reboot: %s" : "Detect autostart FAILED: %s", state);
     }
   }
+
+  saveLogWhenDue();   // also when detection is off: switching it off ends the open entries
 
   if (!_running) {
     return;

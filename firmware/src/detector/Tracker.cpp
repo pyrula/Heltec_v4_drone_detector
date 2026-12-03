@@ -79,7 +79,7 @@ const char* compassPoint(uint16_t bearing_deg) {
 
 Tracker::Tracker(Track* tracks, int capacity, LogEntry* log, int log_capacity)
     : _tracks(tracks), _capacity(capacity), _log(log), _log_capacity(log_capacity), _next_serial(1),
-      _ignored_frames(0), _evicted_tracks(0) {
+      _log_revision(0), _ignored_frames(0), _evicted_tracks(0) {
   memset(_tracks, 0, sizeof(Track) * (size_t)_capacity);
   memset(_log, 0, sizeof(LogEntry) * (size_t)_log_capacity);
   memset(_quiet, 0, sizeof(_quiet));
@@ -108,6 +108,7 @@ void Tracker::clearLog() {
   for (int i = 0; i < _capacity; i++) {
     _tracks[i].log_serial = 0;
   }
+  _log_revision++;
 }
 
 Track* Tracker::findByAddress(const uint8_t* address) {
@@ -244,6 +245,7 @@ void Tracker::merge(Track& from, Track& into) {
   LogEntry* leftover = logEntryOf(from);
   if (leftover != NULL) {
     leftover->serial = 0;   // it was the same drone: one log line is enough
+    _log_revision++;
   }
   memset(&from, 0, sizeof(from));
 }
@@ -434,6 +436,9 @@ void Tracker::markUpdated(Track& track, uint32_t now) {
   track.last_alert_at = now;
   track.heard_since_alert = false;
   track.reported_rssi = track.rssi;
+  if (track.log_serial != 0) {
+    _log_revision++;   // its log line says for how long it has been here
+  }
 }
 
 uint32_t Tracker::quietMillisLeft(const Track& track, uint32_t now) const {
@@ -474,7 +479,7 @@ void Tracker::releaseLost(Track& track, uint32_t now) {
   release(track);
 }
 
-void Tracker::markAnnounced(Track& track, uint32_t now) {
+void Tracker::markAnnounced(Track& track, uint32_t now, uint32_t now_epoch) {
   track.state = TRACK_ANNOUNCED;
   track.last_alert_at = now;
   track.heard_since_alert = false;
@@ -499,8 +504,10 @@ void Tracker::markAnnounced(Track& track, uint32_t now) {
   }
   slot->active = true;
   slot->first_seen = track.first_seen;
+  slot->first_epoch = now_epoch != 0 ? now_epoch - (now - track.first_seen) / 1000 : 0;
   track.log_serial = slot->serial;
   syncLog(track);
+  _log_revision++;
 }
 
 bool Tracker::hasGoneSilent(const Track& track, uint32_t now) const {
@@ -512,6 +519,7 @@ void Tracker::release(Track& track) {
   if (entry != NULL) {
     syncLog(track);
     entry->active = false;
+    _log_revision++;
   }
   memset(&track, 0, sizeof(track));
 }
@@ -543,6 +551,100 @@ const LogEntry* Tracker::logEntry(int age_rank) const {
     }
   }
   return NULL;
+}
+
+/* ----------------------------------- the log in flash ----------------------------------- */
+
+static const uint8_t LOG_MAGIC_0 = 'D';
+static const uint8_t LOG_MAGIC_1 = 'L';
+static const uint8_t LOG_VERSION = 1;
+static const uint8_t LOG_FLAG_CLOSEST_KNOWN = 0x01;
+static const size_t LOG_LABEL_OFFSET = 16;   // kind, via, flags, spare; first heard; duration; closest
+static const size_t LOG_LABEL_SIZE = LOG_BLOB_ENTRY_SIZE - LOG_LABEL_OFFSET;
+
+static void putU32(uint8_t* dest, uint32_t value) {
+  dest[0] = (uint8_t)value;
+  dest[1] = (uint8_t)(value >> 8);
+  dest[2] = (uint8_t)(value >> 16);
+  dest[3] = (uint8_t)(value >> 24);
+}
+
+static uint32_t getU32(const uint8_t* src) {
+  return (uint32_t)src[0] | ((uint32_t)src[1] << 8) | ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+}
+
+size_t Tracker::exportLog(uint8_t* dest, uint32_t now, uint32_t now_epoch) const {
+  int count = logCount();
+  dest[0] = LOG_MAGIC_0;
+  dest[1] = LOG_MAGIC_1;
+  dest[2] = LOG_VERSION;
+  dest[3] = (uint8_t)count;
+
+  uint8_t* record = &dest[LOG_BLOB_HEADER_SIZE];
+  for (int rank = count - 1; rank >= 0; rank--) {   // oldest first
+    const LogEntry& entry = *logEntry(rank);
+    memset(record, 0, LOG_BLOB_ENTRY_SIZE);
+
+    uint32_t first_epoch = entry.first_epoch;
+    uint32_t duration = entry.duration_secs;
+    if (!entry.restored) {
+      duration = (entry.last_seen - entry.first_seen) / 1000;
+      if (first_epoch == 0 && now_epoch != 0) {   // the clock was set after it was first heard
+        first_epoch = now_epoch - (now - entry.first_seen) / 1000;
+      }
+    }
+    record[0] = entry.kind;
+    record[1] = entry.seen_via;
+    record[2] = entry.closest_known ? LOG_FLAG_CLOSEST_KNOWN : 0;
+    putU32(&record[4], first_epoch);
+    putU32(&record[8], duration);
+    putU32(&record[12], entry.closest_known ? (uint32_t)lroundf(entry.closest_m) : 0);
+    strncpy((char*)&record[LOG_LABEL_OFFSET], entry.label, LOG_LABEL_SIZE - 1);
+    record += LOG_BLOB_ENTRY_SIZE;
+  }
+  return (size_t)(record - dest);
+}
+
+bool Tracker::importLog(const uint8_t* src, size_t len) {
+  if (len < LOG_BLOB_HEADER_SIZE || src[0] != LOG_MAGIC_0 || src[1] != LOG_MAGIC_1 || src[2] != LOG_VERSION) {
+    return false;
+  }
+  int count = src[3];
+  if (count > _log_capacity || len < LOG_BLOB_HEADER_SIZE + (size_t)count * LOG_BLOB_ENTRY_SIZE) {
+    return false;
+  }
+  for (int i = 0; i < count; i++) {   // check everything before touching the log
+    const uint8_t* record = &src[LOG_BLOB_HEADER_SIZE + (size_t)i * LOG_BLOB_ENTRY_SIZE];
+    const uint8_t* label = &record[LOG_LABEL_OFFSET];
+    if (record[0] > TRACK_NETWORK || label[0] == 0 || label[LOG_LABEL_SIZE - 1] != 0) {
+      return false;
+    }
+    for (size_t k = 0; k < LOG_LABEL_SIZE && label[k] != 0; k++) {
+      if (label[k] < 0x20 || label[k] >= 0x7F) {
+        return false;   // labels are identifiers and network names as shown: printable ASCII
+      }
+    }
+  }
+
+  memset(_log, 0, sizeof(LogEntry) * (size_t)_log_capacity);
+  for (int i = 0; i < _capacity; i++) {
+    _tracks[i].log_serial = 0;
+  }
+  for (int i = 0; i < count; i++) {
+    const uint8_t* record = &src[LOG_BLOB_HEADER_SIZE + (size_t)i * LOG_BLOB_ENTRY_SIZE];
+    LogEntry& entry = _log[i];
+    entry.serial = (uint16_t)(i + 1);
+    entry.restored = true;
+    entry.kind = record[0];
+    entry.seen_via = record[1];
+    entry.closest_known = (record[2] & LOG_FLAG_CLOSEST_KNOWN) != 0;
+    entry.first_epoch = getU32(&record[4]);
+    entry.duration_secs = getU32(&record[8]);
+    entry.closest_m = (float)getU32(&record[12]);
+    strncpy(entry.label, (const char*)&record[LOG_LABEL_OFFSET], sizeof(entry.label) - 1);
+  }
+  _next_serial = (uint16_t)(count + 1);
+  return true;
 }
 
 /* --------------------------------------- texts --------------------------------------- */
@@ -830,12 +932,7 @@ void describeDetails(const Track& track, const Position& own, uint32_t now, cmdc
   }
 }
 
-void describeLogLine(const LogEntry& entry, uint32_t now, cmdch::Reply& reply) {
-  char age[16];
-  char tracked_for[16];
-  formatDuration((now - entry.first_seen) / 1000, age, sizeof(age));
-  formatDuration((entry.last_seen - entry.first_seen) / 1000, tracked_for, sizeof(tracked_for));
-
+void describeLogLine(const LogEntry& entry, uint32_t now, uint32_t now_epoch, cmdch::Reply& reply) {
   char closest[32] = "";
   if (entry.closest_known) {
     char meters[16];
@@ -843,6 +940,23 @@ void describeLogLine(const LogEntry& entry, uint32_t now, cmdch::Reply& reply) {
     snprintf(closest, sizeof(closest), ", closest %s", meters);
   }
   const char* kind = entry.kind == TRACK_NETWORK ? "possible " : "";
+  char age[16];
+  char tracked_for[16];
+
+  if (entry.restored) {
+    // From before the last restart: its age is known only if the clock was set then and is set now.
+    formatDuration(entry.duration_secs, tracked_for, sizeof(tracked_for));
+    if (entry.first_epoch != 0 && now_epoch >= entry.first_epoch) {
+      formatDuration(now_epoch - entry.first_epoch, age, sizeof(age));
+      reply.printf("%s ago %s%s for %s%s", age, kind, entry.label, tracked_for, closest);
+    } else {
+      reply.printf("before restart: %s%s for %s%s", kind, entry.label, tracked_for, closest);
+    }
+    return;
+  }
+
+  formatDuration((now - entry.first_seen) / 1000, age, sizeof(age));
+  formatDuration((entry.last_seen - entry.first_seen) / 1000, tracked_for, sizeof(tracked_for));
   if (entry.active) {
     reply.printf("%s ago %s%s, still here%s", age, kind, entry.label, closest);
   } else {

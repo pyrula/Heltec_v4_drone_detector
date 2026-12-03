@@ -4,12 +4,16 @@
 
 // Built-in commands of the command channel:
 //   ping              - "pong", checks that the channel works
-//   status            - firmware, uptime, battery, radio and packet counters
+//   status            - firmware, uptime and why it last restarted, battery, radio and packet counters
 //   testalert [secs]  - raises a test alert after a delay (default 10 s), so alert
 //                       delivery can be checked with the phone disconnected
+//
+// After a restart that was not an ordinary power-on (a crash, a watchdog, a drop of the
+// supply voltage) it says so once, as an alert.
 class SystemModule : public cmdch::Module {
 public:
-  SystemModule() : _test_alert_armed(false), _test_alert_start(0), _test_alert_delay_secs(0) { }
+  SystemModule()
+      : _test_alert_armed(false), _test_alert_start(0), _test_alert_delay_secs(0), _restart_reported(false) { }
 
   const char* name() const override { return "system"; }
   void help(cmdch::Reply& reply) override;
@@ -22,4 +26,5 @@ private:
   bool _test_alert_armed;
   uint32_t _test_alert_start;
   uint32_t _test_alert_delay_secs;
+  bool _restart_reported;
 };

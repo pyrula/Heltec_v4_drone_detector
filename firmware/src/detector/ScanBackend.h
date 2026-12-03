@@ -111,6 +111,11 @@ public:
   virtual bool save(const Settings& src) = 0;
   virtual bool loadIgnoreList(IgnoreList& dest) = 0;   // false: nothing stored, 'dest' untouched
   virtual bool saveIgnoreList(const IgnoreList& src) = 0;
+
+  // The detection log, as produced by Tracker::exportLog(). loadLog() returns the number
+  // of bytes read, 0 when nothing is stored.
+  virtual size_t loadLog(uint8_t* dest, size_t max_len) = 0;
+  virtual bool saveLog(const uint8_t* src, size_t len) = 0;
 };
 
 }  // namespace det
