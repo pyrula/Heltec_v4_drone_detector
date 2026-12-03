@@ -155,6 +155,12 @@ void formatDuration(uint32_t seconds, char* dest, size_t dest_size);    // "45s"
 // Degrees * 10^7 with 5 decimals (about 1 m), e.g. "52.22968" or "-70.64827"
 void formatCoordinate(int32_t value_e7, char* dest, size_t dest_size);
 
+// For texts put together piece by piece: adds formatted text at dest[used] and returns
+// the new length. It never writes past the buffer: what does not fit is cut off, and the
+// text always ends properly. Start with used = 0.
+size_t appendText(char* dest, size_t dest_size, size_t used, const char* format, ...)
+    __attribute__((format(printf, 4, 5)));
+
 class Tracker {
 public:
   Tracker(Track* tracks, int capacity, LogEntry* log, int log_capacity);

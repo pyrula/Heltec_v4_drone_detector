@@ -10,6 +10,8 @@
 
 #ifdef ESP32
   #include <esp_rom_sys.h>   // the chip's own, more detailed reset cause
+  #include <freertos/FreeRTOS.h>
+  #include <freertos/task.h>
 #endif
 
 #define TEST_ALERT_DEFAULT_SECS 10
@@ -132,8 +134,10 @@ void SystemModule::status(cmdch::Reply& reply) {
                (unsigned)(the_mesh.getTotalAirTime() / 1000));
   reply.printf("contacts %d, unread queue %d", the_mesh.getNumContacts(), the_mesh.getOfflineQueueLen());
 #ifdef ESP32
-  reply.printf("heap free %u k, min %u k", (unsigned)(ESP.getFreeHeap() / 1024),
-               (unsigned)(ESP.getMinFreeHeap() / 1024));
+  // 'stack min': the least the main task has ever had left of its stack, in bytes. Commands run in
+  // that task, so the figure covers every command used since the start.
+  reply.printf("heap free %u k, min %u k | stack min %u", (unsigned)(ESP.getFreeHeap() / 1024),
+               (unsigned)(ESP.getMinFreeHeap() / 1024), (unsigned)uxTaskGetStackHighWaterMark(NULL));
   if (ESP.getPsramSize() > 0) {   // external RAM, not part of the heap figures above
     reply.printf("psram free %u k of %u k", (unsigned)(ESP.getFreePsram() / 1024),
                  (unsigned)(ESP.getPsramSize() / 1024));

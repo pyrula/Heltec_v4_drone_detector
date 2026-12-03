@@ -29,7 +29,7 @@ public:
   bool startBle() override;
   void stopBle() override;
   const char* wifiError() const override { return _wifi_error; }
-  const char* bleError() const override { return _ble_error; }
+  const char* bleError() const override;
   void loop(uint32_t now_millis) override;
   void readCounters(det::ScanCounters& dest) const override;
   bool pollFrame(det::Frame& dest) override;
@@ -55,7 +55,9 @@ private:
   esp_timer_handle_t _hop_timer;
 
   volatile bool _ble_wanted;
-  char _ble_error[48];
+  static const size_t BLE_ERROR_SIZE = 48;
+  char _ble_error[BLE_ERROR_SIZE];                 // written by the Bluetooth task, under the lock
+  mutable char _ble_error_shown[BLE_ERROR_SIZE];   // the main loop's own copy, handed out by bleError()
 
   volatile uint32_t _wifi_frames;
   volatile uint32_t _wifi_beacons;
@@ -78,7 +80,7 @@ private:
   volatile uint16_t _queue_head;   // next frame to read
   volatile uint16_t _queue_count;
   volatile uint16_t _queue_peak;
-  portMUX_TYPE _queue_lock;
+  mutable portMUX_TYPE _queue_lock;   // guards the queue, the lost-frame counter and the Bluetooth error text
 };
 
 #endif

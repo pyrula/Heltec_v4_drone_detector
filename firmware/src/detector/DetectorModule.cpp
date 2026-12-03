@@ -168,6 +168,10 @@ DetectorModule::DetectorModule(ScanBackend& backend, SettingsStore& store, Track
       _rid_decoded(0), _rid_rejected(0), _saved_log_revision(0), _log_change_pending(false), _log_changed_at(0),
       _log_saved_before(false), _log_saved_at(0), _log_save_failed(false), _alerts_sent(0), _alert_next(0),
       _alerts_recorded(0) {
+  memset(_ignored.entries, 0, sizeof(_ignored.entries));
+  memset(&_frame, 0, sizeof(_frame));
+  memset(_log_blob, 0, sizeof(_log_blob));
+  memset(_alert_times, 0, sizeof(_alert_times));
 }
 
 void DetectorModule::begin() {
@@ -290,11 +294,11 @@ void DetectorModule::showStatus(cmdch::Reply& reply) {
   int drones = _tracker.visibleCount(TRACK_REMOTE_ID);
   int possible = _tracker.visibleCount(TRACK_NETWORK);
   char now_text[48];
-  int used = snprintf(now_text, sizeof(now_text), "now: %d %s", drones, drones == 1 ? "drone" : "drones");
+  size_t used = appendText(now_text, sizeof(now_text), 0, "now: %d %s", drones, drones == 1 ? "drone" : "drones");
   if (!_settings.possible_enabled) {
-    snprintf(&now_text[used], sizeof(now_text) - used, " (possible off)");
+    appendText(now_text, sizeof(now_text), used, " (possible off)");
   } else if (possible > 0) {
-    snprintf(&now_text[used], sizeof(now_text) - used, ", %d possible", possible);
+    appendText(now_text, sizeof(now_text), used, ", %d possible", possible);
   }
   reply.printf("%s | alerts: %u", now_text, (unsigned)_alerts_sent);
 
@@ -328,11 +332,11 @@ void DetectorModule::showChannels(cmdch::Reply& reply) {
   _backend.readCounters(counters);
 
   char text[160];
-  int used = snprintf(text, sizeof(text), "wifi frames by channel:");
+  size_t used = appendText(text, sizeof(text), 0, "wifi frames by channel:");
   for (int i = 0; i < WIFI_CHANNEL_COUNT; i++) {   // longest result is 131 characters
     char count[8];
     formatCount(counters.wifi_per_channel[i], count, sizeof(count));
-    used += snprintf(&text[used], sizeof(text) - used, " %d:%s", i + 1, count);
+    used = appendText(text, sizeof(text), used, " %d:%s", i + 1, count);
   }
   reply.line(text);
 }
@@ -667,13 +671,36 @@ static bool sampleDroneTracked(const Tracker& tracker, bool expect_operator) {
   return true;
 }
 
+struct SelfTestTables {
+  static const int CAPACITY = 2;
+  Track* tracks;
+  LogEntry* log;
+
+  SelfTestTables()
+      : tracks((Track*)malloc(sizeof(Track) * CAPACITY)), log((LogEntry*)malloc(sizeof(LogEntry) * CAPACITY)) { }
+  ~SelfTestTables() {
+    free(tracks);
+    free(log);
+  }
+  bool allocated() const { return tracks != NULL && log != NULL; }
+
+private:
+  SelfTestTables(const SelfTestTables&);
+  SelfTestTables& operator=(const SelfTestTables&);
+};
+
 // Runs the built-in sample frames through decoder, tracker and alert text, the same
 // code that handles frames from the radio. It works on a table of its own, so the
 // real counters, drones and log are not touched.
 void DetectorModule::selfTest(cmdch::Reply& reply) {
-  Track tracks[2];
-  LogEntry log[2];
-  Tracker tracker(tracks, 2, log, 2);
+  // The tables come from the heap for the duration of the test: on the stack they made
+  // this function the largest single item of the deepest call chain in the firmware.
+  SelfTestTables tables;
+  if (!tables.allocated()) {
+    reply.line("selftest FAILED: out of memory");
+    return;
+  }
+  Tracker tracker(tables.tracks, SelfTestTables::CAPACITY, tables.log, SelfTestTables::CAPACITY);
   uint32_t decoded = 0;
   uint32_t rejected = 0;
 

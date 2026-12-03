@@ -530,6 +530,38 @@ TEST(Detector, StorageFailureIsVisible) {
   EXPECT_EQ(rig.run("det autostart on"), "Autostart on (NOT saved: storage error)");
 }
 
+TEST(DetectorFormat, AppendTextNeverLeavesItsBuffer) {
+  char buffer[12];
+  memset(buffer, '#', sizeof(buffer));
+  char guard_after = '!';   // (the sanitizer watches the real boundary; this documents the intent)
+
+  size_t used = det::appendText(buffer, sizeof(buffer), 0, "abc");
+  EXPECT_EQ(used, 3u);
+  EXPECT_STREQ(buffer, "abc");
+
+  used = det::appendText(buffer, sizeof(buffer), used, "-%d", 42);
+  EXPECT_EQ(used, 6u);
+  EXPECT_STREQ(buffer, "abc-42");
+
+  // more than fits: cut off, terminated, and the length says what is really there
+  used = det::appendText(buffer, sizeof(buffer), used, " %s", "a long tail that cannot fit");
+  EXPECT_EQ(used, sizeof(buffer) - 1);
+  EXPECT_STREQ(buffer, "abc-42 a lo");
+
+  // a full buffer stays as it is, however often more is added
+  used = det::appendText(buffer, sizeof(buffer), used, "more");
+  EXPECT_EQ(used, sizeof(buffer) - 1);
+  EXPECT_STREQ(buffer, "abc-42 a lo");
+
+  // a length beyond the buffer (a caller's mistake) cannot do harm either
+  used = det::appendText(buffer, sizeof(buffer), 500, "x");
+  EXPECT_EQ(used, sizeof(buffer) - 1);
+  EXPECT_EQ(strlen(buffer), sizeof(buffer) - 1);
+
+  EXPECT_EQ(det::appendText(buffer, 0, 0, "x"), 0u);
+  EXPECT_EQ(guard_after, '!');
+}
+
 TEST(Detector, DamagedStoredFileIsMentionedInTheStatus) {
   FakeStore store;
   Rig rig(store);

@@ -59,7 +59,8 @@ Esp32Scanner::Esp32Scanner()
       _queue_head(0), _queue_count(0), _queue_peak(0) {
   portMUX_INITIALIZE(&_queue_lock);
   memset(_recent_networks, 0, sizeof(_recent_networks));
-  _ble_error[0] = 0;
+  memset(_ble_error, 0, sizeof(_ble_error));
+  memset(_ble_error_shown, 0, sizeof(_ble_error_shown));
   for (int i = 0; i < det::WIFI_CHANNEL_COUNT; i++) {
     _wifi_per_channel[i] = 0;
   }
@@ -88,13 +89,9 @@ bool Esp32Scanner::allocateQueue() {
 // Called from the WiFi and Bluetooth tasks.
 void Esp32Scanner::enqueue(uint8_t transport, int8_t rssi, uint8_t channel, const uint8_t* address,
                            const uint8_t* data, size_t len) {
-  if (_queue == NULL || len > det::MAX_FRAME_LEN) {
-    _dropped_frames++;
-    return;
-  }
   portENTER_CRITICAL(&_queue_lock);
-  if (_queue_count >= _queue_capacity) {
-    _dropped_frames++;
+  if (_queue == NULL || len > det::MAX_FRAME_LEN || _queue_count >= _queue_capacity) {
+    _dropped_frames++;   // counted under the lock: the WiFi and the Bluetooth task both come here
   } else {
     det::Frame& slot = _queue[(_queue_head + _queue_count) % _queue_capacity];
     slot.transport = transport;
@@ -136,6 +133,12 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
   }
   const wifi_promiscuous_pkt_t* packet = (const wifi_promiscuous_pkt_t*)buffer;
 
+  size_t len = packet->rx_ctrl.sig_len;   // includes the 4-byte checksum
+  if (len <= WIFI_FCS_LEN) {
+    return;   // nothing in it: do not even look at its first byte
+  }
+  len -= WIFI_FCS_LEN;
+
   self->_wifi_frames++;
   uint8_t subtype = (packet->payload[0] >> 4) & 0x0F;
   if (subtype == WIFI_SUBTYPE_BEACON) {
@@ -146,11 +149,6 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
     self->_wifi_per_channel[channel - 1]++;
   }
 
-  size_t len = packet->rx_ctrl.sig_len;   // includes the 4-byte checksum
-  if (len <= WIFI_FCS_LEN) {
-    return;
-  }
-  len -= WIFI_FCS_LEN;
   if (rid::isWifiRemoteId(packet->payload, len)) {
     self->enqueue(det::TRANSPORT_WIFI, (int8_t)packet->rx_ctrl.rssi, channel,
                   rid::wifiSourceAddress(packet->payload, len), packet->payload, len);
@@ -320,8 +318,26 @@ void Esp32Scanner::loop(uint32_t now_millis) {
 
 /* ---------------------------------- Bluetooth ---------------------------------- */
 
+// The text is put together first and swapped in under the lock, so the main loop never
+// reads a half-written one. An empty 'what' clears it.
 void Esp32Scanner::setBleError(const char* what, int code) {
-  snprintf(_ble_error, sizeof(_ble_error), "%s, code %d", what, code);
+  char text[BLE_ERROR_SIZE];
+  if (what[0] == 0) {
+    text[0] = 0;
+  } else {
+    snprintf(text, sizeof(text), "%s, code %d", what, code);
+  }
+  portENTER_CRITICAL(&_queue_lock);
+  memcpy(_ble_error, text, sizeof(_ble_error));
+  portEXIT_CRITICAL(&_queue_lock);
+}
+
+const char* Esp32Scanner::bleError() const {
+  portENTER_CRITICAL(&_queue_lock);
+  memcpy(_ble_error_shown, _ble_error, sizeof(_ble_error_shown));
+  portEXIT_CRITICAL(&_queue_lock);
+  _ble_error_shown[sizeof(_ble_error_shown) - 1] = 0;
+  return _ble_error_shown;
 }
 
 void Esp32Scanner::onGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
@@ -335,6 +351,9 @@ void Esp32Scanner::onGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
       if (param->scan_rst.search_evt == ESP_GAP_SEARCH_INQ_RES_EVT) {
         self->_ble_adverts++;
         size_t len = param->scan_rst.adv_data_len;
+        if (len > sizeof(param->scan_rst.ble_adv)) {
+          len = sizeof(param->scan_rst.ble_adv);   // a length beyond the driver's own buffer
+        }
         if (rid::isBleRemoteId(param->scan_rst.ble_adv, len)) {
           self->enqueue(det::TRANSPORT_BLE, (int8_t)param->scan_rst.rssi, 0, param->scan_rst.bda,
                         param->scan_rst.ble_adv, len);
@@ -388,7 +407,7 @@ bool Esp32Scanner::startBle() {
   params.scan_window = BLE_SCAN_WINDOW;
   params.scan_duplicate = BLE_SCAN_DUPLICATE_DISABLE;   // Remote ID repeats from one address
 
-  _ble_error[0] = 0;
+  setBleError("", 0);
   _ble_wanted = true;
   esp_err_t result = esp_ble_gap_set_scan_params(&params);   // scanning starts in onGapEvent()
   if (result != ESP_OK) {

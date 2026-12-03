@@ -1,6 +1,7 @@
 #include "Tracker.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -36,6 +37,26 @@ void formatDistance(float meters, char* dest, size_t dest_size) {
   } else {
     snprintf(dest, dest_size, "%.1f km", meters / 1000.0f);
   }
+}
+
+size_t appendText(char* dest, size_t dest_size, size_t used, const char* format, ...) {
+  if (dest_size == 0) {
+    return 0;
+  }
+  if (used >= dest_size) {   // already full: keep it terminated and add nothing
+    dest[dest_size - 1] = 0;
+    return dest_size - 1;
+  }
+  va_list args;
+  va_start(args, format);
+  int added = vsnprintf(&dest[used], dest_size - used, format, args);
+  va_end(args);
+  if (added < 0) {
+    dest[used] = 0;
+    return used;
+  }
+  size_t total = used + (size_t)added;
+  return total < dest_size ? total : dest_size - 1;   // vsnprintf reports what it would have written
 }
 
 /* ------------------------------------ geometry ------------------------------------ */
@@ -727,12 +748,12 @@ static void addDronePositionLine(const Track& track, bool with_course, cmdch::Re
   formatHeight(location, height, sizeof(height));
 
   char text[120];
-  int used = snprintf(text, sizeof(text), "drone %s,%s%s%s", lat, lon, height[0] ? " " : "", height);
+  size_t used = appendText(text, sizeof(text), 0, "drone %s,%s%s%s", lat, lon, height[0] ? " " : "", height);
   if (location.speed_valid) {
-    used += snprintf(&text[used], sizeof(text) - used, ", %.1f m/s", location.speed_mps);
+    used = appendText(text, sizeof(text), used, ", %.1f m/s", (double)location.speed_mps);
   }
   if (with_course && location.direction_valid) {
-    snprintf(&text[used], sizeof(text) - used, ", %u deg", (unsigned)location.direction_deg);
+    appendText(text, sizeof(text), used, ", %u deg", (unsigned)location.direction_deg);
   }
   reply.line(text);
 }
@@ -856,12 +877,12 @@ void describeListLine(const Track& track, int number, const Position& own, uint3
     char relative[32];
     char height[24];
     formatHeight(track.location, height, sizeof(height));
-    int used = 0;
+    size_t used = 0;
     if (formatBearing(own, track.location.lat_e7, track.location.lon_e7, relative, sizeof(relative))) {
-      used += snprintf(&where[used], sizeof(where) - used, "%s, ", relative);
+      used = appendText(where, sizeof(where), used, "%s, ", relative);
     }
     if (height[0]) {
-      snprintf(&where[used], sizeof(where) - used, "%s, ", height);
+      appendText(where, sizeof(where), used, "%s, ", height);
     }
   }
   reply.printf("%d. %s %srssi %d, %s ago", number, label, where, (int)track.rssi, age);

@@ -99,6 +99,8 @@ void Reply::printf(const char* format, ...) {
 CommandChannel::CommandChannel(Sink& sink, size_t max_message_len)
     : _sink(sink), _max_message_len(max_message_len), _module_count(0), _pending_head(0),
       _pending_count(0), _dropped(false) {
+  memset(_modules, 0, sizeof(_modules));
+  memset(_pending, 0, sizeof(_pending));
 }
 
 bool CommandChannel::addModule(Module* module) {
