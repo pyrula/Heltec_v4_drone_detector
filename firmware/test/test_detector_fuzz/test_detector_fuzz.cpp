@@ -1,0 +1,736 @@
+// Randomised robustness test ("fuzzing") of the detector code on a PC.
+//
+// Meant to be built with AddressSanitizer and UndefinedBehaviorSanitizer, so any read or
+// write outside a buffer, integer overflow or misaligned access stops the program with a
+// report. On top of that the harness checks properties of its own (see the CHECK lines).
+//
+// Three parts:
+//   1. decoders  - damaged and random frames straight into every decoding function
+//   2. blobs     - damaged and random data into the settings / ignore list / log readers
+//   3. system    - the whole detector (module, tracker, command channel, stored data) driven
+//                  with random frames, commands, time steps, storage faults and power cuts,
+//                  over several "restarts" that share the same stored files
+//
+// As a unit test it does a short run with a fixed seed. For long runs build it with
+// -DDETECTOR_FUZZ_STANDALONE (see research/analysis/fuzz/run_fuzz.sh):
+//   fuzz [seed] [iterations per part]
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <deque>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "../../examples/companion_radio/cmd_channel/CommandChannel.h"
+#include "../../examples/companion_radio/detector/DetectorModule.h"
+#include "../../examples/companion_radio/detector/DronePatterns.h"
+#include "../../examples/companion_radio/detector/RemoteId.h"
+#include "../../examples/companion_radio/detector/RemoteIdSamples.h"
+#include "../../examples/companion_radio/detector/SealedStore.h"
+#include "../../examples/companion_radio/detector/Tracker.h"
+#include "../test_remote_id/rid_test_vectors.h"
+
+namespace {
+
+#define CHECK(condition, ...)                                   \
+  do {                                                          \
+    if (!(condition)) {                                         \
+      fprintf(stderr, "CHECK FAILED %s:%d: %s\n  ", __FILE__, __LINE__, #condition); \
+      fprintf(stderr, __VA_ARGS__);                             \
+      fprintf(stderr, "\n");                                    \
+      abort();                                                  \
+    }                                                           \
+  } while (0)
+
+static std::mt19937 rng;
+
+static uint32_t randomBelow(uint32_t limit) {
+  return limit == 0 ? 0 : (uint32_t)(rng() % limit);
+}
+
+static bool chance(uint32_t one_in) {
+  return randomBelow(one_in) == 0;
+}
+
+typedef std::vector<uint8_t> Bytes;
+
+/* ------------------------------------ seed frames ------------------------------------ */
+
+struct Seed {
+  uint8_t transport;
+  Bytes data;
+};
+
+#define SEED(transport, array) { transport, Bytes(array, array + sizeof(array)) }
+
+static const uint8_t NETWORK_BEACON[] = {
+  0x80, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x60, 0x60, 0x1F, 0x53, 0x54, 0x01,
+  0x60, 0x60, 0x1F, 0x53, 0x54, 0x01, 0x00, 0x00, 0,    0,    0,    0,    0,    0,    0,    0,
+  0x64, 0x00, 0x01, 0x04, 0x00, 14,   'T',  'E',  'L',  'L',  'O',  '-',  'F',  'U',  'Z',  'Z',
+  '0',  '0',  '0',  '1',  0x03, 0x01, 0x06,
+};
+
+static std::vector<Seed> makeSeeds() {
+  std::vector<Seed> seeds = {
+    SEED(det::TRANSPORT_WIFI, rid_vectors::S1_WIFI_BEACON),
+    SEED(det::TRANSPORT_WIFI, rid_vectors::S1_WIFI_NAN),
+    SEED(det::TRANSPORT_WIFI, rid_vectors::NAN_SYNC_BEACON),
+    SEED(det::TRANSPORT_BLE, rid_vectors::S1_BLE_BASIC_SERIAL),
+    SEED(det::TRANSPORT_BLE, rid_vectors::S1_BLE_LOCATION),
+    SEED(det::TRANSPORT_BLE, rid_vectors::S1_BLE_SYSTEM),
+    SEED(det::TRANSPORT_BLE, rid_vectors::S1_BLE_OPERATOR_ID),
+    SEED(det::TRANSPORT_WIFI, rid_samples::WIFI_BEACON),
+    SEED(det::TRANSPORT_WIFI, rid_samples::WIFI_NAN),
+    SEED(det::TRANSPORT_BLE, rid_samples::BLE_BASIC_ID),
+    SEED(det::TRANSPORT_BLE, rid_samples::BLE_LOCATION),
+    SEED(det::TRANSPORT_WIFI, NETWORK_BEACON),
+  };
+  return seeds;
+}
+
+// Damages a frame the way a radio link or a hostile sender would.
+static Bytes mutate(const Bytes& original) {
+  Bytes data = original;
+  int rounds = 1 + (int)randomBelow(4);
+  for (int round = 0; round < rounds; round++) {
+    switch (randomBelow(8)) {
+      case 0:   // flip one bit
+        if (!data.empty()) {
+          data[randomBelow((uint32_t)data.size())] ^= (uint8_t)(1u << randomBelow(8));
+        }
+        break;
+      case 1:   // set one byte to an interesting value
+        if (!data.empty()) {
+          static const uint8_t VALUES[] = { 0x00, 0x01, 0x7F, 0x80, 0xFF, 0xFE, 0x19, 0x18, 0x1A, 0xDD, 0x0D };
+          data[randomBelow((uint32_t)data.size())] = VALUES[randomBelow(sizeof(VALUES))];
+        }
+        break;
+      case 2:   // random byte
+        if (!data.empty()) {
+          data[randomBelow((uint32_t)data.size())] = (uint8_t)rng();
+        }
+        break;
+      case 3:   // cut the end off
+        data.resize(randomBelow((uint32_t)data.size() + 1));
+        break;
+      case 4:   // cut a piece out of the middle
+        if (data.size() > 2) {
+          size_t start = randomBelow((uint32_t)data.size());
+          size_t count = 1 + randomBelow((uint32_t)(data.size() - start));
+          data.erase(data.begin() + (long)start, data.begin() + (long)(start + count));
+        }
+        break;
+      case 5: {   // insert random bytes
+        size_t at = randomBelow((uint32_t)data.size() + 1);
+        size_t count = 1 + randomBelow(40);
+        Bytes extra(count);
+        for (size_t i = 0; i < count; i++) {
+          extra[i] = (uint8_t)rng();
+        }
+        data.insert(data.begin() + (long)at, extra.begin(), extra.end());
+        break;
+      }
+      case 6:   // overwrite a run with one value (zeroes, 0xFF ...)
+        if (!data.empty()) {
+          size_t start = randomBelow((uint32_t)data.size());
+          size_t count = 1 + randomBelow((uint32_t)(data.size() - start));
+          memset(&data[start], chance(2) ? 0x00 : (int)(rng() & 0xFF), count);
+        }
+        break;
+      default:   // repeat the frame after itself (longer than any buffer expects)
+        if (data.size() < 300) {
+          data.insert(data.end(), original.begin(), original.end());
+        }
+        break;
+    }
+  }
+  if (data.size() > 1600) {
+    data.resize(1600);
+  }
+  return data;
+}
+
+static Bytes randomBytes(size_t max_len) {
+  Bytes data(randomBelow((uint32_t)max_len + 1));
+  for (size_t i = 0; i < data.size(); i++) {
+    data[i] = (uint8_t)rng();
+  }
+  return data;
+}
+
+// A copy in a heap block of exactly the right size: the sanitizer then sees a read of
+// even one byte past the end. (A zero-length frame gets a 1-byte block it must not touch.)
+struct ExactCopy {
+  explicit ExactCopy(const Bytes& data) : len(data.size()) {
+    block = (uint8_t*)malloc(len > 0 ? len : 1);
+    if (len > 0) {
+      memcpy(block, data.data(), len);
+    }
+  }
+  ~ExactCopy() { free(block); }
+  uint8_t* block;
+  size_t len;
+};
+
+/* ------------------------------------ part 1: decoders ------------------------------------ */
+
+static void checkText(const char* text, size_t buffer_size, const char* what) {
+  size_t len = strnlen(text, buffer_size);
+  CHECK(len < buffer_size, "%s is not terminated", what);
+  for (size_t i = 0; i < len; i++) {
+    CHECK(text[i] >= 0x20 && text[i] <= 0x7E, "%s holds byte 0x%02X", what, (unsigned)(uint8_t)text[i]);
+  }
+}
+
+static void checkReport(const rid::Report& report) {
+  CHECK(report.basic_id_count <= rid::MAX_BASIC_IDS, "count %d", report.basic_id_count);
+  for (int i = 0; i < report.basic_id_count; i++) {
+    checkText(report.basic_ids[i].id, sizeof(report.basic_ids[i].id), "basic id");
+    CHECK(report.basic_ids[i].id[0] != 0 || report.basic_ids[i].id_type > rid::ID_TYPE_CAA_REGISTRATION, "empty text id");
+  }
+  if (report.present & rid::HAS_LOCATION) {
+    const rid::Location& location = report.location;
+    CHECK(location.lat_e7 >= -900000000 && location.lat_e7 <= 900000000, "lat %d", location.lat_e7);
+    CHECK(location.lon_e7 >= -1800000000 && location.lon_e7 <= 1800000000, "lon %d", location.lon_e7);
+    CHECK(!location.direction_valid || location.direction_deg < 360, "direction %u", location.direction_deg);
+  }
+  if (report.present & rid::HAS_OPERATOR_ID) {
+    checkText(report.operator_id.id, sizeof(report.operator_id.id), "operator id");
+  }
+  if (report.present & rid::HAS_SELF_ID) {
+    checkText(report.self_id.text, sizeof(report.self_id.text), "self id");
+  }
+}
+
+static void fuzzDecoders(const std::vector<Seed>& seeds, long iterations, long counts[3]) {
+  for (long i = 0; i < iterations; i++) {
+    Bytes data = chance(5) ? randomBytes(450) : mutate(seeds[randomBelow((uint32_t)seeds.size())].data);
+    ExactCopy copy(data);
+    rid::Report report;
+
+    rid::Result wifi = rid::decodeWifiFrame(copy.block, copy.len, report);
+    counts[wifi]++;
+    if (wifi == rid::DECODED) {
+      checkReport(report);
+    }
+    bool wifi_selected = rid::isWifiRemoteId(copy.block, copy.len);
+    CHECK(wifi_selected == (wifi != rid::NOT_REMOTE_ID), "pre-selection %d disagrees with decoder %d", wifi_selected, wifi);
+
+    rid::Result ble = rid::decodeBleAdvertisement(copy.block, copy.len, report);
+    if (ble == rid::DECODED) {
+      checkReport(report);
+    }
+    CHECK(rid::isBleRemoteId(copy.block, copy.len) == (ble != rid::NOT_REMOTE_ID), "BLE pre-selection disagrees");
+
+    rid::clear(report);
+    if (rid::decodeMessage(copy.block, copy.len, report) == rid::DECODED) {
+      checkReport(report);
+    }
+    rid::clear(report);
+    if (rid::decodeMessagePack(copy.block, copy.len, report) == rid::DECODED) {
+      checkReport(report);
+    }
+
+    const uint8_t* source = rid::wifiSourceAddress(copy.block, copy.len);
+    CHECK((source != NULL) == (copy.len >= 24), "source address for %zu bytes", copy.len);
+
+    det::Network network;
+    if (det::readNetwork(copy.block, copy.len, network)) {
+      checkText(network.name, sizeof(network.name), "network name");
+      det::DroneMatch match;
+      if (det::matchDroneNetwork(network, match)) {
+        CHECK(match.label != NULL && match.label[0] != 0, "match without a label");
+      }
+    }
+    det::isPossibleDroneFrame(copy.block, copy.len, (uint8_t)randomBelow(16));
+  }
+}
+
+/* ------------------------------------- part 2: blobs ------------------------------------- */
+
+static void fuzzBlobs(long iterations, long accepted[3]) {
+  det::Track tracks[4];
+  det::LogEntry log[det::LOG_CAPACITY];
+  det::Tracker tracker(tracks, 4, log, det::LOG_CAPACITY);
+
+  for (long i = 0; i < iterations; i++) {
+    // settings
+    det::Settings settings;
+    settings.autostart = chance(2);
+    settings.wifi_enabled = true;
+    settings.ble_enabled = chance(2);
+    settings.update_secs = (uint16_t)(chance(4) ? 0 : 10 + randomBelow(3591));
+    settings.possible_enabled = chance(2);
+    uint8_t settings_blob[det::SETTINGS_BLOB_SIZE];
+    det::encodeSettings(settings, settings_blob);
+    det::Settings read_back;
+    CHECK(det::decodeSettings(settings_blob, sizeof(settings_blob), read_back), "own settings rejected");
+    CHECK(read_back.autostart == settings.autostart && read_back.ble_enabled == settings.ble_enabled &&
+              read_back.update_secs == settings.update_secs && read_back.possible_enabled == settings.possible_enabled,
+          "settings changed in a round trip");
+
+    Bytes blob = chance(3) ? randomBytes(16) : mutate(Bytes(settings_blob, settings_blob + sizeof(settings_blob)));
+    {
+      ExactCopy copy(blob);
+      det::Settings loaded;
+      if (det::decodeSettings(copy.block, copy.len, loaded)) {
+        accepted[0]++;
+        CHECK(loaded.wifi_enabled || loaded.ble_enabled, "both radios off");
+        CHECK(loaded.update_secs == 0 || (loaded.update_secs >= det::MIN_UPDATE_SECS && loaded.update_secs <= det::MAX_UPDATE_SECS),
+              "update interval %u", loaded.update_secs);
+      }
+    }
+
+    // ignore list
+    det::IgnoreList list;
+    list.count = (uint8_t)randomBelow(det::IGNORE_CAPACITY + 1);
+    for (int k = 0; k < det::IGNORE_CAPACITY; k++) {
+      memset(&list.entries[k], 0, sizeof(list.entries[k]));
+      for (int b = 0; b < 6; b++) {
+        list.entries[k].address[b] = (uint8_t)rng();
+      }
+      size_t name_len = randomBelow(det::IGNORED_NAME_SIZE);
+      for (size_t c = 0; c < name_len; c++) {
+        list.entries[k].name[c] = (char)(0x20 + randomBelow(0x5F));
+      }
+    }
+    static uint8_t ignore_blob[det::IGNORE_BLOB_SIZE];
+    det::encodeIgnoreList(list, ignore_blob);
+    det::IgnoreList list_back;
+    CHECK(det::decodeIgnoreList(ignore_blob, sizeof(ignore_blob), list_back), "own ignore list rejected");
+    CHECK(list_back.count == list.count, "ignore count changed");
+    for (int k = 0; k < list.count; k++) {
+      CHECK(memcmp(list_back.entries[k].address, list.entries[k].address, 6) == 0, "ignore address changed");
+      CHECK(strcmp(list_back.entries[k].name, list.entries[k].name) == 0, "ignore name changed");
+    }
+
+    blob = chance(4) ? randomBytes(det::IGNORE_BLOB_SIZE + 20) : mutate(Bytes(ignore_blob, ignore_blob + sizeof(ignore_blob)));
+    {
+      ExactCopy copy(blob);
+      det::IgnoreList loaded;
+      if (det::decodeIgnoreList(copy.block, copy.len, loaded)) {
+        accepted[1]++;
+        CHECK(loaded.count <= det::IGNORE_CAPACITY, "ignore count %u", loaded.count);
+        for (int k = 0; k < loaded.count; k++) {
+          checkText(loaded.entries[k].name, sizeof(loaded.entries[k].name), "ignored name");
+        }
+      }
+    }
+
+    // log: export what the tracker holds, damage it, read it back
+    static uint8_t log_blob[det::LOG_BLOB_MAX_SIZE];
+    size_t log_len = tracker.exportLog(log_blob, 100000 + (uint32_t)i, chance(2) ? 0 : 1700000000u + (uint32_t)i);
+    CHECK(log_len <= sizeof(log_blob), "log of %zu bytes", log_len);
+    blob = chance(4) ? randomBytes(det::LOG_BLOB_MAX_SIZE + 20) : mutate(Bytes(log_blob, log_blob + log_len));
+    {
+      ExactCopy copy(blob);
+      if (tracker.importLog(copy.block, copy.len)) {
+        accepted[2]++;
+        int count = tracker.logCount();
+        CHECK(count <= det::LOG_CAPACITY, "log count %d", count);
+        for (int rank = 0; rank < count; rank++) {
+          const det::LogEntry* entry = tracker.logEntry(rank);
+          CHECK(entry != NULL, "log entry %d of %d missing", rank, count);
+          checkText(entry->label, sizeof(entry->label), "log label");
+        }
+        CHECK(tracker.logEntry(count) == NULL, "log entry beyond the end");
+      }
+    }
+    // keep some real entries in the log so the next export has content
+    if (chance(3)) {
+      det::Frame frame;
+      memset(&frame, 0, sizeof(frame));
+      for (int b = 0; b < 6; b++) {
+        frame.address[b] = (uint8_t)rng();
+      }
+      frame.rssi = (int8_t)(-30 - (int)randomBelow(70));
+      rid::Report report;
+      rid::clear(report);
+      report.present = rid::HAS_BASIC_ID;
+      report.basic_id_count = 1;
+      report.basic_ids[0].id_type = rid::ID_TYPE_SERIAL_NUMBER;
+      snprintf(report.basic_ids[0].id, sizeof(report.basic_ids[0].id), "FUZZ%08X", (unsigned)rng());
+      det::Position own = { false, 0, 0 };
+      det::Track* track = tracker.update(frame, report, 1000 + (uint32_t)i, own);
+      if (track != NULL) {
+        tracker.markAnnounced(*track, 2000 + (uint32_t)i, chance(2) ? 0 : 1700000000u);
+        if (chance(2)) {
+          tracker.release(*track);
+        }
+      }
+    }
+  }
+}
+
+/* ------------------------------------ part 3: the system ------------------------------------ */
+
+class CheckingSink : public cmdch::Sink {
+public:
+  explicit CheckingSink(size_t max_len) : _max_len(max_len), messages(0), alerts(0), longest(0) { }
+
+  void deliver(const char* text, bool is_alert) override {
+    size_t len = strlen(text);
+    CHECK(len > 0, "empty message");
+    CHECK(len <= _max_len, "message of %zu bytes: %s", len, text);
+    for (size_t i = 0; i < len; i++) {
+      uint8_t c = (uint8_t)text[i];
+      bool degree_sign = (c == 0xC2 && (uint8_t)text[i + 1] == 0xB0) || (c == 0xB0 && i > 0 && (uint8_t)text[i - 1] == 0xC2);
+      // The echo of an unknown command may hold the bytes the user typed; everything
+      // that comes from the radio must be printable ASCII.
+      bool echo = strncmp(text, "Unknown command", 15) == 0 || strncmp(text, "No drone number", 15) == 0 ||
+                  strncmp(text, "Usage:", 6) == 0;
+      CHECK((c >= 0x20 && c <= 0x7E) || c == '\n' || degree_sign || echo, "byte 0x%02X in: %s", c, text);
+    }
+    messages++;
+    if (is_alert) {
+      alerts++;
+    }
+    if (len > longest) {
+      longest = len;
+    }
+  }
+
+  size_t _max_len;
+  long messages;
+  long alerts;
+  size_t longest;
+};
+
+class FuzzBackend : public det::ScanBackend {
+public:
+  FuzzBackend() : fail_wifi(false), fail_ble(false) { }
+  bool startWifi() override { return !fail_wifi; }
+  void stopWifi() override { }
+  bool startBle() override { return !fail_ble; }
+  void stopBle() override { }
+  const char* wifiError() const override { return fail_wifi ? "WiFi is used for the app connection" : ""; }
+  const char* bleError() const override { return fail_ble ? "scan setup failed, code 259" : ""; }
+  void loop(uint32_t) override { }
+  void readCounters(det::ScanCounters& dest) const override { dest = counters; }
+  bool pollFrame(det::Frame& dest) override {
+    if (queue.empty()) {
+      return false;
+    }
+    const det::Frame& next = queue.front();
+    memcpy(&dest, &next, offsetof(det::Frame, data) + next.len);
+    queue.pop_front();
+    return true;
+  }
+
+  std::deque<det::Frame> queue;
+  det::ScanCounters counters;
+  bool fail_wifi;
+  bool fail_ble;
+};
+
+// Storage that misbehaves: writes that fail, writes that store something else, and power
+// cuts in the middle of a write (after which nothing works until the next "restart").
+class FuzzFiles : public det::BlobFiles {
+public:
+  FuzzFiles() : fail_writes(false), dead(false), cuts(0) { }
+
+  size_t read(const char* path, uint8_t* dest, size_t max_len) override {
+    auto found = files.find(path);
+    if (dead || found == files.end()) {
+      return 0;
+    }
+    size_t len = found->second.size() < max_len ? found->second.size() : max_len;
+    if (len > 0) {
+      memcpy(dest, found->second.data(), len);
+    }
+    return len;
+  }
+
+  bool write(const char* path, const uint8_t* src, size_t len) override {
+    if (dead || fail_writes) {
+      return false;
+    }
+    if (chance(60)) {   // the power goes after some of the bytes
+      dead = true;
+      cuts++;
+      Bytes& file = files[path];
+      size_t kept = randomBelow((uint32_t)len + 1);
+      if (file.size() < kept) {
+        file.resize(kept);
+      }
+      memcpy(file.data(), src, kept);   // in place: the rest of the old content stays
+      return false;
+    }
+    files[path] = Bytes(src, src + len);
+    if (chance(80) && len > 0) {
+      files[path][randomBelow((uint32_t)len)] ^= (uint8_t)(1u << randomBelow(8));   // stored wrongly, silently
+    }
+    return true;
+  }
+
+  bool remove(const char* path) override { return !dead && files.erase(path) > 0; }
+
+  // What can happen to the files while the module is off.
+  void restart() {
+    dead = false;
+    fail_writes = false;
+    if (chance(5)) {
+      for (auto& entry : files) {
+        if (chance(2)) {
+          entry.second = mutate(entry.second);
+        }
+      }
+    }
+    if (chance(25)) {
+      files.clear();
+    }
+  }
+
+  std::map<std::string, Bytes> files;
+  bool fail_writes;
+  bool dead;
+  long cuts;
+};
+
+class FuzzPosition : public det::PositionSource {
+public:
+  det::Position ownPosition() override {
+    det::Position position;
+    position.valid = !chance(4);
+    position.lat_e7 = (int32_t)((int64_t)(rng() % 1800000001u) - 900000000);
+    position.lon_e7 = (int32_t)((int64_t)(rng() % 3600000001u) - 1800000000);
+    if (chance(2)) {   // usually somewhere near the sample drones
+      position.lat_e7 = 524025820 + (int32_t)randomBelow(2000000) - 1000000;
+      position.lon_e7 = 208830940 + (int32_t)randomBelow(2000000) - 1000000;
+    }
+    return position;
+  }
+};
+
+class FuzzClock : public det::TimeSource {
+public:
+  uint32_t epochSeconds() override { return chance(3) ? 0 : 1700000000u + randomBelow(100000000); }
+};
+
+// A valid Remote ID advertisement or beacon with random content: reaches the tracker.
+static det::Frame makeDroneFrame(const std::vector<Seed>& seeds) {
+  det::Frame frame;
+  memset(&frame, 0, sizeof(frame));
+  const Seed& seed = seeds[randomBelow((uint32_t)seeds.size())];
+  Bytes data = seed.data;
+
+  if (chance(3)) {   // damaged in transit
+    data = mutate(data);
+  } else if (chance(2)) {
+    // change bytes inside the payload only: a different drone, position or pilot
+    int changes = 1 + (int)randomBelow(6);
+    for (int i = 0; i < changes && data.size() > 40; i++) {
+      size_t at = data.size() - 1 - randomBelow((uint32_t)(data.size() < 240 ? data.size() - 8 : 232));
+      data[at] = chance(2) ? (uint8_t)('0' + randomBelow(43)) : (uint8_t)rng();
+    }
+  }
+  if (data.size() > det::MAX_FRAME_LEN) {
+    data.resize(det::MAX_FRAME_LEN);
+  }
+  frame.transport = seed.transport;
+  frame.rssi = (int8_t)(-20 - (int)randomBelow(80));
+  frame.channel = seed.transport == det::TRANSPORT_WIFI ? (uint8_t)(chance(8) ? randomBelow(256) : 6) : 0;
+  // a handful of transmitters, so frames meet in the same tracks; sometimes a brand new one
+  uint32_t transmitter = chance(6) ? rng() : randomBelow(12);
+  frame.address[0] = chance(3) ? 0x60 : 0x02;   // 60:60:1F is a DJI prefix
+  frame.address[1] = chance(3) ? 0x60 : 0x45;
+  frame.address[2] = chance(3) ? 0x1F : 0x6D;
+  frame.address[3] = (uint8_t)(transmitter >> 16);
+  frame.address[4] = (uint8_t)(transmitter >> 8);
+  frame.address[5] = (uint8_t)transmitter;
+  if (seed.transport == det::TRANSPORT_WIFI && data.size() >= 16 && chance(2)) {
+    memcpy(&data[10], frame.address, 6);   // the frame's own source field, as on the air
+  }
+  frame.len = (uint16_t)data.size();
+  if (!data.empty()) {
+    memcpy(frame.data, data.data(), data.size());
+  }
+  return frame;
+}
+
+static std::string makeCommand() {
+  static const char* const COMMANDS[] = {
+    "help", "?", "ping", "det", "det on", "det off", "det list", "det list 1", "det list 2", "det list 9",
+    "det log", "det log all", "det log clear", "det autostart on", "det autostart off", "det update 10",
+    "det update 3600", "det update off", "det update 5", "det wifi on", "det wifi off", "det ble on", "det ble off",
+    "det possible on", "det possible off", "det ignore", "det ignore 1", "det ignore 2", "det ignore clear",
+    "det ch", "det selftest", "DET LIST", "/det", "!det list 1", "det  list   3 ", "det list -1",
+    "det list 99999999999999999999", "det update 99999999999999999999", "det ignore 0", "det bogus",
+  };
+  if (!chance(6)) {
+    return COMMANDS[randomBelow(sizeof(COMMANDS) / sizeof(COMMANDS[0]))];
+  }
+  // garbage: random bytes (no NUL), sometimes very long, sometimes starting like a command
+  std::string text = chance(2) ? "det " : "";
+  size_t len = randomBelow(chance(4) ? 400 : 40);
+  for (size_t i = 0; i < len; i++) {
+    text += (char)(1 + randomBelow(255));
+  }
+  return text;
+}
+
+struct SystemTotals {
+  long frames;
+  long commands;
+  long messages;
+  long alerts;
+  size_t longest;
+  uint32_t decoded;
+  uint32_t rejected;
+};
+
+static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& files, SystemTotals& totals) {
+  const size_t max_message_len = 154;   // as in the firmware: 160 minus the "node: " prefix
+  CheckingSink sink(max_message_len);
+  FuzzBackend backend;
+  FuzzPosition position;
+  FuzzClock clock;
+
+  // What is in flash at this start: what the session before left behind, possibly damaged
+  // while the module was off; now and then the files of firmware from before the sealed store.
+  files.restart();
+  if (files.files.empty() && chance(3)) {
+    files.files[det::SealedStore::OLD_SETTINGS_PATH] = randomBytes(12);
+    files.files[det::SealedStore::OLD_IGNORE_PATH] = randomBytes(det::IGNORE_BLOB_SIZE + 8);
+    files.files[det::SealedStore::OLD_LOG_PATH] = randomBytes(det::LOG_BLOB_MAX_SIZE + 8);
+  }
+  uint8_t* store_work = (uint8_t*)malloc(det::STORE_WORK_SIZE);
+  backend.fail_wifi = chance(10);
+  backend.fail_ble = chance(10);
+
+  det::Track* tracks = (det::Track*)malloc(sizeof(det::Track) * det::TRACK_CAPACITY);
+  det::LogEntry* log = (det::LogEntry*)malloc(sizeof(det::LogEntry) * det::LOG_CAPACITY);
+  {
+    det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
+    det::SealedStore store(files, store_work, det::STORE_WORK_SIZE);
+    det::DetectorModule detector(backend, store, tracker, position, clock);
+    cmdch::CommandChannel channel(sink, max_message_len);
+    channel.addModule(&detector);
+    detector.begin();
+
+    // start close to the point where the millisecond counter wraps around, half the time
+    uint32_t now = chance(2) ? 0xFFFFFFFFu - randomBelow(600000) : randomBelow(100000);
+    channel.submit("det on", 6);
+
+    for (long step = 0; step < steps; step++) {
+      uint32_t kind = randomBelow(100);
+      if (kind < 70) {
+        int burst = 1 + (int)randomBelow(chance(20) ? 300 : 6);
+        for (int i = 0; i < burst; i++) {
+          backend.queue.push_back(makeDroneFrame(seeds));
+          backend.counters.wifi_frames += 1 + randomBelow(50);
+          backend.counters.ble_adverts += randomBelow(200);
+          totals.frames++;
+        }
+      } else if (kind < 85) {
+        std::string command = makeCommand();
+        channel.submit(command.data(), command.size());
+        totals.commands++;
+      } else if (kind < 90) {
+        files.fail_writes = !files.fail_writes && chance(3);
+      }
+
+      // time: mostly a few milliseconds, sometimes the pause of a contact file write,
+      // sometimes long enough for every drone to count as lost
+      uint32_t advance = 1 + randomBelow(50);
+      if (chance(40)) {
+        advance = 2000 + randomBelow(6000);
+      } else if (chance(200)) {
+        advance = 60000 + randomBelow(120000);
+      }
+      now += advance;
+      channel.loop(now);
+
+      int visible = tracker.visibleCount();
+      CHECK(visible >= 0 && visible <= det::TRACK_CAPACITY, "visible %d", visible);
+      CHECK(tracker.logCount() <= det::LOG_CAPACITY, "log count %d", tracker.logCount());
+      for (int i = 0; i < tracker.capacity(); i++) {
+        const det::Track& track = tracker.at(i);
+        CHECK(track.state <= det::TRACK_LOST, "track state %u", track.state);
+        if (track.state != det::TRACK_FREE) {
+          CHECK(track.address_count >= 1 && track.address_count <= det::MAX_TRACK_ADDRESSES, "addresses %u", track.address_count);
+          checkText(track.network_name, sizeof(track.network_name), "track network name");
+          if (track.has_id) {
+            checkText(track.id.id, sizeof(track.id.id), "track id");
+          }
+          if (track.kind == det::TRACK_NETWORK) {
+            CHECK(track.match_label != NULL, "possible drone without a label");
+          }
+        }
+      }
+    }
+    // a clean stop, then one more pass so the log is written
+    channel.submit("det off", 7);
+    for (int i = 0; i < 8; i++) {
+      now += 40000;
+      channel.loop(now);
+    }
+    totals.decoded += detector.decodedFrames();
+    totals.rejected += detector.rejectedFrames();
+  }
+  free(tracks);
+  free(log);
+  free(store_work);
+
+  totals.messages += sink.messages;
+  totals.alerts += sink.alerts;
+  if (sink.longest > totals.longest) {
+    totals.longest = sink.longest;
+  }
+}
+
+void runAll(uint32_t seed, long iterations, int sessions) {
+  rng.seed(seed);
+  std::vector<Seed> seeds = makeSeeds();
+
+  long decoder_counts[3] = { 0, 0, 0 };
+  fuzzDecoders(seeds, iterations, decoder_counts);
+  printf("decoders: %ld frames -> %ld not Remote ID, %ld decoded, %ld rejected as damaged\n", iterations,
+         decoder_counts[rid::NOT_REMOTE_ID], decoder_counts[rid::DECODED], decoder_counts[rid::MALFORMED]);
+
+  long accepted[3] = { 0, 0, 0 };
+  fuzzBlobs(iterations / 4, accepted);
+  printf("blobs: %ld rounds -> damaged content accepted by the content readers alone: settings %ld, ignore list %ld, log %ld\n",
+         iterations / 4, accepted[0], accepted[1], accepted[2]);
+
+  SystemTotals totals;
+  memset(&totals, 0, sizeof(totals));
+  FuzzFiles files;   // shared by the sessions: each one starts with what the last one stored
+  for (int session = 0; session < sessions; session++) {
+    fuzzSystem(seeds, iterations / sessions, files, totals);
+  }
+  printf("system: %d sessions, %ld frames (%u decoded, %u rejected), %ld commands, %ld power cuts during a save -> "
+         "%ld messages (%ld alerts), longest %zu bytes\n",
+         sessions, totals.frames, (unsigned)totals.decoded, (unsigned)totals.rejected, totals.commands, files.cuts,
+         totals.messages, totals.alerts, totals.longest);
+  printf("OK seed %u\n", (unsigned)seed);
+}
+
+}  // namespace
+
+#ifdef DETECTOR_FUZZ_STANDALONE
+
+int main(int argc, char** argv) {
+  uint32_t seed = argc > 1 ? (uint32_t)strtoul(argv[1], NULL, 10) : 1;
+  long iterations = argc > 2 ? strtol(argv[2], NULL, 10) : 200000;
+  runAll(seed, iterations, 40);
+  return 0;
+}
+
+#else
+
+#include <gtest/gtest.h>
+
+// A short run with a fixed seed, so the result is the same every time. A failed check or
+// a memory error ends the test program on the spot, with the reason printed.
+TEST(DetectorFuzz, RandomFramesCommandsStorageFaultsAndPowerCuts) {
+  runAll(20261203, 20000, 20);
+  SUCCEED();
+}
+
+#endif
