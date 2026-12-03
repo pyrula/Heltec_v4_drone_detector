@@ -102,6 +102,8 @@ bool decodeIgnoreList(const uint8_t* src, size_t len, IgnoreList& dest) {
 
 /* ----------------------------------- helpers ----------------------------------- */
 
+static const char STORAGE_DAMAGED_NOTE[] = "storage: a damaged file was ignored";
+
 static const char* onOff(bool value) {
   return value ? "on" : "off";
 }
@@ -254,6 +256,9 @@ void DetectorModule::showStatus(cmdch::Reply& reply) {
       reply.printf("radios: wifi %s, ble %s | updates: off%s", onOff(_settings.wifi_enabled),
                    onOff(_settings.ble_enabled), possible);
     }
+    if (_store.damagedDataFound()) {
+      reply.line(STORAGE_DAMAGED_NOTE);
+    }
     return;
   }
 
@@ -308,6 +313,9 @@ void DetectorModule::showStatus(cmdch::Reply& reply) {
   }
   if (_log_save_failed) {
     reply.line("log NOT saved: storage error");
+  }
+  if (_store.damagedDataFound()) {
+    reply.line(STORAGE_DAMAGED_NOTE);
   }
 }
 

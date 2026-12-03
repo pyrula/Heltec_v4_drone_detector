@@ -116,6 +116,10 @@ public:
   // of bytes read, 0 when nothing is stored.
   virtual size_t loadLog(uint8_t* dest, size_t max_len) = 0;
   virtual bool saveLog(const uint8_t* src, size_t len) = 0;
+
+  // True when a stored file was found damaged and was ignored: the user should know
+  // that settings or the log are not what was saved.
+  virtual bool damagedDataFound() const { return false; }
 };
 
 }  // namespace det

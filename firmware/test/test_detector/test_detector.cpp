@@ -176,6 +176,10 @@ public:
     log_saves++;
     return true;
   }
+
+  bool damaged = false;   // a stored file failed its checksum
+
+  bool damagedDataFound() const override { return damaged; }
 };
 
 class FakePosition : public det::PositionSource {
@@ -524,6 +528,17 @@ TEST(Detector, StorageFailureIsVisible) {
   store.can_save = false;
 
   EXPECT_EQ(rig.run("det autostart on"), "Autostart on (NOT saved: storage error)");
+}
+
+TEST(Detector, DamagedStoredFileIsMentionedInTheStatus) {
+  FakeStore store;
+  Rig rig(store);
+  EXPECT_EQ(rig.run("det").find("storage:"), std::string::npos);
+
+  store.damaged = true;
+  EXPECT_NE(rig.run("det").find("\nstorage: a damaged file was ignored"), std::string::npos);   // detection off
+  rig.run("det on");
+  EXPECT_NE(rig.run("det").find("\nstorage: a damaged file was ignored"), std::string::npos);   // and on
 }
 
 TEST(Detector, StatusShowsCountersAndRates) {

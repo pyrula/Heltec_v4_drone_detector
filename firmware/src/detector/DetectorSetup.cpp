@@ -11,62 +11,16 @@
 #include <target.h>   // sensors: where MeshCore keeps this node's position
 
 #include "Esp32Scanner.h"
+#include "SealedStore.h"
 
-#define DETECTOR_SETTINGS_FILE "/detector.cfg"
-#define DETECTOR_IGNORE_FILE   "/detector.ign"
-#define DETECTOR_LOG_FILE      "/detector.log"
-
-// Keeps the detector settings in their own small file, next to the companion's files.
-class SpiffsSettingsStore : public det::SettingsStore {
+// The detector's files live next to the companion's own, in the same file system.
+// What goes into them, and how a save survives a power cut, is in SealedStore.
+// The detector's two files live next to the companion's own, in the same file system.
+// What goes into them, and how a save survives a power cut, is in SealedStore.
+class SpiffsFiles : public det::BlobFiles {
 public:
-  bool load(det::Settings& dest) override {
-    File file = SPIFFS.open(DETECTOR_SETTINGS_FILE, "r");
-    if (!file) {
-      return false;
-    }
-    uint8_t blob[det::SETTINGS_BLOB_SIZE];
-    size_t len = file.read(blob, sizeof(blob));
-    file.close();
-    return det::decodeSettings(blob, len, dest);
-  }
-
-  bool save(const det::Settings& src) override {
-    uint8_t blob[det::SETTINGS_BLOB_SIZE];
-    det::encodeSettings(src, blob);
-    File file = SPIFFS.open(DETECTOR_SETTINGS_FILE, "w", true);
-    if (!file) {
-      return false;
-    }
-    size_t written = file.write(blob, sizeof(blob));
-    file.close();
-    return written == sizeof(blob);
-  }
-
-  bool loadIgnoreList(det::IgnoreList& dest) override {
-    File file = SPIFFS.open(DETECTOR_IGNORE_FILE, "r");
-    if (!file) {
-      return false;
-    }
-    static uint8_t blob[det::IGNORE_BLOB_SIZE];   // too large for the stack of the main task to be comfortable
-    size_t len = file.read(blob, sizeof(blob));
-    file.close();
-    return det::decodeIgnoreList(blob, len, dest);
-  }
-
-  bool saveIgnoreList(const det::IgnoreList& src) override {
-    static uint8_t blob[det::IGNORE_BLOB_SIZE];
-    det::encodeIgnoreList(src, blob);
-    File file = SPIFFS.open(DETECTOR_IGNORE_FILE, "w", true);
-    if (!file) {
-      return false;
-    }
-    size_t written = file.write(blob, sizeof(blob));
-    file.close();
-    return written == sizeof(blob);
-  }
-
-  size_t loadLog(uint8_t* dest, size_t max_len) override {
-    File file = SPIFFS.open(DETECTOR_LOG_FILE, "r");
+  size_t read(const char* path, uint8_t* dest, size_t max_len) override {
+    File file = SPIFFS.open(path, "r");
     if (!file) {
       return 0;
     }
@@ -75,8 +29,12 @@ public:
     return len;
   }
 
-  bool saveLog(const uint8_t* src, size_t len) override {
-    File file = SPIFFS.open(DETECTOR_LOG_FILE, "w", true);
+  bool write(const char* path, const uint8_t* src, size_t len) override {
+    // An existing file is overwritten in place: the record always has the same size.
+    File file = SPIFFS.open(path, "r+");
+    if (!file) {
+      file = SPIFFS.open(path, "w", true);   // the first time: create it
+    }
     if (!file) {
       return false;
     }
@@ -84,6 +42,8 @@ public:
     file.close();
     return written == len;
   }
+
+  bool remove(const char* path) override { return SPIFFS.remove(path); }
 };
 
 // The firmware's clock. After a power cut it starts from a fixed date in the past and
@@ -147,12 +107,14 @@ static void* allocateTable(size_t size) {
 cmdch::Module* setupDetectorModule() {
   det::Track* tracks = (det::Track*)allocateTable(sizeof(det::Track) * det::TRACK_CAPACITY);
   det::LogEntry* log = (det::LogEntry*)allocateTable(sizeof(det::LogEntry) * det::LOG_CAPACITY);
-  if (tracks == NULL || log == NULL) {
+  uint8_t* store_work = (uint8_t*)allocateTable(det::STORE_WORK_SIZE);
+  if (tracks == NULL || log == NULL || store_work == NULL) {
     return NULL;   // no detector rather than a crash
   }
 
   static Esp32Scanner scanner;
-  static SpiffsSettingsStore settings_store;
+  static SpiffsFiles files;
+  static det::SealedStore settings_store(files, store_work, det::STORE_WORK_SIZE);
   static NodePosition node_position;
   static NodeClock node_clock;
   static det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
