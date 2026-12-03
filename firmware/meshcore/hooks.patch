@@ -1,8 +1,8 @@
 diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
-index f32ea67a..9bf43ced 100644
+index 2ca0c97c..7bba5995 100644
 --- a/examples/companion_radio/MyMesh.cpp
 +++ b/examples/companion_radio/MyMesh.cpp
-@@ -1001,6 +1001,9 @@ void MyMesh::begin() {
+@@ -990,6 +990,9 @@ void MyMesh::begin() {
    bootstrapRTCfromContacts();
    addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure public channel
    _store->loadChannels(this);
@@ -12,7 +12,7 @@ index f32ea67a..9bf43ced 100644
  
    radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
    radio_driver.setTxPower(_prefs.tx_power_dbm);
-@@ -1186,6 +1189,10 @@ void MyMesh::handleCmdFrame(size_t len) {
+@@ -1177,6 +1180,10 @@ void MyMesh::handleCmdFrame(size_t len) {
  
      if (txt_type != TXT_TYPE_PLAIN) {
        writeErrFrame(ERR_CODE_UNSUPPORTED_CMD);
@@ -23,7 +23,7 @@ index f32ea67a..9bf43ced 100644
      } else {
        ChannelDetails channel;
        bool success = getChannel(channel_idx, channel);
-@@ -2425,6 +2432,9 @@ void MyMesh::loop() {
+@@ -2604,6 +2611,9 @@ void MyMesh::loop() {
      checkCLIRescueCmd();
  #endif
    }
@@ -34,10 +34,10 @@ index f32ea67a..9bf43ced 100644
    // is there are pending dirty contacts write needed?
    if (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) {
 diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
-index 944790df..fcd213db 100644
+index 28694b8c..f4f16e9f 100644
 --- a/examples/companion_radio/MyMesh.h
 +++ b/examples/companion_radio/MyMesh.h
-@@ -215,6 +215,19 @@ public:
+@@ -191,6 +191,19 @@ public:
    // To check if there is pending work
    bool hasPendingWork() const;
  
