@@ -387,7 +387,8 @@ static void fuzzBlobs(long iterations, long accepted[3]) {
 
 class CheckingSink : public cmdch::Sink {
 public:
-  explicit CheckingSink(size_t max_len) : _max_len(max_len), messages(0), alerts(0), flood_alerts(0), longest(0) { }
+  explicit CheckingSink(size_t max_len)
+      : _max_len(max_len), messages(0), alerts(0), flood_alerts(0), karma_alerts(0), longest(0) { }
 
   void deliver(const char* text, bool is_alert) override {
     size_t len = strlen(text);
@@ -408,6 +409,9 @@ public:
       if (strstr(text, "network flood") != NULL) {
         flood_alerts++;
       }
+      if (strstr(text, "karma") != NULL) {
+        karma_alerts++;
+      }
     }
     if (len > longest) {
       longest = len;
@@ -418,6 +422,7 @@ public:
   long messages;
   long alerts;
   long flood_alerts;
+  long karma_alerts;
   size_t longest;
 };
 
@@ -625,6 +630,7 @@ struct SystemTotals {
   long messages;
   long alerts;
   long flood_alerts;
+  long karma_alerts;
   size_t longest;
   uint32_t decoded;
   uint32_t rejected;
@@ -712,7 +718,8 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
             beacon.network[3] = (uint8_t)(number >> 16);
             beacon.network[4] = (uint8_t)(number >> 8);
             beacon.network[5] = (uint8_t)number;
-            size_t name_len = randomBelow(sizeof(beacon.name));
+            // names: anything, or one of a few (so that an address is seen under several)
+            size_t name_len = chance(2) ? 1 + randomBelow(2) : randomBelow(sizeof(beacon.name));
             for (size_t c = 0; c < name_len; c++) {
               beacon.name[c] = (char)(0x20 + randomBelow(0x5F));
             }
@@ -747,7 +754,7 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
       CHECK(visible >= 0 && visible <= det::TRACK_CAPACITY, "visible %d", visible);
       CHECK(tracker.logCount() <= det::LOG_CAPACITY, "log count %d", tracker.logCount());
       int attacks = guard_module.attacksNow();
-      CHECK(attacks >= 0 && attacks <= guard::INCIDENT_CAPACITY + 2, "attacks %d", attacks);
+      CHECK(attacks >= 0 && attacks <= guard::INCIDENT_CAPACITY + 3, "attacks %d", attacks);
       for (int i = 0; i < tracker.capacity(); i++) {
         const det::Track& track = tracker.at(i);
         CHECK(track.state <= det::TRACK_LOST, "track state %u", track.state);
@@ -779,6 +786,7 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
   totals.messages += sink.messages;
   totals.alerts += sink.alerts;
   totals.flood_alerts += sink.flood_alerts;
+  totals.karma_alerts += sink.karma_alerts;
   if (sink.longest > totals.longest) {
     totals.longest = sink.longest;
   }
@@ -805,9 +813,9 @@ void runAll(uint32_t seed, long iterations, int sessions) {
     fuzzSystem(seeds, iterations / sessions, files, totals);
   }
   printf("system: %d sessions, %ld frames (%u decoded, %u rejected), %ld commands, %ld power cuts during a save -> "
-         "%ld messages (%ld alerts, %ld of them about network floods), longest %zu bytes\n",
+         "%ld messages (%ld alerts, %ld of them about network floods, %ld about karma), longest %zu bytes\n",
          sessions, totals.frames, (unsigned)totals.decoded, (unsigned)totals.rejected, totals.commands, files.cuts,
-         totals.messages, totals.alerts, totals.flood_alerts, totals.longest);
+         totals.messages, totals.alerts, totals.flood_alerts, totals.karma_alerts, totals.longest);
   printf("OK seed %u\n", (unsigned)seed);
 }
 

@@ -259,7 +259,7 @@ niczego nie nadaje.
 | Wymuszone rozłączanie urządzeń (deauthentication, disassociation) | Tak | Najczęstszy atak; także wstęp do przechwycenia hasła |
 | Zalew fałszywych sieci (beacon flood) | Tak | Dziesiątki nowych sieci w kilka sekund albo wiele sieci nadawanych przez jeden nadajnik |
 | Podszycie się pod wskazaną sieć (evil twin) | Planowane | Dla sieci z listy pilnowanych |
-| Nadajnik odpowiadający na każdą szukaną nazwę (karma) | Planowane | Jeden adres, wiele różnych nazw |
+| Nadajnik odpowiadający na każdą szukaną nazwę (karma) | Tak | Jeden adres pod wieloma nazwami sieci; widać go tylko wtedy, gdy ma komu odpowiadać |
 | Znane narzędzia po ich charakterystycznych ramkach | Planowane | |
 | Ataki na sieci w paśmie 5 GHz | Nie | Radio tylko 2,4 GHz |
 | Podsłuch i inne ataki bierne | Nie | Niczego nie nadają |
@@ -283,7 +283,7 @@ niczego nie nadaje.
 | G-11 | Rozłączenie skierowane do wszystkich urządzeń sieci naraz jest zgłaszane przy niższym progu | M | Gotowe | Próg: 4 ramki w 5–10 s |
 | G-12 | Zalew fałszywych sieci: alert, gdy w krótkim czasie pojawia się nietypowo dużo nowych sieci | M | Gotowe | Próg: 20 nowych sieci w 5–10 s, po 30 s poznawania otoczenia |
 | G-13 | Podszycie się pod pilnowaną sieć: ta sama nazwa z nieznanego adresu nadajnika albo ze słabszym zabezpieczeniem niż zapamiętane | M | Planowane | Wymaga listy pilnowanych (G-20…G-22) |
-| G-14 | Nadajnik odpowiadający wieloma różnymi nazwami sieci (karma) | S | Planowane | |
+| G-14 | Nadajnik odpowiadający wieloma różnymi nazwami sieci (karma): alert, gdy jeden adres nadajnika podaje co najmniej 4 różne nazwy sieci w ciągu 60 s | S | Gotowe | Liczone są rozgłoszenia sieci i odpowiedzi na wyszukiwanie; ukryta nazwa się nie liczy. Działa od pierwszej sekundy. Atak trwa, dopóki adres zmienia nazwy. Alert mówi `karma` |
 | G-15 | Zalew prób logowania do jednej sieci | C | Planowane | |
 | G-16 | Znane narzędzia po charakterystycznych ramkach | S | Planowane | Tabela wzorców w jednym miejscu, jak wzorce dronów |
 | G-17 | Zalew rozgłoszeń Bluetooth wywołujących wyskakujące okna parowania | C | Planowane | |
@@ -316,6 +316,8 @@ node: WIFI ATTACK: network flood, 28 new networks in 3 s, mostly ch 11, rssi -40
 node: WIFI ATTACK over: network flood, lasted 24s, 60 networks, mostly ch 11, strongest rssi -39
 node: WIFI ATTACK: network flood, 12 networks from one transmitter, ch 11, rssi -36, e.g. "TEST-FLOOD-003"
 node: WIFI ATTACK over: network flood, lasted 29s, 60 networks from one transmitter, ch 6, strongest rssi -48
+node: WIFI ATTACK: karma, 02:47:55:43:00:01 gives 5 network names, ch 6, rssi -52, e.g. "TEST-KARMA-05", "TEST-KARMA-04"
+node: WIFI ATTACK over: karma, 02:47:55:43:00:01, lasted 17s, 12 network names, ch 6, strongest rssi -50
 ```
 
 Jak działa rozpoznanie jednego nadajnika (G-18): każde rozgłoszenie sieci niesie zegar swojego
@@ -325,13 +327,21 @@ układ, niezależnie od tego, co przygotował program. Pomiar: sieci jednego nad
 do mikrosekundy; najbliższe sobie prawdziwe sieci różniły się o 8 ms. `guard` pokazuje w stanie,
 ile sieci najwięcej dzieli teraz jeden zegar (`most sharing a clock: 3`).
 
+Jak działa rozpoznanie karmy (G-14): urządzenia szukają znanych sobie sieci, wołając je po nazwie.
+Zwykły punkt dostępu odpowiada tylko na swoją nazwę. Nadajnik „karma” odpowiada na każdą, żeby
+urządzenie połączyło się z nim samo – z jednego adresu wychodzą więc odpowiedzi z coraz to inną
+nazwą. Pomiar w zwykłym otoczeniu (5 minut, 7 nadajników, 185 odpowiedzi): każdy nadajnik podawał
+dokładnie jedną nazwę. Odpowiedzi na wyszukiwanie trafiają też do tabeli sieci i do rozpoznania
+jednego nadajnika (G-18), więc karma zmieniająca adres z każdą nazwą jest zgłaszana jako zalew
+sieci z jednego nadajnika.
+
 ### Wymagania ogólne
 
 | ID | Wymaganie | Prio | Status | Uwagi |
 |---|---|---|---|---|
 | G-40 | Moduł wyłącznie odbiera, także przy wykrywaniu ataków | M | Gotowe | |
 | G-41 | Zalew ramek nie pogarsza wykrywania dronów | M | Gotowe | Próba: 300 ramek/s na kanale 6 razem z dronem testowym – oba alerty, kolejka ramek dronów najwyżej 5 z 256 |
-| G-42 | Tabele w pamięci zewnętrznej; wolna pamięć wewnętrzna w wersji Bluetooth nie spada poniżej 40 kB | M | Gotowe | Tabela 1024 sieci zajmuje 14 kB pamięci zewnętrznej |
+| G-42 | Tabele w pamięci zewnętrznej; wolna pamięć wewnętrzna w wersji Bluetooth nie spada poniżej 40 kB | M | Gotowe | Tabela 1024 sieci zajmuje 16 kB pamięci zewnętrznej |
 | G-43 | Logika niezależna od sprzętu, z testami na PC, w tym testem losowymi danymi | M | W budowie | Rośnie razem z kolejnymi rodzajami ataków |
 | G-44 | Próba fałszywych alarmów: noc pracy w zwykłym otoczeniu bez alertów albo z alertami, które da się wyjaśnić | M | Planowane | |
 
@@ -350,6 +360,11 @@ ile sieci najwięcej dzieli teraz jeden zegar (`most sharing a clock: 3`).
   sprawdzone tylko dla nadajnika na ESP32; dla narzędzi na innym sprzęcie zostaje G-12.
 - G-18: punkt dostępu ogłaszający 10 lub więcej sieci z jednego radia zostałby zgłoszony jako zalew;
   narzędzie, które każdej fałszywej sieci wpisuje inny, biegnący zegar, nie zostanie tak rozpoznane.
+- G-14: nadajnik „karma” odzywa się tylko wtedy, gdy jakieś urządzenie w pobliżu szuka sieci, a radio
+  przeskakujące po kanałach słyszy część jego odpowiedzi – do alertu potrzeba czterech różnych nazw
+  usłyszanych w minucie, więc przy małym ruchu atak może pozostać niezauważony. Zgłaszany jest jeden
+  taki adres naraz (następny po zakończeniu pierwszego), śledzonych jest sześć. Punkt dostępu, który
+  pod jednym adresem podaje cztery lub więcej nazw sieci, zostałby zgłoszony jako karma.
 - Sprawdzane wyłącznie z nadajnikiem testowym, nie z prawdziwymi narzędziami ataku.
 
 ## 4. Zasilanie bateryjne (planowane)
@@ -388,7 +403,7 @@ Opis użycia: [../tools/README.md](../tools/README.md).
 | T-03 | Test „możliwego drona”: punkt dostępu z komputera o nazwie sieci pasującej do wzorca drona | S | Gotowe | |
 | T-04 | Nadajniki używają jawnie testowego identyfikatora (`TEST-…`) i działają tylko na czas prób | M | Gotowe | Nadajnik niczego nie nadaje bez komendy `start` i sam kończy po zadanym czasie |
 | T-06 | Nadajnik testowy potrafi udawać sieć drona: ogłasza sieć o zadanej nazwie i prefiksie adresu, także z ukrytą nazwą | M | Gotowe | |
-| G-50 | Nadajnik testowy nadaje ramki testowe ataków: rozłączenia, zalew sieci, sieć o nazwie pilnowanej, odpowiedzi „karma” | M | W budowie | Gotowe: rozłączenia i zalew sieci. Ramki dotyczą wyłącznie zmyślonych sieci, do których nikt nie jest podłączony |
+| G-50 | Nadajnik testowy nadaje ramki testowe ataków: rozłączenia, zalew sieci, sieć o nazwie pilnowanej, odpowiedzi „karma” | M | W budowie | Gotowe: rozłączenia, zalew sieci i odpowiedzi „karma” (12 nazw `TEST-KARMA-…` z jednego zmyślonego adresu, do zmyślonego urządzenia). Ramki dotyczą wyłącznie zmyślonych sieci, do których nikt nie jest podłączony |
 | G-51 | Sieć testowa do pilnowania: punkt dostępu z komputera | S | Planowane | Narzędzie już jest (`tools/hotspot.ps1`) |
 
 ## Poza zakresem

@@ -19,6 +19,11 @@
 //    networks has one clock for all of them - and on the ESP32, which most flood tools run
 //    on, the chip writes that clock into the frame itself, whatever the tool put there.
 //
+// A related trick ("karma"): devices keep asking aloud for the networks they know, and the
+// attacker answers "that is me" to every name asked for, so that devices connect to him
+// by themselves. What gives it away: one address announcing itself under many names. An
+// access point answers with its own name only.
+//
 // As with the disconnect frames, the counting is done where the frames arrive (the
 // radio task): a flood of thousands of announcements costs a look into a table each.
 //
@@ -29,18 +34,19 @@ namespace guard {
 const size_t NETWORK_NAME_SIZE = 33;    // a network name of up to 32 characters
 const int NETWORK_CHANNEL_COUNT = 13;   // 2.4 GHz channels 1..13
 
-// A network announcing itself.
+// A network announcing itself: in a beacon, or in its answer to a device that searches
+// for networks.
 struct Beacon {
   uint8_t network[6];             // the address of its access point
   char name[NETWORK_NAME_SIZE];   // printable ASCII, any other byte as '?'; "" when hidden or unreadable
   uint64_t clock;                 // the transmitter's clock at the moment of sending, microseconds
 };
 
-// Reads a beacon (802.11 management frame from its frame control field on, without the
-// checksum). False for any other frame and for one too short to be a beacon.
+// Reads a beacon or an answer to a search (802.11 management frame from its frame control
+// field on, without the checksum). False for any other frame and for one too short.
 bool readBeacon(const uint8_t* frame, size_t len, Beacon& dest);
 
-// One place in the table of networks heard. 14 bytes.
+// One place in the table of networks heard. 16 bytes.
 struct KnownNetwork {
   uint8_t address[6];
   uint16_t last_heard;    // in units of 1.024 s
@@ -50,6 +56,7 @@ struct KnownNetwork {
   uint8_t used;
   uint8_t clock_group;    // the group of networks with one clock it was last counted in; 0 = none
   uint8_t clock_slot;     // the 8-second slot in which it was last counted there
+  uint16_t name_hash;     // of the name it last gave; 0 = none yet (a hidden name is none)
 };
 
 // What happened since the main loop last asked.
@@ -69,6 +76,16 @@ struct NetworkReport {
   int8_t one_clock_rssi;       // strongest reception, dBm
   uint8_t one_clock_channel;   // where that was
   char one_clock_name[NETWORK_NAME_SIZE];   // the name of one of them; "" = none seen
+
+  // The address that gave the most different network names within the last minute, as it is now:
+  uint8_t names_id;            // tells one such address from another; 0 = no address gave two names
+  uint8_t names_address[6];
+  uint16_t names_recent;       // different names within the last minute
+  uint32_t names_total;        // names counted since it gave its second one
+  uint16_t names_heard;        // times it changed its name since last asked; stops at 65535
+  int8_t names_rssi;           // strongest reception, dBm
+  uint8_t names_channel;       // where that was
+  char names_examples[2][NETWORK_NAME_SIZE];   // the latest two of the names
 };
 
 const uint32_t NETWORK_FORGET_SECONDS = 600;   // not heard for this long: counts as new when it returns
@@ -83,6 +100,11 @@ const uint32_t ONE_CLOCK_TOLERANCE_MICROS = 2000;
 // clocks around than this; a group forms when its second network is heard before that
 // many other clocks were.
 const int CLOCK_GROUPS = 48;
+
+// One address, many names.
+const int NAME_GIVERS = 6;                     // addresses followed after they gave a second name
+const int NAMES_FOLLOWED = 16;                 // names remembered for each of them
+const uint32_t NAMES_WINDOW_SECONDS = 60;      // "recent" for a name
 
 // Keeps the table of networks heard. add() runs in the radio task, the rest in the main
 // loop: the owner must not let them run at the same time.
@@ -106,6 +128,10 @@ const int CLOCK_GROUPS = 48;
 // in it per 8 seconds. A network of its own is a group of one; with more clocks around
 // than groups, the smallest and longest unheard group makes room, so a group that many
 // networks share stays.
+//
+// Many names. The table remembers which name each network last gave. A network that
+// gives another one is followed from then on: the different names it gave within the last
+// minute are counted.
 class NetworkCollector {
 public:
   NetworkCollector();
@@ -137,7 +163,24 @@ private:
     bool used;
   };
 
+  struct NameGiver {
+    bool used;
+    uint8_t id;            // 1..255
+    uint8_t address[6];
+    uint16_t names[NAMES_FOLLOWED];   // hashes; 0 = place free
+    uint16_t seen[NAMES_FOLLOWED];    // when each was last given, in units of 1.024 s
+    uint32_t total;
+    uint16_t heard;        // changes of name since the main loop last asked
+    uint16_t last_heard;
+    int8_t rssi;
+    uint8_t channel;
+    uint8_t next_example;
+    char examples[2][NETWORK_NAME_SIZE];
+  };
+
   void restart();
+  void noteName(KnownNetwork& network, const Beacon& beacon, int8_t rssi, uint8_t channel, uint16_t now_seconds);
+  NameGiver* giverOf(const uint8_t* address, uint16_t now_seconds);
   void noteClock(KnownNetwork& network, const Beacon& beacon, int8_t rssi, uint8_t channel, uint32_t now_millis,
                  uint32_t received_micros);
   ClockGroup* groupOf(uint32_t offset, uint64_t clock, uint8_t slot, uint16_t now_seconds);
@@ -165,6 +208,9 @@ private:
   uint8_t _next_group_id;
   char _group_name[NETWORK_NAME_SIZE];   // the name of a network of the group below
   uint8_t _group_name_id;
+
+  NameGiver _name_givers[NAME_GIVERS];
+  uint8_t _next_giver_id;
 };
 
 }  // namespace guard

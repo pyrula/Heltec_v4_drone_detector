@@ -256,15 +256,74 @@ void describeFloodOver(const NetworkFlood& flood, char* dest, size_t dest_size) 
            floodRssi(flood));
 }
 
+/* ---------------------------------- one address, many names ---------------------------------- */
+
+// "karma" is the name this attack goes by.
+static void formatNamesChannel(const ManyNames& names, char* dest, size_t dest_size) {
+  dest[0] = 0;
+  if (names.channel >= 1 && names.channel <= NETWORK_CHANNEL_COUNT) {
+    snprintf(dest, dest_size, ", ch %u", (unsigned)names.channel);
+  }
+}
+
+void describeNames(const ManyNames& names, char* dest, size_t dest_size) {
+  char address[18];
+  char where[12];
+  formatAddress(names.address, address, sizeof(address));
+  formatNamesChannel(names, where, sizeof(where));
+  size_t used = det::appendText(dest, dest_size, 0, "WIFI ATTACK: karma, %s gives %u network names%s, rssi %d", address,
+                                (unsigned)names.names, where, (int)names.strongest_rssi);
+  if (names.examples[0][0] != 0) {
+    used = det::appendText(dest, dest_size, used, ", e.g. \"%s\"", names.examples[0]);
+    // a second example only when the message stays in one piece
+    if (names.examples[1][0] != 0 && used + strlen(names.examples[1]) + 4 <= ONE_MESSAGE_LEN) {
+      det::appendText(dest, dest_size, used, ", \"%s\"", names.examples[1]);
+    }
+  }
+}
+
+void describeNamesGoingOn(const ManyNames& names, uint32_t now, char* dest, size_t dest_size) {
+  char address[18];
+  char where[12];
+  char going_for[16];
+  formatAddress(names.address, address, sizeof(address));
+  formatNamesChannel(names, where, sizeof(where));
+  det::formatDuration((now - names.first_frame_at) / 1000, going_for, sizeof(going_for));
+  snprintf(dest, dest_size, "WIFI ATTACK goes on: karma, %s, %s, %u network names%s, strongest rssi %d", address,
+           going_for, (unsigned)names.names, where, (int)names.strongest_rssi);
+}
+
+void describeNamesOver(const ManyNames& names, char* dest, size_t dest_size) {
+  char address[18];
+  char where[12];
+  char lasted[16];
+  formatAddress(names.address, address, sizeof(address));
+  formatNamesChannel(names, where, sizeof(where));
+  det::formatDuration((names.last_frame_at - names.first_frame_at) / 1000, lasted, sizeof(lasted));
+  snprintf(dest, dest_size, "WIFI ATTACK over: karma, %s, lasted %s, %u network names%s, strongest rssi %d", address,
+           lasted, (unsigned)names.names, where, (int)names.strongest_rssi);
+}
+
 enum AttackText : uint8_t {
   TEXT_BEGINS,
   TEXT_GOES_ON,
   TEXT_OVER,
 };
 
-// The text for an attack of any kind. 'attack' is the Incident or NetworkFlood that 'kind' says.
+// The text for an attack of any kind. 'attack' is the Incident, NetworkFlood or ManyNames that 'kind' says.
 static void describe(const AttackLife& attack, AttackKind kind, AttackText which, uint32_t now, char* dest,
                      size_t dest_size) {
+  if (kind == ATTACK_MANY_NAMES) {
+    const ManyNames& names = static_cast<const ManyNames&>(attack);
+    if (which == TEXT_BEGINS) {
+      describeNames(names, dest, dest_size);
+    } else if (which == TEXT_GOES_ON) {
+      describeNamesGoingOn(names, now, dest, dest_size);
+    } else {
+      describeNamesOver(names, dest, dest_size);
+    }
+    return;
+  }
   if (kind == ATTACK_NETWORK_FLOOD) {
     const NetworkFlood& flood = static_cast<const NetworkFlood&>(attack);
     if (which == TEXT_BEGINS) {
@@ -302,6 +361,7 @@ GuardModule::GuardModule(det::ScanBackend& backend, GuardStore& store)
   memset(_incidents, 0, sizeof(_incidents));
   memset(&_many, 0, sizeof(_many));
   memset(&_flood, 0, sizeof(_flood));
+  memset(&_names, 0, sizeof(_names));
 }
 
 void GuardModule::begin() {
@@ -339,6 +399,7 @@ void GuardModule::stop() {
   memset(_incidents, 0, sizeof(_incidents));   // no summaries: we stopped listening ourselves
   memset(&_many, 0, sizeof(_many));
   memset(&_flood, 0, sizeof(_flood));
+  memset(&_names, 0, sizeof(_names));
   _one_clock_now = 0;
 }
 
@@ -353,6 +414,9 @@ int GuardModule::attacksNow() const {
     count++;
   }
   if (isAttack(_flood)) {
+    count++;
+  }
+  if (isAttack(_names)) {
     count++;
   }
   return count;
@@ -387,13 +451,15 @@ void GuardModule::showStatus(cmdch::Reply& reply) {
 void GuardModule::showList(cmdch::Reply& reply) {
   int shown = 0;
   char text[cmdch::MAX_MESSAGE_LEN];
-  for (int i = 0; i <= INCIDENT_CAPACITY + 1; i++) {
-    AttackKind kind = i < INCIDENT_CAPACITY    ? ATTACK_ON_NETWORK
-                      : i == INCIDENT_CAPACITY ? ATTACK_ON_MANY_NETWORKS
-                                               : ATTACK_NETWORK_FLOOD;
+  for (int i = 0; i <= INCIDENT_CAPACITY + 2; i++) {
+    AttackKind kind = i < INCIDENT_CAPACITY        ? ATTACK_ON_NETWORK
+                      : i == INCIDENT_CAPACITY     ? ATTACK_ON_MANY_NETWORKS
+                      : i == INCIDENT_CAPACITY + 1 ? ATTACK_NETWORK_FLOOD
+                                                   : ATTACK_MANY_NAMES;
     const AttackLife& attack = kind == ATTACK_ON_NETWORK         ? static_cast<const AttackLife&>(_incidents[i])
                                : kind == ATTACK_ON_MANY_NETWORKS ? static_cast<const AttackLife&>(_many)
-                                                                 : static_cast<const AttackLife&>(_flood);
+                               : kind == ATTACK_NETWORK_FLOOD    ? static_cast<const AttackLife&>(_flood)
+                                                                 : static_cast<const AttackLife&>(_names);
     if (!isAttack(attack)) {
       continue;
     }
@@ -602,6 +668,41 @@ void GuardModule::absorb(const DisconnectReport& report) {
   }
 }
 
+// One address under many network names.
+void GuardModule::absorbNames(const NetworkReport& report) {
+  // (heard just now: names given within the last minute stay "recent" after it has stopped)
+  if (report.names_recent >= MANY_NAMES && report.names_heard > 0 && _names.state == INCIDENT_FREE) {
+    memset(&_names, 0, sizeof(_names));
+    _names.state = INCIDENT_ATTACK_NEW;
+    _names.first_frame_at = _now;
+    _names.last_frame_at = _now;
+    _names.id = report.names_id;
+    memcpy(_names.address, report.names_address, sizeof(_names.address));
+    _names.strongest_rssi = -128;
+  }
+  if (_names.state == INCIDENT_FREE || report.names_id != _names.id) {
+    return;   // (a second such address at the same time is reported once the first is over)
+  }
+  if (report.names_total > _names.names) {
+    _names.names = report.names_total;
+  }
+  if (report.names_rssi >= _names.strongest_rssi) {
+    _names.strongest_rssi = report.names_rssi;
+    _names.channel = report.names_channel;
+  }
+  if (report.names_examples[0][0] != 0) {
+    memcpy(_names.examples, report.names_examples, sizeof(_names.examples));
+    _names.examples[0][NETWORK_NAME_SIZE - 1] = 0;
+    _names.examples[1][NETWORK_NAME_SIZE - 1] = 0;
+  }
+  if (report.names_heard > 0 && report.names_recent >= MANY_NAMES_STILL_THERE) {
+    _names.last_frame_at = _now;
+    if (_names.state == INCIDENT_OVER) {   // it is back before we said it was over
+      _names.state = _names.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
+    }
+  }
+}
+
 // Many networks with one clock: one transmitter stands behind them all.
 void GuardModule::absorbOneClock(const NetworkReport& report) {
   _one_clock_now = report.one_clock_recent;
@@ -654,7 +755,8 @@ void GuardModule::absorbOneClock(const NetworkReport& report) {
 // New networks, and networks of a flood heard again.
 void GuardModule::absorbNetworks(const NetworkReport& report) {
   _networks_total += report.new_networks;
-  absorbOneClock(report);   // judged from the first second on: it needs no knowledge of the surroundings
+  absorbOneClock(report);   // judged from the first second on: they need no knowledge of the surroundings
+  absorbNames(report);
   if (_learning) {
     return;   // the surroundings as they are when we start: nothing to judge yet
   }
@@ -799,6 +901,8 @@ void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     drive(_incidents[i], ATTACK_ON_NETWORK, channel);
   }
   drive(_many, ATTACK_ON_MANY_NETWORKS, channel);
+
+  drive(_names, ATTACK_MANY_NAMES, channel);
 
   uint8_t flood_was = _flood.state;
   drive(_flood, ATTACK_NETWORK_FLOOD, channel);

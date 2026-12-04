@@ -10,14 +10,18 @@ static const size_t OFFSET_NETWORK = 16;           // the third address: the net
 static const size_t OFFSET_CLOCK = 24;             // first of the fixed fields: 8 bytes, lowest first
 static const uint8_t FRAME_TYPE_MASK = 0x0C;       // 0 = management
 static const uint8_t SUBTYPE_BEACON = 8;
+static const uint8_t SUBTYPE_ANSWER = 5;           // "probe response": the answer to a device searching for networks
 static const uint8_t ELEMENT_NETWORK_NAME = 0;
 
 static const int8_t NO_SIGNAL = -128;
 static const int ROW_PLACES = 4;
 
 bool readBeacon(const uint8_t* frame, size_t len, Beacon& dest) {
-  if (len < MANAGEMENT_HEADER_SIZE + BEACON_FIXED_SIZE || (frame[0] & FRAME_TYPE_MASK) != 0 ||
-      (frame[0] >> 4) != SUBTYPE_BEACON) {
+  if (len < MANAGEMENT_HEADER_SIZE + BEACON_FIXED_SIZE || (frame[0] & FRAME_TYPE_MASK) != 0) {
+    return false;
+  }
+  uint8_t subtype = (uint8_t)(frame[0] >> 4);
+  if (subtype != SUBTYPE_BEACON && subtype != SUBTYPE_ANSWER) {   // the two are built alike
     return false;
   }
   memcpy(dest.network, &frame[OFFSET_NETWORK], 6);
@@ -70,6 +74,8 @@ void NetworkCollector::restart() {
   _next_group_id = 1;
   _group_name[0] = 0;
   _group_name_id = 0;
+  memset(_name_givers, 0, sizeof(_name_givers));
+  _next_giver_id = 1;
 }
 
 void NetworkCollector::setTable(KnownNetwork* table, int capacity) {
@@ -218,6 +224,134 @@ void NetworkCollector::noteClock(KnownNetwork& network, const Beacon& beacon, in
   }
 }
 
+/* ---------------------------------- one address, many names ---------------------------------- */
+
+// Never 0: that stands for "no name".
+static uint16_t nameHash(const char* name) {
+  uint32_t hash = 2166136261u;   // FNV-1a
+  for (const char* c = name; *c != 0; c++) {
+    hash = (hash ^ (uint8_t)*c) * 16777619u;
+  }
+  uint16_t folded = (uint16_t)(hash ^ (hash >> 16));
+  return folded != 0 ? folded : 1;
+}
+
+// How many of its names an address gave within the last minute.
+static uint16_t recentNames(const uint16_t* names, const uint16_t* seen, uint16_t now_seconds) {
+  uint16_t count = 0;
+  for (int i = 0; i < NAMES_FOLLOWED; i++) {
+    if (names[i] != 0 && (uint16_t)(now_seconds - seen[i]) <= NAMES_WINDOW_SECONDS) {
+      count++;
+    }
+  }
+  return count;
+}
+
+// The entry of an address that gives several names: its own, else a new one in a free
+// place or in the place of the address with the fewest recent names, the longest unheard
+// among equals.
+NetworkCollector::NameGiver* NetworkCollector::giverOf(const uint8_t* address, uint16_t now_seconds) {
+  NameGiver* place = NULL;
+  uint16_t place_names = 0;
+  uint16_t place_silence = 0;
+  for (int i = 0; i < NAME_GIVERS; i++) {
+    NameGiver& giver = _name_givers[i];
+    if (!giver.used) {
+      if (place == NULL || place->used) {
+        place = &giver;
+      }
+      continue;
+    }
+    if (memcmp(giver.address, address, 6) == 0) {
+      return &giver;
+    }
+    uint16_t names = recentNames(giver.names, giver.seen, now_seconds);
+    uint16_t silence = (uint16_t)(now_seconds - giver.last_heard);
+    if (place == NULL || (place->used && (names < place_names || (names == place_names && silence > place_silence)))) {
+      place = &giver;
+      place_names = names;
+      place_silence = silence;
+    }
+  }
+  memset(place, 0, sizeof(*place));
+  place->used = true;
+  place->id = _next_giver_id;
+  _next_giver_id = _next_giver_id == 255 ? 1 : (uint8_t)(_next_giver_id + 1);
+  memcpy(place->address, address, 6);
+  place->rssi = NO_SIGNAL;
+  return place;
+}
+
+static void rememberName(uint16_t* names, uint16_t* seen, uint16_t hash, uint16_t now_seconds, bool& was_new) {
+  int place = 0;
+  uint16_t place_age = 0;
+  bool place_free = false;
+  for (int i = 0; i < NAMES_FOLLOWED; i++) {
+    if (names[i] == hash) {
+      seen[i] = now_seconds;
+      was_new = false;
+      return;
+    }
+    // where a new name goes: a free place, else that of the name not given the longest
+    uint16_t age = (uint16_t)(now_seconds - seen[i]);
+    if (!place_free && (names[i] == 0 || age >= place_age)) {
+      place = i;
+      place_age = age;
+      place_free = names[i] == 0;
+    }
+  }
+  names[place] = hash;
+  seen[place] = now_seconds;
+  was_new = true;
+}
+
+void NetworkCollector::noteName(KnownNetwork& network, const Beacon& beacon, int8_t rssi, uint8_t channel,
+                                uint16_t now_seconds) {
+  if (beacon.name[0] == 0) {
+    return;   // a hidden name says nothing
+  }
+  uint16_t hash = nameHash(beacon.name);
+  uint16_t before = network.name_hash;
+  network.name_hash = hash;
+  if (before == 0 || before == hash) {
+    return;   // its first name, or the same as last time: what every access point does
+  }
+
+  // it gave another name than last time
+  NameGiver& giver = *giverOf(network.address, now_seconds);
+  if (giver.total != 0 && recentNames(giver.names, giver.seen, now_seconds) == 0) {
+    // Quiet for a minute: what comes now is a new appearance, counted and described afresh.
+    uint8_t address[6];
+    memcpy(address, giver.address, 6);
+    memset(&giver, 0, sizeof(giver));
+    giver.used = true;
+    giver.id = _next_giver_id;
+    _next_giver_id = _next_giver_id == 255 ? 1 : (uint8_t)(_next_giver_id + 1);
+    memcpy(giver.address, address, 6);
+    giver.rssi = NO_SIGNAL;
+  }
+  bool was_new = false;
+  if (giver.total == 0) {
+    rememberName(giver.names, giver.seen, before, now_seconds, was_new);   // the name it had until now counts too
+    giver.total = 1;
+  }
+  rememberName(giver.names, giver.seen, hash, now_seconds, was_new);
+  if (was_new) {
+    if (giver.total < 0xFFFFFFFFu) {
+      giver.total++;
+    }
+    memcpy(giver.examples[giver.next_example], beacon.name, NETWORK_NAME_SIZE);
+    giver.examples[giver.next_example][NETWORK_NAME_SIZE - 1] = 0;
+    giver.next_example = (uint8_t)((giver.next_example + 1) % 2);
+  }
+  countUp(giver.heard);
+  giver.last_heard = now_seconds;
+  if (rssi >= giver.rssi) {
+    giver.rssi = rssi;
+    giver.channel = channel;
+  }
+}
+
 /* --------------------------------------- the table --------------------------------------- */
 
 void NetworkCollector::add(const Beacon& beacon, int8_t rssi, uint8_t channel, uint32_t now_millis,
@@ -259,6 +393,7 @@ void NetworkCollector::add(const Beacon& beacon, int8_t rssi, uint8_t channel, u
         countUp(_counted.crowd_heard);
       }
       noteClock(entry, beacon, rssi, channel, now_millis, received_micros);
+      noteName(entry, beacon, rssi, channel, now_seconds);
       return;
     }
 
@@ -283,7 +418,9 @@ void NetworkCollector::add(const Beacon& beacon, int8_t rssi, uint8_t channel, u
   place->used = 1;
   place->clock_group = 0;
   place->clock_slot = 0;
+  place->name_hash = 0;
   noteClock(*place, beacon, rssi, channel, now_millis, received_micros);
+  noteName(*place, beacon, rssi, channel, now_seconds);
 
   const int recent_count = (int)(sizeof(_recent_births) / sizeof(_recent_births[0]));
   if (in_a_crowd) {
@@ -352,6 +489,39 @@ void NetworkCollector::take(NetworkReport& dest, uint32_t now_millis) {
   }
   for (int i = 0; i < CLOCK_GROUPS; i++) {
     _clock_groups[i].heard = 0;
+  }
+
+  // the address that gave the most names within the last minute
+  uint16_t now_seconds = (uint16_t)(now_millis >> 10);
+  const NameGiver* busiest = NULL;
+  uint16_t busiest_names = 0;
+  for (int i = 0; i < NAME_GIVERS; i++) {
+    const NameGiver& giver = _name_givers[i];
+    if (!giver.used) {
+      continue;
+    }
+    uint16_t names = recentNames(giver.names, giver.seen, now_seconds);
+    if (names > busiest_names || (names == busiest_names && busiest != NULL && giver.total > busiest->total)) {
+      busiest = &giver;
+      busiest_names = names;
+    }
+  }
+  dest.names_rssi = NO_SIGNAL;
+  if (busiest != NULL && busiest_names >= 2) {
+    dest.names_id = busiest->id;
+    memcpy(dest.names_address, busiest->address, 6);
+    dest.names_recent = busiest_names;
+    dest.names_total = busiest->total;
+    dest.names_heard = busiest->heard;
+    dest.names_rssi = busiest->rssi;
+    dest.names_channel = busiest->channel;
+    // the latest name first
+    int latest = (busiest->next_example + 1) % 2;
+    memcpy(dest.names_examples[0], busiest->examples[latest], NETWORK_NAME_SIZE);
+    memcpy(dest.names_examples[1], busiest->examples[busiest->next_example], NETWORK_NAME_SIZE);
+  }
+  for (int i = 0; i < NAME_GIVERS; i++) {
+    _name_givers[i].heard = 0;
   }
 }
 

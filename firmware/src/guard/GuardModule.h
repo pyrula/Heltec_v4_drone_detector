@@ -18,7 +18,9 @@
 //  - floods of frames that disconnect devices from a network (deauthentication,
 //    disassociation), per network and spread over many networks;
 //  - floods of fake networks: many networks that were not there before, within seconds,
-//    or many networks that carry one clock, which means one transmitter behind them all.
+//    or many networks that carry one clock, which means one transmitter behind them all;
+//  - one address that announces itself under many network names ("karma": it answers
+//    "that is me" to whatever network a device asks for).
 //
 // The module only listens. It shares the radio with the drone detector: the radio
 // runs while either of them is switched on.
@@ -63,6 +65,10 @@ const uint32_t FLOOD_STILL_THERE = 10;
 // A router announcing several names from one radio has one clock too: hence not lower.
 const uint32_t ONE_CLOCK_NETWORKS = 10;
 const uint32_t ONE_CLOCK_STILL_THERE = 5;         // of them within 8 to 16 s, and one heard just now: it goes on
+// One address under many names. An access point gives one name; measured on 2026-12-04:
+// seven of them answering 185 searches in five minutes, one name each.
+const uint32_t MANY_NAMES = 4;                    // different names from one address within a minute
+const uint32_t MANY_NAMES_STILL_THERE = 2;        // ... and it changed its name just now: it goes on
 
 const uint32_t ATTACK_OVER_MILLIS = 30000;        // silence after which an attack counts as over
 const uint32_t REMINDER_MILLIS = 300000;          // an attack that goes on is mentioned again this often
@@ -99,6 +105,7 @@ enum AttackKind : uint8_t {
   ATTACK_ON_NETWORK,         // disconnect frames about one network (an Incident)
   ATTACK_ON_MANY_NETWORKS,   // disconnect frames spread over many networks (an Incident)
   ATTACK_NETWORK_FLOOD,      // fake networks (a NetworkFlood)
+  ATTACK_MANY_NAMES,         // one address under many network names (a ManyNames)
 };
 
 // Disconnect frames about one network, or about many taken together.
@@ -134,6 +141,16 @@ struct NetworkFlood : AttackLife {
   uint8_t clock_channel;
 };
 
+// One address that announces itself under many network names.
+struct ManyNames : AttackLife {
+  uint8_t id;                 // NetworkReport::names_id
+  uint8_t address[6];
+  uint32_t names;             // different names counted
+  int8_t strongest_rssi;
+  uint8_t channel;
+  char examples[2][NETWORK_NAME_SIZE];
+};
+
 class GuardModule : public cmdch::Module {
 public:
   GuardModule(det::ScanBackend& backend, GuardStore& store);
@@ -167,6 +184,7 @@ private:
   Incident* incidentFor(const uint8_t* network);
   void absorbNetworks(const NetworkReport& report);
   void absorbOneClock(const NetworkReport& report);
+  void absorbNames(const NetworkReport& report);
   void drive(AttackLife& attack, AttackKind kind, cmdch::CommandChannel& channel);
   bool allowAlert();
 
@@ -185,6 +203,7 @@ private:
   Incident _incidents[INCIDENT_CAPACITY];
   Incident _many;         // frames about networks that are not under attack themselves, taken together
   NetworkFlood _flood;
+  ManyNames _names;
 
   uint32_t _networks_total;
   uint16_t _one_clock_now;   // the most networks with one clock, as of the latest look
@@ -203,5 +222,8 @@ void describeAttackOver(const Incident& incident, bool many_networks, char* dest
 void describeFlood(const NetworkFlood& flood, uint32_t now, char* dest, size_t dest_size);
 void describeFloodGoingOn(const NetworkFlood& flood, uint32_t now, char* dest, size_t dest_size);
 void describeFloodOver(const NetworkFlood& flood, char* dest, size_t dest_size);
+void describeNames(const ManyNames& names, char* dest, size_t dest_size);
+void describeNamesGoingOn(const ManyNames& names, uint32_t now, char* dest, size_t dest_size);
+void describeNamesOver(const ManyNames& names, char* dest, size_t dest_size);
 
 }  // namespace guard

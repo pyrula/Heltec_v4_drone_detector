@@ -174,6 +174,20 @@ public:
     }
   }
 
+  // One address announces itself under the names "Name-<first>" and up, one after the other.
+  void hearNames(uint32_t now, int address, int first, int count, uint8_t channel = 6, int8_t rssi = -60) {
+    if (!wifi_on || !guard_listening) {
+      return;
+    }
+    for (int k = first; k < first + count; k++) {
+      guard::Beacon beacon;
+      memcpy(beacon.network, numbered(address).bytes, 6);
+      snprintf(beacon.name, sizeof(beacon.name), "Name-%d", k);
+      beacon.clock = ownClock(address) + (uint64_t)now * 1000;
+      networks.add(beacon, rssi, channel, now, now * 1000);
+    }
+  }
+
   // The same, but all of them are one transmitter: they carry its one clock.
   void hearOneTransmitter(uint32_t now, int first, int count, uint8_t channel = 6, int8_t rssi = -60) {
     if (!wifi_on || !guard_listening) {
@@ -269,6 +283,10 @@ struct Rig {
 
   void hearOneTransmitter(int first, int count, uint8_t channel = 6, int8_t rssi = -60) {
     radio.hearOneTransmitter(now, first, count, channel, rssi);
+  }
+
+  void hearNames(int address, int first, int count, uint8_t channel = 6, int8_t rssi = -60) {
+    radio.hearNames(now, address, first, count, channel, rssi);
   }
 
   // lets time pass while one transmitter announces the same networks once a second, with
@@ -1402,7 +1420,7 @@ TEST(GuardNetworks, HiddenAndUnreadableNamesAreEmptyOrMadeSafe) {
 
 TEST(GuardNetworks, OtherFramesAreNotBeacons) {
   guard::Beacon beacon;
-  Bytes frame = beaconFrame(HOME, nameElement("Net"), 5);   // an answer to a search, not a beacon
+  Bytes frame = beaconFrame(HOME, nameElement("Net"), 4);   // a search for networks, not an announcement
   EXPECT_FALSE(guard::readBeacon(frame.data(), frame.size(), beacon));
 
   frame = beaconFrame(HOME, nameElement("Net"));
@@ -2126,5 +2144,253 @@ TEST(GuardOneClock, EveryTextFitsOneMessage) {
   guard::describeFloodGoingOn(flood, 0xFFFFFFFFu, text, sizeof(text));
   EXPECT_LE(strlen(text), 154u) << text;
   guard::describeFloodOver(flood, text, sizeof(text));
+  EXPECT_LE(strlen(text), 154u) << text;
+}
+
+/* --------------------------- one address, many names ("karma") --------------------------- */
+
+namespace {
+
+// Network number n giving a name, with its own clock.
+void hearName(NetworkTable& table, int n, const char* name, uint32_t now, int8_t rssi = -60, uint8_t channel = 6) {
+  table.collector.add(heardBeacon(n, name), rssi, channel, now, 0);
+}
+
+}  // namespace
+
+TEST(GuardNetworks, AnAnswerToASearchIsReadLikeABeacon) {
+  Bytes frame = beaconFrame(HOME, nameElement("Free Airport WiFi"), 5);
+  frame[24] = 0x40;   // its clock
+  guard::Beacon beacon;
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_EQ(memcmp(beacon.network, HOME.bytes, 6), 0);
+  EXPECT_STREQ(beacon.name, "Free Airport WiFi");
+  EXPECT_EQ(beacon.clock & 0xFF, 0x40u);
+}
+
+TEST(ManyNames, ANetworkThatKeepsItsNameIsNobody) {
+  NetworkTable table;
+  uint32_t now = 100000;
+  for (int i = 0; i < 200; i++) {
+    hearName(table, 1, "Home", now);
+    hearName(table, 2, "", now);        // hides its name in the beacons ...
+    hearName(table, 2, "Office", now);  // ... and gives it when asked: still one name
+    now += 500;
+  }
+  guard::NetworkReport report = table.take(now);
+  EXPECT_EQ(report.names_id, 0);
+  EXPECT_EQ(report.names_recent, 0);
+}
+
+TEST(ManyNames, AnAddressGivingSeveralNamesIsCountedByDifferentNames) {
+  NetworkTable table;
+  uint32_t now = 100000;
+  const char* asked_for[] = { "Home", "Cafe", "Home", "Airport", "Cafe", "Hotel", "Home" };
+  for (const char* name : asked_for) {
+    hearName(table, 7, name, now, -47, 11);
+    now += 300;
+  }
+  hearName(table, 1, "Bystander", now);   // an ordinary network next to it
+  guard::NetworkReport report = table.take(now);
+  EXPECT_NE(report.names_id, 0);
+  EXPECT_EQ(memcmp(report.names_address, numbered(7).bytes, 6), 0);
+  EXPECT_EQ(report.names_recent, 4);   // Home, Cafe, Airport, Hotel
+  EXPECT_EQ(report.names_total, 4u);
+  EXPECT_EQ(report.names_heard, 6);    // every change of name
+  EXPECT_EQ(report.names_rssi, -47);
+  EXPECT_EQ(report.names_channel, 11);
+  EXPECT_STREQ(report.names_examples[0], "Hotel");     // the latest new name first
+  EXPECT_STREQ(report.names_examples[1], "Airport");
+  EXPECT_EQ(table.take(now).names_heard, 0);
+}
+
+TEST(ManyNames, ANetworkRenamedOnceIsNotAnAttacker) {
+  NetworkTable table;
+  uint32_t now = 100000;
+  for (int i = 0; i < 20; i++) {
+    hearName(table, 3, "OldName", now);
+    now += 1000;
+  }
+  for (int i = 0; i < 200; i++) {
+    hearName(table, 3, "NewName", now);
+    now += 1000;
+  }
+  guard::NetworkReport report = table.take(now);
+  EXPECT_EQ(report.names_recent, 0);   // two names once, long ago
+  EXPECT_EQ(report.names_heard, 0);
+}
+
+TEST(ManyNames, OnlyNamesOfTheLastMinuteCount) {
+  NetworkTable table;
+  uint32_t now = 100000;
+  hearName(table, 7, "A", now);
+  hearName(table, 7, "B", now);
+  hearName(table, 7, "C", now);
+  EXPECT_EQ(table.take(now).names_recent, 3);
+  now += 50000;
+  hearName(table, 7, "D", now);
+  EXPECT_EQ(table.take(now).names_recent, 4);
+  now += 30000;   // A, B and C are older than a minute by now
+  EXPECT_EQ(table.take(now).names_recent, 0);   // one name alone is nothing to report
+  hearName(table, 7, "E", now);
+  guard::NetworkReport report = table.take(now);
+  EXPECT_EQ(report.names_recent, 2);   // D and E
+  EXPECT_EQ(report.names_total, 5u);
+}
+
+TEST(ManyNames, AfterAMinuteOfQuietItIsCountedAndDescribedAfresh) {
+  NetworkTable table;
+  uint32_t now = 100000;
+  for (const char* name : { "A", "B", "C", "D", "E" }) {
+    hearName(table, 7, name, now, -37, 6);
+  }
+  guard::NetworkReport first = table.take(now);
+  EXPECT_EQ(first.names_total, 5u);
+
+  now += 90000;
+  for (const char* name : { "E", "F", "G" }) {   // back, weaker and on another channel
+    hearName(table, 7, name, now, -60, 11);
+  }
+  guard::NetworkReport second = table.take(now);
+  EXPECT_NE(second.names_id, first.names_id);
+  EXPECT_EQ(second.names_recent, 3);   // E (the name it still had), F and G
+  EXPECT_EQ(second.names_total, 3u);   // not eight: the five from before are another story
+  EXPECT_EQ(second.names_rssi, -60);
+  EXPECT_EQ(second.names_channel, 11);
+  EXPECT_STREQ(second.names_examples[0], "G");
+}
+
+TEST(ManyNames, MoreNamesThanAreRememberedStillCount) {
+  NetworkTable table;
+  uint32_t now = 100000;
+  char name[16];
+  for (int k = 0; k < 500; k++) {
+    snprintf(name, sizeof(name), "Name-%d", k);
+    hearName(table, 7, name, now);
+    now += 50;
+  }
+  guard::NetworkReport report = table.take(now);
+  EXPECT_EQ(report.names_recent, guard::NAMES_FOLLOWED);
+  EXPECT_EQ(report.names_total, 500u);
+}
+
+TEST(ManyNames, TheBusiestOfSeveralAddressesIsReportedAndOthersDoNotPushItOut) {
+  NetworkTable table;
+  uint32_t now = 100000;
+  char name[16];
+  for (int k = 0; k < 6; k++) {
+    snprintf(name, sizeof(name), "Lure-%d", k);
+    hearName(table, 7, name, now);
+  }
+  for (int n = 100; n < 140; n++) {   // forty networks that each changed their name once
+    hearName(table, n, "Before", now);
+    hearName(table, n, "After", now);
+    now += 100;
+  }
+  guard::NetworkReport report = table.take(now);
+  EXPECT_EQ(memcmp(report.names_address, numbered(7).bytes, 6), 0);
+  EXPECT_EQ(report.names_recent, 6);
+}
+
+TEST(GuardNames, FourNamesFromOneAddressRaiseAnAlert) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.hearNames(900, 0, 3, 6, -52);
+  rig.advance(2000);
+  EXPECT_TRUE(rig.sink.alerts().empty());   // three names: one short of the limit
+  rig.hearNames(900, 3, 2, 6, -48);
+  rig.advance(300);
+
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: karma, 02:99:00:00:03:84 gives 5 network names, ch 6, rssi -48, e.g. \"Name-4\", \"Name-3\"");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 33s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 31\nattacks now: 1 | alerts: 1");
+  EXPECT_EQ(rig.run("guard list"), "1. karma, 02:99:00:00:03:84, 0s, 5 network names, ch 6, strongest rssi -48");
+}
+
+TEST(GuardNames, ItWorksFromTheFirstSecondAfterTheStart) {
+  Rig rig;
+  rig.run("guard on");
+  rig.hearNames(900, 0, 8);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0].substr(0, 62), "WIFI ATTACK: karma, 02:99:00:00:03:84 gives 8 network names, c");
+}
+
+TEST(GuardNames, ItGoesOnWhileNamesKeepChangingAndEndsWithASummary) {
+  Rig rig;
+  rig.startAndLearn(30);
+  int next = 0;
+  for (int second = 0; second < 400; second++) {   // a new name every second, as devices around ask for theirs
+    rig.hearNames(900, next++, 1, 1, -55);
+    rig.hearNetworks(0, 30);
+    rig.advance(1000);
+  }
+  std::vector<std::string> alerts = rig.sink.alerts();
+  ASSERT_EQ(alerts.size(), 2u);   // the beginning, and one reminder after five minutes
+  EXPECT_EQ(alerts[0], "WIFI ATTACK: karma, 02:99:00:00:03:84 gives 4 network names, ch 1, rssi -55, e.g. \"Name-3\", \"Name-2\"");
+  EXPECT_EQ(alerts[1], "WIFI ATTACK goes on: karma, 02:99:00:00:03:84, 5m 00s, 304 network names, ch 1, strongest rssi -55");
+
+  rig.advanceHearing(60000, 0, 30);
+  alerts = rig.sink.alerts();
+  ASSERT_EQ(alerts.size(), 3u);
+  EXPECT_EQ(alerts[2], "WIFI ATTACK over: karma, 02:99:00:00:03:84, lasted 6m 36s, 400 network names, ch 1, strongest rssi -55");
+  EXPECT_EQ(rig.run("guard list"), "No attacks now");
+}
+
+TEST(GuardNames, TheSameFewNamesGivenInTurnAreAnAttackThatGoesOn) {
+  Rig rig;
+  rig.startAndLearn(30);
+  for (int second = 0; second < 120; second++) {   // five names round and round
+    rig.hearNames(900, second % 5, 1);
+    rig.advance(1000);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.run("guard list"), "1. karma, 02:99:00:00:03:84, 1m 56s, 5 network names, ch 6, strongest rssi -60");
+}
+
+TEST(GuardNames, AnAddressWithOneNameAmongAFloodIsNotKarma) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.hearOneTransmitter(100, 40);   // a flood: forty addresses, one name each
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0].substr(0, 27), "WIFI ATTACK: network flood,");
+}
+
+TEST(GuardNames, SwitchingOffForgetsIt) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.hearNames(900, 0, 6);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  rig.run("guard off");
+  rig.run("guard on");
+  rig.advanceHearing(120000, 0, 30);
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.run("guard list"), "No attacks now");
+}
+
+TEST(GuardNames, EveryTextFitsOneMessage) {
+  guard::ManyNames names;
+  memset(&names, 0, sizeof(names));
+  memset(names.address, 0xFF, 6);
+  names.names = 0xFFFFFFFFu;
+  names.strongest_rssi = -128;
+  names.channel = 13;
+  names.first_frame_at = 0;
+  names.last_frame_at = 0xFFFFFFFFu;
+  memset(names.examples[0], 'W', guard::NETWORK_NAME_SIZE - 1);
+
+  char text[cmdch::MAX_MESSAGE_LEN];
+  for (int second_example = 0; second_example < 3; second_example++) {
+    memset(names.examples[1], 0, guard::NETWORK_NAME_SIZE);
+    memset(names.examples[1], 'M', second_example == 0 ? 0 : second_example == 1 ? 5 : guard::NETWORK_NAME_SIZE - 1);
+    guard::describeNames(names, text, sizeof(text));
+    EXPECT_LE(strlen(text), 154u) << text;
+    EXPECT_EQ(text[strlen(text) - 1], '"') << text;   // never cut in the middle of a name
+  }
+  guard::describeNamesGoingOn(names, 0xFFFFFFFFu, text, sizeof(text));
+  EXPECT_LE(strlen(text), 154u) << text;
+  guard::describeNamesOver(names, text, sizeof(text));
   EXPECT_LE(strlen(text), 154u) << text;
 }

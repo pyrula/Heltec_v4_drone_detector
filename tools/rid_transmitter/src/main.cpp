@@ -46,6 +46,14 @@
 //   set floodrandom on|off a new made-up address and name with every beacon instead of a list
 //   set floodseq run|stop  the running number of the frames: counted up by the WiFi driver
 //                          (default), or always zero, as tools that send a fixed template do
+//
+// And it can play the "karma" trick: one made-up address, 02:47:55:43:00:01, that announces itself
+// under one network name after the other (TEST-KARMA-01 to -12), as an attacker does who answers
+// "that is me" to whatever network a device asks for. The answers go to a made-up device.
+//   set karma on|off       such answers (default off)
+//   set karmarate <1..100> answers per second (default 10); each one carries the next name
+//   set karmaloud on|off   send them as beacons to everybody instead of as answers to one device
+//
 // (The clock value inside the beacons cannot be chosen: the ESP32 writes its own clock into every
 // beacon it sends, whatever the frame handed to it says. Measured on 2026-12-04. So all the made-up
 // networks carry one and the same running clock - as they would from any flood tool on this chip.)
@@ -105,6 +113,10 @@ struct Config {
   uint32_t flood_rate = 100;                     // beacons per second, all networks together
   bool flood_random = false;                     // a new address with every beacon
   bool flood_sequence_runs = true;               // the frames' running number advances
+
+  bool karma = false;                            // one address under many network names
+  uint32_t karma_rate = 10;                      // frames per second
+  bool karma_loud = false;                       // as beacons instead of answers to a search
 };
 
 static Config config;
@@ -117,6 +129,7 @@ static uint32_t next_wifi_at = 0;
 static uint32_t next_ble_at = 0;
 static uint32_t next_net_at = 0;
 static uint32_t next_deauth_at = 0;
+static uint32_t next_karma_at = 0;
 static uint32_t flood_started_at = 0;
 static uint32_t flood_due = 0;   // beacons that should have gone out since the start
 
@@ -134,6 +147,7 @@ static uint32_t ble_updates = 0;
 static uint32_t net_sent = 0;
 static uint32_t deauth_sent = 0;
 static uint32_t flood_sent = 0;
+static uint32_t karma_sent = 0;
 static uint32_t tx_errors = 0;
 
 static char line[96];
@@ -253,13 +267,20 @@ static void networkAddress(uint8_t dest[6]) {
 }
 
 // Puts the beacon of an open access point into frame_buffer and returns its length.
-static size_t buildBeacon(const uint8_t address[6], const char* name, size_t name_len) {
+// With 'answer_to' it is the answer to a device that searched for networks instead: the
+// same frame, addressed to that device.
+static size_t buildBeacon(const uint8_t address[6], const char* name, size_t name_len,
+                          const uint8_t* answer_to = NULL) {
   size_t n = 0;
-  frame_buffer[n++] = 0x80;   // beacon
+  frame_buffer[n++] = answer_to != NULL ? 0x50 : 0x80;   // answer to a search ("probe response") : beacon
   frame_buffer[n++] = 0x00;
   frame_buffer[n++] = 0x00;   // duration
   frame_buffer[n++] = 0x00;
-  memset(&frame_buffer[n], 0xFF, 6);   // to everybody
+  if (answer_to != NULL) {
+    memcpy(&frame_buffer[n], answer_to, 6);
+  } else {
+    memset(&frame_buffer[n], 0xFF, 6);   // to everybody
+  }
   n += 6;
   memcpy(&frame_buffer[n], address, 6);   // from
   n += 6;
@@ -324,6 +345,18 @@ static void sendFloodBeacon() {
   } else {
     tx_errors++;
   }
+}
+
+// One address, the next of twelve names: as an answer to a made-up device, or as a beacon.
+static void sendKarma() {
+  static uint32_t name_index = 0;
+  static const uint8_t ADDRESS[6] = { 0x02, 0x47, 0x55, 0x43, 0x00, 0x01 };   // locally administered: 02 'G' 'U' 'C'
+  static const uint8_t ASKING_DEVICE[6] = { 0x02, 0x47, 0x55, 0x41, 0x00, 0x01 };
+  char name[MAX_SSID_LEN + 1];
+  name_index = (name_index + 1) % 12;
+  snprintf(name, sizeof(name), "TEST-KARMA-%02u", (unsigned)(name_index + 1));
+  size_t len = buildBeacon(ADDRESS, name, strlen(name), config.karma_loud ? NULL : ASKING_DEVICE);
+  sendRaw(config.channel, (int)len, karma_sent);
 }
 
 // The WiFi library refuses to send deauthentication frames: it asks this function first.
@@ -460,20 +493,21 @@ static void stopTransmitting(const char* why) {
   stopWifi();
   digitalWrite(LED_PIN, LOW);
   Serial.printf("STOPPED (%s): %u beacons, %u nan, %u ble updates, %u network beacons, %u disconnects, "
-                "%u flood beacons, %u errors\n",
+                "%u flood beacons, %u karma, %u errors\n",
                 why, (unsigned)beacons_sent, (unsigned)nan_sent, (unsigned)ble_updates, (unsigned)net_sent,
-                (unsigned)deauth_sent, (unsigned)flood_sent, (unsigned)tx_errors);
+                (unsigned)deauth_sent, (unsigned)flood_sent, (unsigned)karma_sent, (unsigned)tx_errors);
 }
 
 static void startTransmitting(uint32_t seconds) {
   if (transmitting) {
     stopTransmitting("restart");
   }
-  if ((config.wifi_beacon || config.wifi_nan || config.net || config.deauth || config.flood) && !startWifi()) {
+  if ((config.wifi_beacon || config.wifi_nan || config.net || config.deauth || config.flood || config.karma) &&
+      !startWifi()) {
     Serial.println("ERROR: WiFi did not start");
     return;
   }
-  beacons_sent = nan_sent = ble_updates = net_sent = deauth_sent = flood_sent = tx_errors = 0;
+  beacons_sent = nan_sent = ble_updates = net_sent = deauth_sent = flood_sent = karma_sent = tx_errors = 0;
   fillStaticData();
   started_at = millis();
   stop_at = started_at + seconds * 1000UL;
@@ -481,13 +515,15 @@ static void startTransmitting(uint32_t seconds) {
   next_ble_at = started_at;
   next_net_at = started_at;
   next_deauth_at = started_at;
+  next_karma_at = started_at;
   flood_started_at = started_at;
   flood_due = 0;
   ble_message_index = 0;
   transmitting = true;
-  Serial.printf("STARTED for %u s: id %s, wifi %d nan %d ble %d net %d deauth %d flood %d, interval %u ms, channel %u\n",
+  Serial.printf("STARTED for %u s: id %s, wifi %d nan %d ble %d net %d deauth %d flood %d karma %d, interval %u ms, "
+                "channel %u\n",
                 (unsigned)seconds, config.id, config.wifi_beacon, config.wifi_nan, config.ble, config.net,
-                config.deauth, config.flood, (unsigned)config.interval_ms, (unsigned)config.channel);
+                config.deauth, config.flood, config.karma, (unsigned)config.interval_ms, (unsigned)config.channel);
 }
 
 static bool parseOnOff(const char* text, bool& value) {
@@ -530,10 +566,12 @@ static void printStatus() {
                   (unsigned)config.flood_rate, (unsigned)config.flood_count);
   }
   Serial.printf("FLOOD BEACONS running number %s\n", config.flood_sequence_runs ? "runs" : "stands still");
+  Serial.printf("KARMA %s, %u per second, 12 names in turn from 02:47:55:43:00:01, as %s\n", config.karma ? "on" : "off",
+                (unsigned)config.karma_rate, config.karma_loud ? "beacons" : "answers to a made-up device");
   Serial.printf("SENT %u beacons, %u nan, %u ble updates, %u network beacons, %u disconnects, %u flood beacons, "
-                "%u errors\n",
+                "%u karma, %u errors\n",
                 (unsigned)beacons_sent, (unsigned)nan_sent, (unsigned)ble_updates, (unsigned)net_sent,
-                (unsigned)deauth_sent, (unsigned)flood_sent, (unsigned)tx_errors);
+                (unsigned)deauth_sent, (unsigned)flood_sent, (unsigned)karma_sent, (unsigned)tx_errors);
 }
 
 static void handleSet(char* name, char* value) {
@@ -609,6 +647,16 @@ static void handleSet(char* name, char* value) {
     ok = parseOnOff(value, config.flood);
   } else if (strcmp(name, "floodrandom") == 0) {
     ok = parseOnOff(value, config.flood_random);
+  } else if (strcmp(name, "karma") == 0) {
+    ok = parseOnOff(value, config.karma);
+  } else if (strcmp(name, "karmaloud") == 0) {
+    ok = parseOnOff(value, config.karma_loud);
+  } else if (strcmp(name, "karmarate") == 0) {
+    long rate = atol(value);
+    ok = rate >= 1 && rate <= 100;
+    if (ok) {
+      config.karma_rate = (uint32_t)rate;
+    }
   } else if (strcmp(name, "floodseq") == 0) {
     ok = strcmp(value, "run") == 0 || strcmp(value, "stop") == 0;
     if (ok) {
@@ -739,6 +787,11 @@ void loop() {
   if (config.deauth && (int32_t)(now - next_deauth_at) >= 0) {
     next_deauth_at = now + 1000 / config.deauth_rate;
     sendDisconnect();
+  }
+
+  if (config.karma && (int32_t)(now - next_karma_at) >= 0) {
+    next_karma_at = now + 1000 / config.karma_rate;
+    sendKarma();
   }
 
   if (config.flood) {
