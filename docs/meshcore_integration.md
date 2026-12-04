@@ -11,7 +11,7 @@ and nothing from this project is copied into it apart from the two things descri
 | Item | Where in this project | What it does |
 |---|---|---|
 | Pinned MeshCore version | `firmware\meshcore\VERSION` | repository address, release tag (`companion-v1.19.0`) and its commit |
-| Patch | `firmware\meshcore\hooks.patch` | 23 lines in `examples/companion_radio/MyMesh.cpp` and `MyMesh.h`: three places where the companion calls the module |
+| Patch | `firmware\meshcore\hooks.patch` | 34 lines in `examples/companion_radio/MyMesh.cpp`, `MyMesh.h` and `DataStore.cpp`: three places where the companion calls the module, and the places where it opens its contacts and channels files |
 | PlatformIO environments | `firmware\meshcore\variants\heltec_v4_detector\platformio.ini` | build definitions; it goes into `variants\` in MeshCore, because MeshCore reads every `variants\*\platformio.ini` by itself |
 | Module code | `firmware\src\` | **stays where it is**; the environments file points at it with a relative path (`module_dir`) |
 
@@ -96,8 +96,8 @@ module_dir = ../firmware/src
 
 ## 4. What the patch changes
 
-Three calls in `MyMesh.cpp` and declarations in `MyMesh.h`. Should the patch not fit a new version
-of MeshCore, they can be applied by hand:
+Three calls in `MyMesh.cpp`, declarations in `MyMesh.h`, and the file names in `DataStore.cpp`.
+Should the patch not fit a new version of MeshCore, they can be applied by hand:
 
 | Place in `MyMesh.cpp` | Added | What for |
 |---|---|---|
@@ -110,6 +110,21 @@ of MeshCore, they can be applied by hand:
 only file of the module that reaches inside MeshCore (a second one, `SystemModule.cpp`, reads data
 from it for the `status` command; `detector\DetectorSetup.cpp` takes the module's position and
 clock).
+
+In `DataStore.cpp` the contacts file (`/contacts3`) and the channels file (`/channels2`) are kept in
+two copies that are written in turn, so that a restart in the middle of a save loses nothing
+(how: `firmware\src\cmd_channel\TwinFile.h`):
+
+| Place in `DataStore.cpp` | Changed | What for |
+|---|---|---|
+| top of the file | `#include "TwinFileHooks.h"`, or three empty macros without `WITH_CMD_CHANNEL` | the three functions below |
+| `loadContacts()`, `loadChannels()` | the file name becomes `twinFileToRead("/contacts3")` (`"/channels2"`) | reads the copy that holds the latest complete save |
+| `saveContacts()`, `saveChannels()` | the file name becomes `twinFileToWrite(...)` | writes the other copy, never the current one |
+| the same two functions, after `file.close()` | `twinFileWritten("/contacts3", !host->getContactForSave(idx, c));` (channels: `getChannelForSave(channel_idx, ch)`) | the new copy becomes the current one, but only when everything was written |
+
+The files keep MeshCore's format, and the first copy keeps MeshCore's file name, so firmware
+without the module reads it as before (it may be one save behind). Which copy is current is noted
+in the chip's settings area (NVS).
 
 ## 5. Flashing the Heltec
 
@@ -138,11 +153,13 @@ Practical notes:
 - If flashing cannot start: hold PRG (BOOT), press RST, release PRG and run the command again.
 - The script uses `scripts\esptool_s3.py`. It is PlatformIO's esptool with a fix for the built-in
   USB port of the ESP32-S3: without it the chip may restart halfway through flashing.
-- Flashing restarts the module without warning it. Observed once during development: after a
-  series of flashes and restarts the module's contact list was shorter (350 contacts before, about
-  160 after). The cause is not confirmed; the suspicion is a restart while MeshCore was writing its
-  contacts file. The module's own files (settings, detection log) are written in a way that
-  survives this.
+- Flashing restarts the module without warning it. MeshCore rewrites its contacts file in place,
+  which takes seconds, so a restart at that moment shortens the list (seen during development:
+  350 contacts before a series of flashes, about 160 after). From version 0.2.0 the module keeps
+  the contacts and channels in two copies and this no longer happens; the very flash that brings
+  in 0.2.0 over an older version is still unprotected.
+- A full image (`-Full`) wipes the note that says which copy is current. MeshCore's own file is
+  then read, which may be one save behind.
 
 By hand (the same thing the script does):
 
@@ -161,8 +178,8 @@ where `python` is PlatformIO's Python (`~/.platformio/penv/Scripts/python.exe` o
 
 ## 7. Tests on a PC
 
-Apart from three files that glue it to the hardware and to MeshCore, the module's code depends on
-nothing, so the tests need neither MeshCore nor the module:
+Apart from the few files that glue it to the hardware and to MeshCore, the module's code depends
+on nothing, so the tests need neither MeshCore nor the module:
 
 ```
 scripts\test.cmd                    (Windows, through WSL)
@@ -181,21 +198,21 @@ Further checks: `tools\analysis\strict_warnings.sh` (strict compiler warnings),
 1. In `firmware\meshcore\VERSION` enter the new tag and its commit
    (`git ls-remote https://github.com/meshcore-dev/MeshCore.git <tag>^{}` shows the commit).
 2. `scripts\setup.cmd` – switches the `meshcore\` clone to that version and tries to apply the patch.
-3. If the patch does not fit: apply the three calls by hand (chapter 4) and save a new patch:
+3. If the patch does not fit: apply the changes by hand (chapter 4) and save a new patch:
 
    ```
-   git -C meshcore diff -- examples/companion_radio/MyMesh.cpp examples/companion_radio/MyMesh.h > firmware/meshcore/hooks.patch
+   git -C meshcore diff -- examples/companion_radio/DataStore.cpp examples/companion_radio/MyMesh.cpp examples/companion_radio/MyMesh.h > firmware/meshcore/hooks.patch
    ```
 
    (the file must have Unix line ends; in PowerShell use `cmd /c "git ... > ..."` instead of `>`).
 4. `scripts\build.cmd -Clean`, `scripts\test.cmd`, flashing and a trial on the module.
-5. Commit: `VERSION`, possibly `hooks.patch` and fixes to the module's code.
+5. Commit: `firmware\meshcore\VERSION`, possibly `hooks.patch` and fixes to the module's code.
 
 ## 9. When something does not work
 
 | Symptom | Cause and way out |
 |---|---|
-| `setup`: "hooks.patch does not fit this MeshCore" | the files `MyMesh.cpp`/`MyMesh.h` in the clone were changed, or it is another MeshCore version. `git -C meshcore checkout -- examples/companion_radio` undoes the changes; then `setup` again |
+| `setup`: "hooks.patch does not fit this MeshCore" | the files `MyMesh.cpp`/`MyMesh.h`/`DataStore.cpp` in the clone were changed, or it is another MeshCore version. `git -C meshcore checkout -- examples/companion_radio` undoes the changes; then `setup` again |
 | `setup`: "is at another version and has changes of its own" | the clone has changes of its own. Keep them, or run `scripts\setup.cmd -Force` |
 | `build`: cannot find `MyMesh.h` or the module's files | wrong `module_dir` path in `meshcore\variants\heltec_v4_detector\platformio.ini`; `setup` writes it anew |
 | `flash`: "does not exist" | `scripts\build.cmd` first |

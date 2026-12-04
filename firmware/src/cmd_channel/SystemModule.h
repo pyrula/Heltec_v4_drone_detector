@@ -4,12 +4,14 @@
 
 // Built-in commands of the command channel:
 //   ping              - "pong", checks that the channel works
-//   status            - firmware, uptime and why it last restarted, battery, radio and packet counters
+//   status            - versions, uptime and why it last restarted, battery, radio and packet counters,
+//                       saves of the contacts and channels
 //   testalert [secs]  - raises a test alert after a delay (default 10 s), so alert
 //                       delivery can be checked with the phone disconnected
 //
 // After a restart that was not an ordinary power-on (a crash, a watchdog, a drop of the
-// supply voltage) it says so once, as an alert.
+// supply voltage) it says so once, as an alert. So it does when the restart cut a save of
+// the contacts or channels short (see TwinFile.h).
 class SystemModule : public cmdch::Module {
 public:
   SystemModule()
@@ -22,6 +24,7 @@ public:
 
 private:
   void status(cmdch::Reply& reply);
+  void savesLine(cmdch::Reply& reply);
 
   bool _test_alert_armed;
   uint32_t _test_alert_start;

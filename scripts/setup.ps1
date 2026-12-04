@@ -36,7 +36,8 @@ $git = Find-Git
 $pinned = Get-PinnedMeshCore
 $meshcore = Resolve-MeshCorePath $MeshCorePath
 $patch = Join-Path $ModuleMeshCoreDir "hooks.patch"
-$hookedFiles = @("examples/companion_radio/MyMesh.cpp", "examples/companion_radio/MyMesh.h")
+$hookedFiles = @("examples/companion_radio/MyMesh.cpp", "examples/companion_radio/MyMesh.h",
+                 "examples/companion_radio/DataStore.cpp")
 $variantName = "heltec_v4_detector"
 
 # --- 1. MeshCore, in the pinned version ---------------------------------------------
@@ -86,6 +87,12 @@ if (Test-Succeeds { & $git -C $meshcore apply --check $patch }) {
     Write-Host "Patch applied: $($hookedFiles -join ', ')"
 } elseif (Test-Succeeds { & $git -C $meshcore apply --reverse --check $patch }) {
     Write-Host "Patch already applied"
+} elseif ((Test-Succeeds { & $git -C $meshcore checkout -- $hookedFiles }) -and
+          (Test-Succeeds { & $git -C $meshcore apply --check $patch })) {
+    # The patch of an earlier version of this project was in place: those files are only ever
+    # changed by this script, so they were put back as MeshCore has them and are patched anew.
+    Invoke-Checked "git apply" { & $git -C $meshcore apply $patch }
+    Write-Host "Patch renewed: $($hookedFiles -join ', ')"
 } else {
     throw ("firmware\meshcore\hooks.patch does not fit this MeshCore. The files it changes were edited, " +
            "or the patch belongs to another MeshCore version.")

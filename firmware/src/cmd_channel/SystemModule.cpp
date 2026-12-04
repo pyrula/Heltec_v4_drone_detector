@@ -6,7 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ModuleVersion.h"
 #include "MyMesh.h"   // the_mesh, board, radio_driver, FIRMWARE_VERSION
+#include "TwinFileHooks.h"
 
 #ifdef ESP32
   #include <esp_rom_sys.h>   // the chip's own, more detailed reset cause
@@ -113,6 +115,47 @@ void SystemModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     if (unusual) {
       channel.alert("Module restarted: %s", reason);
     }
+    // A restart in the middle of a save of the contacts or channels: nothing is lost, but the
+    // changes of that one save are, and it tells that restarts do hit saves.
+    for (int i = 0; i < twinFileCount(); i++) {
+      TwinFileReport report;
+      if (twinFileReport(i, report) && report.interrupted) {
+        channel.alert("Stored %s: a restart cut the last save short. The copy from before that save is in use.",
+                      report.name);
+        twinFileInterruptionTold(i);
+      }
+    }
+  }
+}
+
+// "saves: contacts 3 (copy b, 2.4 s), channels 0 (copy a)": the saves since the start, which of
+// the two copies of each file is the current one, and how long the last save took.
+void SystemModule::savesLine(cmdch::Reply& reply) {
+  char line[120];
+  size_t used = 0;
+  for (int i = 0; i < twinFileCount(); i++) {
+    TwinFileReport report;
+    if (!twinFileReport(i, report) || used >= sizeof(line)) {
+      continue;
+    }
+    char details[48];
+    size_t details_used = (size_t)snprintf(details, sizeof(details), "copy %c", report.copy == 0 ? 'a' : 'b');
+    if (report.saves + report.failed_saves > 0 && details_used < sizeof(details)) {
+      details_used += (size_t)snprintf(details + details_used, sizeof(details) - details_used, ", %.1f s",
+                                       report.last_save_millis / 1000.0f);
+    }
+    if (report.failed_saves > 0 && details_used < sizeof(details)) {
+      details_used += (size_t)snprintf(details + details_used, sizeof(details) - details_used, ", %u failed",
+                                       (unsigned)report.failed_saves);
+    }
+    if (report.unprotected && details_used < sizeof(details)) {
+      snprintf(details + details_used, sizeof(details) - details_used, ", unprotected");
+    }
+    used += (size_t)snprintf(line + used, sizeof(line) - used, "%s%s %u (%s)", used == 0 ? "saves: " : ", ",
+                             report.name, (unsigned)report.saves, details);
+  }
+  if (used > 0) {
+    reply.line(line);
   }
 }
 
@@ -122,7 +165,7 @@ void SystemModule::status(cmdch::Reply& reply) {
   uint32_t hours = (uptime_secs / 3600) % 24;
   uint32_t minutes = (uptime_secs / 60) % 60;
 
-  reply.printf("%s (%s)", FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
+  reply.printf("module %s | MeshCore %s (%s)", MODULE_VERSION, FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
   reply.printf("up %ud %02u:%02u, bat %.2f V", (unsigned)days, (unsigned)hours, (unsigned)minutes,
                board.getBattMilliVolts() / 1000.0f);
   bool unusual;
@@ -133,6 +176,7 @@ void SystemModule::status(cmdch::Reply& reply) {
                (unsigned)radio_driver.getPacketsRecvErrors(), (unsigned)radio_driver.getPacketsSent(),
                (unsigned)(the_mesh.getTotalAirTime() / 1000));
   reply.printf("contacts %d, unread queue %d", the_mesh.getNumContacts(), the_mesh.getOfflineQueueLen());
+  savesLine(reply);
 #ifdef ESP32
   // 'stack min': the least the main task has ever had left of its stack, in bytes. Commands run in
   // that task, so the figure covers every command used since the start.

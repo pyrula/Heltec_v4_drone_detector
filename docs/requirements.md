@@ -26,6 +26,7 @@ A requirement enters the project only when it meets at least one of these condit
 | Part | Scope | State |
 |---|---|---|
 | Command channel | the `NodeCmd` channel in the MeshCore app: commands, answers, alerts | Done |
+| Stored data | contacts and channels survive a restart in the middle of a save | Done |
 | Drone detection | Remote ID over WiFi and Bluetooth, WiFi networks typical of drones | Done; the range measurement in the field waits for battery power |
 | WiFi attack detection | deauthentication flood, flood of fake networks, karma, impersonating a network | In progress: deauthentication flood, flood of fake networks and karma are done |
 | Battery power | a day of work in the field, protection of the battery | Planned |
@@ -48,6 +49,27 @@ needs no changes.
 | K-06 | Commands are accepted only from the owner's connected app, never from the radio | Done |
 | K-07 | Commands: `help`, `ping`, `status`, `testalert [s]` | Done |
 | K-08 | New functions come as separate modules, without reworking MeshCore files | Done |
+| K-09 | `status` shows the version of the module next to the version of MeshCore | Done |
+
+### Stored data
+
+MeshCore saves its contact list by emptying the file and writing it anew, contact by contact; with
+a few hundred contacts that takes seconds, and it happens every time a known contact is heard. A
+restart at that moment (power cut, firmware upload, reset button) leaves only the first part of the
+list. Seen during development: 350 contacts before a series of firmware uploads, about 160 after.
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| D-01 | A restart at any moment of a save of the contacts or of the channels loses nothing that was stored before that save | M | Done | Each file is kept in two copies written in turn; a note outside the file system says which copy is complete and current. Trial: 8 resets spread over a save of 181 contacts, from 0.1 s after its start to just before its end – no contact lost |
+| D-02 | The files keep MeshCore's format and the first copy keeps MeshCore's file name, so firmware without the module still reads them; what such firmware wrote in the meantime is noticed and used | M | Done | Returning from other firmware was checked in the PC tests only |
+| D-03 | After a restart that cut a save short the module says so once, as an alert | S | Done | `Stored contacts: a restart cut the last save short. The copy from before that save is in use.` |
+| D-04 | `status` shows the saves since the start, which copy is current and how long the last save took | S | Done | `saves: contacts 3 (copy b, 3.9 s), channels 0 (copy a)` |
+| D-05 | A save does not take noticeably longer than before | S | Done | 3.1–4.7 s with 181 contacts (2.5–4.6 s with 186 before the change); the first save after the update creates the second file and took 5.1 s |
+
+Limits: the changes of the save that was cut short are lost (the list from before it is used). A
+full flash image wipes the note about the current copy; MeshCore's own file is then read, which may
+be one save behind. A write error that MeshCore itself does not notice is not noticed here either.
+MeshCore's settings file (`/prefs.json`) is small and rarely written, and is not kept twice.
 
 ## 2. Drone detection
 
@@ -224,7 +246,7 @@ module the alert gives only the coordinates of the drone and the pilot.
 | N-04 | With detection off, the WiFi radio is off and the module behaves like the ordinary firmware | M | Done | |
 | N-06 | The Remote ID decoder does not depend on the hardware and has PC tests on reference frames | M | Done | |
 | N-07 | `det selftest` passes reference frames through the whole path, from the decoder to the alert, without using the radio | S | Done | |
-| N-08 | The module is in separate files, and the changes in MeshCore files are short hooks under `#ifdef` | M | Done | 23 lines in two files |
+| N-08 | The module is in separate files, and the changes in MeshCore files are short hooks under `#ifdef` | M | Done | 34 lines in three files |
 | N-09 | Reception is checked over the air with a test transmitter | M | Done | WiFi Beacon, NAN, Bluetooth 4 and a drone's network; without a real drone |
 
 ### Known limitations
@@ -396,7 +418,8 @@ estimate from the data sheet is about 130 mA with detection on.
 | Z-11 | The device can be switched off so that it does not drain the battery in storage | S | Planned |
 | Z-12 | A loss and return of power lose no data: the log, the settings and the ignore list remain | M | Planned |
 
-Z-12 is already met for the drone detection data (checked by disconnecting the power).
+Z-12 is already met for the drone detection data (checked by disconnecting the power) and for the
+contacts and channels (D-01, checked with resets over USB).
 
 ## 5. Test tools
 

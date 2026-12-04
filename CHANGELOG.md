@@ -5,6 +5,30 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [0.2.0] - 2026-12-04
+
+### Added
+
+- The contacts and the channels survive a restart in the middle of a save. MeshCore rewrites these
+  files in place, which takes seconds with a few hundred contacts; a power cut or a firmware upload
+  at that moment used to shorten the contact list. Each file is now kept in two copies written in
+  turn, in MeshCore's own format. After a restart that cut a save short the module says so once.
+- `status` shows the version of the module next to the version of MeshCore, and a `saves:` line:
+  saves since the start, the current copy of each file, how long the last save took.
+- Tools: `save_interrupt_test.py` (resets the module in the middle of a save and counts the
+  contacts), `channel_save_check.py`.
+
+### Changed
+
+- The patch to MeshCore now also touches `examples/companion_radio/DataStore.cpp` (34 lines in three
+  files). `scripts\setup.cmd` applies it as before.
+- The first line of `status` reads `module 0.2.0 | MeshCore v1.19.0 (3 Dec 2026)`.
+
+### Upgrading
+
+The flash that brings in this version over 0.1.0 is itself still unprotected. A full image (`-Full`)
+wipes the note that says which copy is current; MeshCore's own file is then read.
+
 ## [0.1.0] - 2026-12-04
 
 The first numbered version. Built with MeshCore `companion-v1.19.0` for the Heltec V4.
@@ -28,4 +52,5 @@ The first numbered version. Built with MeshCore `companion-v1.19.0` for the Helt
 - The public documentation is in English; `docs/wymagania.md` became `docs/requirements.md` and
   `docs/integracja_meshcore.md` became `docs/meshcore_integration.md`.
 
+[0.2.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.2.0
 [0.1.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.1.0

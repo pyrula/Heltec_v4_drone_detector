@@ -1,5 +1,73 @@
+diff --git a/examples/companion_radio/DataStore.cpp b/examples/companion_radio/DataStore.cpp
+index 06c56a7..5701e92 100644
+--- a/examples/companion_radio/DataStore.cpp
++++ b/examples/companion_radio/DataStore.cpp
+@@ -1,6 +1,14 @@
+ #include <Arduino.h>
+ #include "DataStore.h"
+ 
++#ifdef WITH_CMD_CHANNEL
++  #include "TwinFileHooks.h"   // contacts and channels are kept in two copies, written in turn
++#else
++  #define twinFileToRead(path)             (path)
++  #define twinFileToWrite(path)            (path)
++  #define twinFileWritten(path, complete)
++#endif
++
+ #if defined(EXTRAFS) || defined(QSPIFLASH)
+   #define MAX_BLOBRECS 100
+ #else
+@@ -257,7 +265,7 @@ bool DataStore::savePrefs(NodePrefs& _prefs) {
+ }
+ 
+ void DataStore::loadContacts(DataStoreHost* host) {
+-File file = openRead(_getContactsChannelsFS(), "/contacts3");
++File file = openRead(_getContactsChannelsFS(), twinFileToRead("/contacts3"));
+     if (file) {
+       bool full = false;
+       while (!full) {
+@@ -288,7 +296,7 @@ File file = openRead(_getContactsChannelsFS(), "/contacts3");
+ }
+ 
+ void DataStore::saveContacts(DataStoreHost* host, bool (*filter)(const ContactInfo& c)) {
+-  File file = openWrite(_getContactsChannelsFS(), "/contacts3");
++  File file = openWrite(_getContactsChannelsFS(), twinFileToWrite("/contacts3"));
+   if (file) {
+     uint32_t idx = 0;
+     ContactInfo c;
+@@ -317,11 +325,12 @@ void DataStore::saveContacts(DataStoreHost* host, bool (*filter)(const ContactIn
+       idx++;  // advance to next contact
+     }
+     file.close();
++    twinFileWritten("/contacts3", !host->getContactForSave(idx, c));   // complete: no contact left
+   }
+ }
+ 
+ void DataStore::loadChannels(DataStoreHost* host) {
+-    File file = openRead(_getContactsChannelsFS(), "/channels2");
++    File file = openRead(_getContactsChannelsFS(), twinFileToRead("/channels2"));
+     if (file) {
+       bool full = false;
+       uint8_t channel_idx = 0;
+@@ -346,7 +355,7 @@ void DataStore::loadChannels(DataStoreHost* host) {
+ }
+ 
+ void DataStore::saveChannels(DataStoreHost* host) {
+-  File file = openWrite(_getContactsChannelsFS(), "/channels2");
++  File file = openWrite(_getContactsChannelsFS(), twinFileToWrite("/channels2"));
+   if (file) {
+     uint8_t channel_idx = 0;
+     ChannelDetails ch;
+@@ -362,6 +371,7 @@ void DataStore::saveChannels(DataStoreHost* host) {
+       channel_idx++;
+     }
+     file.close();
++    twinFileWritten("/channels2", !host->getChannelForSave(channel_idx, ch));
+   }
+ }
+ 
 diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
-index 2ca0c97c..7bba5995 100644
+index 2ca0c97..7bba599 100644
 --- a/examples/companion_radio/MyMesh.cpp
 +++ b/examples/companion_radio/MyMesh.cpp
 @@ -990,6 +990,9 @@ void MyMesh::begin() {
@@ -34,7 +102,7 @@ index 2ca0c97c..7bba5995 100644
    // is there are pending dirty contacts write needed?
    if (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) {
 diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
-index 28694b8c..f4f16e9f 100644
+index 28694b8..f4f16e9 100644
 --- a/examples/companion_radio/MyMesh.h
 +++ b/examples/companion_radio/MyMesh.h
 @@ -191,6 +191,19 @@ public:

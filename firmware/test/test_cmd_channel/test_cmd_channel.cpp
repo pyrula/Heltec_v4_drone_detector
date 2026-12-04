@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <fstream>
 #include <string>
 #include <vector>
 
 #include "../../src/cmd_channel/CommandChannel.h"
+#include "../../src/cmd_channel/ModuleVersion.h"
 
 using cmdch::CommandChannel;
 using cmdch::Module;
@@ -323,4 +325,17 @@ TEST(CmdReply, MessageLimitIsClampedToBufferSize) {
     joined += message.text;
   }
   EXPECT_EQ(joined, text);
+}
+
+// The firmware shows MODULE_VERSION; the project's version is the VERSION file at its top.
+// (The tests run from the project folder.)
+TEST(ModuleVersion, IsTheOneInTheVersionFile) {
+  std::ifstream version_file("VERSION");
+  ASSERT_TRUE(version_file.is_open());
+  std::string version;
+  std::getline(version_file, version);
+  while (!version.empty() && (version.back() == '\r' || version.back() == ' ')) {
+    version.pop_back();
+  }
+  EXPECT_EQ(version, MODULE_VERSION);
 }

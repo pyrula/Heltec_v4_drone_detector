@@ -17,6 +17,8 @@ Python has it:
 |---|---|
 | `run_commands.py`, `send_command.py` | sending commands to the `NodeCmd` channel and printing the answers and alerts |
 | `reboot_check.py` | commands, a restart of the module, a wait, commands – checking what survived the restart |
+| `save_interrupt_test.py` | resets the module in the middle of a save of its contacts, at chosen moments, and checks that no contact is lost (adds and removes one test contact) |
+| `channel_save_check.py` | makes the module save its channels into both copies of the file, restarts it and compares the channels |
 | `alert_watch.py` | commands, then listening to everything the module sends |
 | `cmd_channel_usb_test.py`, `detector_usb_test.py` | hardware tests of the command channel and of the scanning engine |
 | `alert_latency.py`, `detect_latency.py`, `latency_watch.py`, `response_times.py`, `time_commands.py` | timing measurements: from transmission to alert, answer time, pauses of the main loop |

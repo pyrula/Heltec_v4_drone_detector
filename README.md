@@ -9,7 +9,9 @@ addition:
 - it **detects drones**: Remote ID broadcast over WiFi and Bluetooth, and WiFi networks that look
   like a drone;
 - it **detects WiFi attacks**: a flood of frames disconnecting devices, a flood of fake networks,
-  a transmitter answering to every network name (karma).
+  a transmitter answering to every network name (karma);
+- it **keeps the contacts and channels safe**: a restart in the middle of a save (power cut,
+  firmware upload) no longer shortens the contact list.
 
 The module only listens – it transmits nothing over WiFi or Bluetooth.
 
@@ -23,7 +25,7 @@ This project does **not** contain MeshCore code. The firmware is made of two par
 | The detector module | this project, the `firmware\` folder |
 
 The MeshCore version is pinned in `firmware\meshcore\VERSION`. The two parts meet in a small patch
-(23 lines in two MeshCore files) and one build configuration file. Details and the manual way:
+(34 lines in three MeshCore files) and one build configuration file. Details and the manual way:
 [docs/meshcore_integration.md](docs/meshcore_integration.md).
 
 ## Quick start (Windows)
@@ -39,8 +41,7 @@ scripts\flash.cmd -Port COM3
 - `build` fetches MeshCore (the first time), joins the module with it and builds the firmware. The
   result goes into the `build\` folder.
 - `flash` writes the Bluetooth version to a module connected over USB. The module's settings,
-  contacts and channels stay (one exception observed so far is described in the integration guide,
-  chapter 5).
+  contacts and channels stay.
 
 | Script | What it does |
 |---|---|
@@ -74,7 +75,7 @@ start).
 | Command | What it does |
 |---|---|
 | `help` | list of commands |
-| `ping`, `status` | check of the channel; battery, radio, counters, memory |
+| `ping`, `status` | check of the channel; versions of the module and of MeshCore, battery, radio, counters, saves, memory |
 | `testalert [s]` | a trial alert after the given time |
 | `det`, `det on\|off` | state of drone detection; switching it on and off |
 | `det list [n]`, `det log [all\|clear]` | drones heard now; earlier detections |
