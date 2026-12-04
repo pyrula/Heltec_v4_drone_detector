@@ -1,0 +1,15 @@
+# The module's sources that do not depend on the hardware or on MeshCore, relative to
+# firmware/src. The unit tests and the analysis scripts on a PC compile exactly these.
+# (Not listed: Esp32Scanner, DetectorSetup, MyMeshCmdChannel, SystemModule - the glue to
+# the ESP32 and to MeshCore, which only the firmware build compiles.)
+cmd_channel/CommandChannel.cpp
+detector/DetectorModule.cpp
+detector/Tracker.cpp
+detector/DronePatterns.cpp
+detector/RemoteId.cpp
+detector/SealedRecord.cpp
+detector/SealedStore.cpp
+guard/GuardFrames.cpp
+guard/GuardModule.cpp
+guard/GuardNetworks.cpp
+guard/GuardStore.cpp

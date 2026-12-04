@@ -1,0 +1,10 @@
+* text=auto
+
+# Scripts for bash and patches must keep Unix line ends on every machine
+*.sh text eol=lf
+*.patch text eol=lf
+firmware/host_sources.txt text eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+
+*.bin binary

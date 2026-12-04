@@ -1,0 +1,25 @@
+# Dependencies fetched by the scripts: MeshCore, googletest, opendroneid-core-c
+/meshcore/
+/third_party/
+
+# Build results
+/build/
+.pio/
+
+# Local working files: notes, drafts, reference material. Not for publication.
+/robocze/
+
+# Python
+__pycache__/
+.venv/
+
+# Output of the test tools
+/tools/logs/
+/tools/*.json
+/tools/.*.json
+
+# A KiCad project that only serves as the local workspace
+/heltec_detector.kicad_*
+*.lck
+*-backups/
+fp-info-cache

@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../MyMesh.h"   // the_mesh, board, radio_driver, FIRMWARE_VERSION
+#include "MyMesh.h"   // the_mesh, board, radio_driver, FIRMWARE_VERSION
 
 #ifdef ESP32
   #include <esp_rom_sys.h>   // the chip's own, more detailed reset cause

@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-#include "../../examples/companion_radio/cmd_channel/CommandChannel.h"
+#include "../../src/cmd_channel/CommandChannel.h"
 
 using cmdch::CommandChannel;
 using cmdch::Module;

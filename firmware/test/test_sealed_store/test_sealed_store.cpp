@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include "../../examples/companion_radio/detector/SealedStore.h"
+#include "../../src/detector/SealedStore.h"
 
 using det::SealedStore;
 

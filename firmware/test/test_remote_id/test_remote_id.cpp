@@ -4,7 +4,7 @@
 #include <random>
 #include <vector>
 
-#include "../../examples/companion_radio/detector/RemoteId.h"
+#include "../../src/detector/RemoteId.h"
 #include "rid_test_vectors.h"   // frames built by the reference implementation
 
 using namespace rid_vectors;

@@ -12,7 +12,7 @@
 //                  over several "restarts" that share the same stored files
 //
 // As a unit test it does a short run with a fixed seed. For long runs build it with
-// -DDETECTOR_FUZZ_STANDALONE (see research/analysis/fuzz/run_fuzz.sh):
+// -DDETECTOR_FUZZ_STANDALONE (see tools/analysis/fuzz/run_fuzz.sh):
 //   fuzz [seed] [iterations per part]
 
 #include <stdint.h>
@@ -26,16 +26,16 @@
 #include <string>
 #include <vector>
 
-#include "../../examples/companion_radio/cmd_channel/CommandChannel.h"
-#include "../../examples/companion_radio/detector/DetectorModule.h"
-#include "../../examples/companion_radio/detector/DronePatterns.h"
-#include "../../examples/companion_radio/detector/RemoteId.h"
-#include "../../examples/companion_radio/detector/RemoteIdSamples.h"
-#include "../../examples/companion_radio/detector/SealedStore.h"
-#include "../../examples/companion_radio/detector/Tracker.h"
-#include "../../examples/companion_radio/guard/GuardFrames.h"
-#include "../../examples/companion_radio/guard/GuardModule.h"
-#include "../../examples/companion_radio/guard/GuardStore.h"
+#include "../../src/cmd_channel/CommandChannel.h"
+#include "../../src/detector/DetectorModule.h"
+#include "../../src/detector/DronePatterns.h"
+#include "../../src/detector/RemoteId.h"
+#include "../../src/detector/RemoteIdSamples.h"
+#include "../../src/detector/SealedStore.h"
+#include "../../src/detector/Tracker.h"
+#include "../../src/guard/GuardFrames.h"
+#include "../../src/guard/GuardModule.h"
+#include "../../src/guard/GuardStore.h"
 #include "../test_remote_id/rid_test_vectors.h"
 
 namespace {

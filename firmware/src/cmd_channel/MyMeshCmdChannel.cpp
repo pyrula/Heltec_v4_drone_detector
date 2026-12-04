@@ -8,7 +8,7 @@
 // the same message queue that holds received channel messages, so the app shows them as
 // messages from CMD_CHANNEL_SENDER, also after it was disconnected for a while.
 
-#include "../MyMesh.h"
+#include "MyMesh.h"
 
 #include <string.h>
 

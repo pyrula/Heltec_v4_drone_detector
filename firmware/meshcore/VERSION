@@ -1,1 +1,5 @@
-companion-v1.19.0
+# The MeshCore release this module is built against, and the commit that tag points to.
+# scripts/setup.ps1 fetches exactly this; firmware/meshcore/hooks.patch is made for it.
+repository = https://github.com/meshcore-dev/MeshCore.git
+tag = companion-v1.19.0
+commit = a2921870ce519bc05db29e1a8aa6d717ba19624c

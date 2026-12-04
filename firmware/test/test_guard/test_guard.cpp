@@ -5,11 +5,11 @@
 #include <string>
 #include <vector>
 
-#include "../../examples/companion_radio/cmd_channel/CommandChannel.h"
-#include "../../examples/companion_radio/detector/RadioShare.h"
-#include "../../examples/companion_radio/guard/GuardFrames.h"
-#include "../../examples/companion_radio/guard/GuardModule.h"
-#include "../../examples/companion_radio/guard/GuardStore.h"
+#include "../../src/cmd_channel/CommandChannel.h"
+#include "../../src/detector/RadioShare.h"
+#include "../../src/guard/GuardFrames.h"
+#include "../../src/guard/GuardModule.h"
+#include "../../src/guard/GuardStore.h"
 
 #include <map>
 

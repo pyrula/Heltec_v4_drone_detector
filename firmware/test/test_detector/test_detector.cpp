@@ -5,8 +5,8 @@
 #include <string>
 #include <vector>
 
-#include "../../examples/companion_radio/cmd_channel/CommandChannel.h"
-#include "../../examples/companion_radio/detector/DetectorModule.h"
+#include "../../src/cmd_channel/CommandChannel.h"
+#include "../../src/detector/DetectorModule.h"
 #include "../test_remote_id/rid_test_vectors.h"
 
 using cmdch::CommandChannel;
