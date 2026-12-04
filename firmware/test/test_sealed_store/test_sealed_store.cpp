@@ -224,6 +224,60 @@ TEST(SealedStoreRecord, EveryDamagedBitAndEveryCutIsNoticed) {
   EXPECT_FALSE(det::storeRecordValid(longer.data(), longer.size(), sequence));
 }
 
+TEST(SealedRecord, ContentCanGrowInALaterVersionWithoutLosingWhatIsStored) {
+  FakeFiles files;
+  {
+    uint8_t work[2 * (det::SEALED_HEADER_SIZE + 10)];
+    det::SealedRecord record(files, "/x.a", "/x.b", work, sizeof(work), 10);
+    ASSERT_EQ(record.load(), det::SEALED_NOTHING);
+    memcpy(record.content(), "ABCDEFGHIJ", 10);
+    ASSERT_TRUE(record.commit());
+  }
+  // later firmware keeps 30 bytes in the same record
+  uint8_t work[2 * (det::SEALED_HEADER_SIZE + 30)];
+  det::SealedRecord record(files, "/x.a", "/x.b", work, sizeof(work), 30);
+  ASSERT_EQ(record.load(), det::SEALED_LOADED);
+  EXPECT_EQ(memcmp(record.content(), "ABCDEFGHIJ", 10), 0);
+  for (int i = 10; i < 30; i++) {
+    EXPECT_EQ(record.content()[i], 0) << "byte " << i;
+  }
+  record.content()[29] = 'Z';
+  ASSERT_TRUE(record.commit());
+
+  uint8_t work_again[2 * (det::SEALED_HEADER_SIZE + 30)];
+  det::SealedRecord again(files, "/x.a", "/x.b", work_again, sizeof(work_again), 30);
+  ASSERT_EQ(again.load(), det::SEALED_LOADED);
+  EXPECT_EQ(memcmp(again.content(), "ABCDEFGHIJ", 10), 0);
+  EXPECT_EQ(again.content()[29], 'Z');
+}
+
+TEST(SealedRecord, SaysWhetherThereWasNothingOrDamage) {
+  FakeFiles files;
+  uint8_t work[2 * (det::SEALED_HEADER_SIZE + 10)];
+  {
+    det::SealedRecord record(files, "/x.a", "/x.b", work, sizeof(work), 10);
+    EXPECT_EQ(record.load(), det::SEALED_NOTHING);
+    EXPECT_EQ(record.load(), det::SEALED_NOTHING);   // asked again: the same answer
+    ASSERT_TRUE(record.commit());
+  }
+  files.files["/x.a"][det::SEALED_HEADER_SIZE] ^= 0x04;
+  det::SealedRecord record(files, "/x.a", "/x.b", work, sizeof(work), 10);
+  EXPECT_EQ(record.load(), det::SEALED_DAMAGED);
+  for (int i = 0; i < 10; i++) {
+    EXPECT_EQ(record.content()[i], 0);
+  }
+}
+
+TEST(SealedRecord, WithoutEnoughMemoryItIsUnusable) {
+  FakeFiles files;
+  uint8_t work[8];
+  det::SealedRecord record(files, "/x.a", "/x.b", work, sizeof(work), 10);
+  EXPECT_FALSE(record.usable());
+  EXPECT_EQ(record.content(), nullptr);
+  EXPECT_FALSE(record.commit());
+  EXPECT_TRUE(files.files.empty());
+}
+
 /* ---------------------------------- normal operation ---------------------------------- */
 
 TEST(SealedStore, NothingStoredLoadsNothing) {

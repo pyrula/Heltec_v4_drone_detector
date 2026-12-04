@@ -160,16 +160,25 @@ void describeAttackOver(const Incident& incident, bool many_networks, char* dest
 
 /* ----------------------------------- GuardModule ----------------------------------- */
 
-GuardModule::GuardModule(det::ScanBackend& backend)
-    : _backend(backend), _running(false), _now(0), _started_at(0), _taken_at(0), _frames_total(0),
+static const char STORAGE_DAMAGED_NOTE[] = "storage: a damaged file was ignored";
+
+GuardModule::GuardModule(det::ScanBackend& backend, GuardStore& store)
+    : _backend(backend), _store(store), _running(false), _first_loop_done(false), _autostart_pending(false),
+      _autostart_at(0), _now(0), _started_at(0), _taken_at(0), _frames_total(0),
       _to_everyone_total(0), _repeats_total(0), _alerts_sent(0), _budget(&_own_budget) {
   memset(_incidents, 0, sizeof(_incidents));
   memset(&_many, 0, sizeof(_many));
 }
 
+void GuardModule::begin() {
+  _store.load(_settings);   // defaults stay when nothing valid is stored
+  _autostart_pending = _settings.autostart;
+}
+
 void GuardModule::help(cmdch::Reply& reply) {
   reply.line("guard - WiFi attack watch; guard on|off");
   reply.line("guard list - attacks going on now");
+  reply.line("guard autostart on|off");
 }
 
 bool GuardModule::start() {
@@ -207,16 +216,23 @@ int GuardModule::attacksNow() const {
 }
 
 void GuardModule::showStatus(cmdch::Reply& reply) {
+  const char* autostart = _settings.autostart ? "on" : "off";
   if (!_running) {
-    reply.line("guard OFF");
+    reply.printf("guard OFF, autostart %s", autostart);
+    if (_store.damagedDataFound()) {
+      reply.line(STORAGE_DAMAGED_NOTE);
+    }
     return;
   }
   char running_for[16];
   det::formatDuration((_now - _started_at) / 1000, running_for, sizeof(running_for));
-  reply.printf("guard ON, running %s", running_for);
+  reply.printf("guard ON, autostart %s, running %s", autostart, running_for);
   reply.printf("disconnect frames: %u (%u to all devices), repeats: %u", (unsigned)_frames_total,
                (unsigned)_to_everyone_total, (unsigned)_repeats_total);
   reply.printf("attacks now: %d | alerts: %u", attacksNow(), (unsigned)_alerts_sent);
+  if (_store.damagedDataFound()) {
+    reply.line(STORAGE_DAMAGED_NOTE);
+  }
 }
 
 void GuardModule::showList(cmdch::Reply& reply) {
@@ -238,22 +254,36 @@ void GuardModule::showList(cmdch::Reply& reply) {
   }
 }
 
+// Copies the next word of 'text' in lower case and returns what follows it.
+static const char* nextWord(const char* text, char* dest, size_t dest_size) {
+  while (*text == ' ' || *text == '\t') {
+    text++;
+  }
+  size_t len = 0;
+  while (*text != 0 && *text != ' ' && *text != '\t') {
+    if (len < dest_size - 1) {
+      dest[len++] = *text >= 'A' && *text <= 'Z' ? (char)(*text + ('a' - 'A')) : *text;
+    }
+    text++;
+  }
+  dest[len] = 0;
+  return text;
+}
+
 bool GuardModule::handleCommand(const char* command, const char* args, cmdch::Reply& reply) {
   if (strcmp(command, "guard") != 0) {
     return false;
   }
-  // the first word of the arguments, lower case
+  // the first two words of the arguments, lower case
   char sub[16];
-  size_t len = 0;
-  while (args[len] != 0 && args[len] != ' ' && args[len] != '\t' && len < sizeof(sub) - 1) {
-    char c = args[len];
-    sub[len++] = c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
-  }
-  sub[len] = 0;
+  char value[16];
+  const char* rest = nextWord(args, sub, sizeof(sub));
+  nextWord(rest, value, sizeof(value));
 
   if (sub[0] == 0) {
     showStatus(reply);
   } else if (strcmp(sub, "on") == 0) {
+    _autostart_pending = false;
     if (_running) {
       reply.line("Guard is already ON");
     } else if (start()) {
@@ -262,6 +292,7 @@ bool GuardModule::handleCommand(const char* command, const char* args, cmdch::Re
       reply.printf("Guard NOT started: wifi unavailable (%s)", _backend.wifiError());
     }
   } else if (strcmp(sub, "off") == 0) {
+    _autostart_pending = false;
     if (_running) {
       stop();
       reply.line("Guard OFF");
@@ -270,8 +301,17 @@ bool GuardModule::handleCommand(const char* command, const char* args, cmdch::Re
     }
   } else if (strcmp(sub, "list") == 0) {
     showList(reply);
+  } else if (strcmp(sub, "autostart") == 0) {
+    bool on = strcmp(value, "on") == 0;
+    if (!on && strcmp(value, "off") != 0) {
+      reply.line("Usage: guard autostart on|off");
+    } else {
+      _settings.autostart = on;
+      reply.printf("Guard autostart %s%s", on ? "on" : "off",
+                   _store.save(_settings) ? "" : " (NOT saved: storage error)");
+    }
   } else {
-    reply.line("Usage: guard [on|off|list]");
+    reply.line("Usage: guard [on|off|list] | guard autostart on|off");
   }
   return true;
 }
@@ -456,6 +496,23 @@ void GuardModule::drive(Incident& incident, bool many_networks, cmdch::CommandCh
 
 void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
   _now = now_millis;
+
+  if (!_first_loop_done) {
+    _first_loop_done = true;
+    _autostart_at = now_millis + GUARD_AUTOSTART_DELAY_MILLIS;
+  }
+  // (int32_t) difference stays correct when millis() wraps around
+  if (_autostart_pending && (int32_t)(now_millis - _autostart_at) >= 0) {
+    _autostart_pending = false;
+    if (!_running) {
+      if (start()) {
+        channel.alert("Guard started after reboot");
+      } else {
+        channel.alert("Guard autostart FAILED: wifi unavailable (%s)", _backend.wifiError());
+      }
+    }
+  }
+
   if (!_running) {
     return;
   }

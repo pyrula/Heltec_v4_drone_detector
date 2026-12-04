@@ -4,12 +4,14 @@
 #include "../cmd_channel/CommandChannel.h"
 #include "../detector/ScanBackend.h"
 #include "GuardFrames.h"
+#include "GuardStore.h"
 
 // The "guard" commands of the command channel: watching for attacks on WiFi networks.
 //
-//   guard            state and counters
-//   guard on | off   start / stop watching (not kept across a reboot yet)
-//   guard list       the attacks going on now
+//   guard                    state and counters
+//   guard on | off           start / stop watching (not kept across a reboot)
+//   guard autostart on | off whether watching starts by itself after a reboot (stored)
+//   guard list               the attacks going on now
 //
 // Recognised so far: floods of frames that disconnect devices from a network
 // (deauthentication, disassociation), per network and spread over many networks.
@@ -25,6 +27,7 @@
 namespace guard {
 
 const uint32_t TAKE_INTERVAL_MILLIS = 200;        // how often the counts are fetched from the radio side
+const uint32_t GUARD_AUTOSTART_DELAY_MILLIS = 9000;   // after the rest of the firmware, and after the detector
 
 // Frames are counted over the last 5 to 10 seconds. The radio hops through 13 channels
 // and hears any one of them only part of the time (channel 6 a third, the others about
@@ -82,7 +85,9 @@ struct Incident {
 
 class GuardModule : public cmdch::Module {
 public:
-  explicit GuardModule(det::ScanBackend& backend);
+  GuardModule(det::ScanBackend& backend, GuardStore& store);
+
+  void begin();   // loads the settings; call once at boot
 
   // Makes this module count its alerts against a limit it shares with other modules.
   void shareAlertBudget(cmdch::AlertBudget& shared) { _budget = &shared; }
@@ -93,6 +98,7 @@ public:
   void loop(cmdch::CommandChannel& channel, uint32_t now_millis) override;
 
   bool isRunning() const { return _running; }
+  const GuardSettings& settings() const { return _settings; }
   int attacksNow() const;
   uint32_t alertsSent() const { return _alerts_sent; }
   uint32_t framesCounted() const { return _frames_total; }
@@ -111,7 +117,12 @@ private:
   bool allowAlert();
 
   det::ScanBackend& _backend;
+  GuardStore& _store;
+  GuardSettings _settings;
   bool _running;
+  bool _first_loop_done;
+  bool _autostart_pending;
+  uint32_t _autostart_at;
   uint32_t _now;          // time of the latest loop() pass
   uint32_t _started_at;
   uint32_t _taken_at;

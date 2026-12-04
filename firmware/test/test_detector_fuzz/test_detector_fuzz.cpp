@@ -35,6 +35,7 @@
 #include "../../examples/companion_radio/detector/Tracker.h"
 #include "../../examples/companion_radio/guard/GuardFrames.h"
 #include "../../examples/companion_radio/guard/GuardModule.h"
+#include "../../examples/companion_radio/guard/GuardStore.h"
 #include "../test_remote_id/rid_test_vectors.h"
 
 namespace {
@@ -576,6 +577,7 @@ static std::string makeCommand() {
     "det possible on", "det possible off", "det ignore", "det ignore 1", "det ignore 2", "det ignore clear",
     "det ch", "det selftest", "DET LIST", "/det", "!det list 1", "det  list   3 ", "det list -1",
     "guard", "guard on", "guard off", "guard list", "guard bogus", "GUARD LIST",
+    "guard autostart on", "guard autostart off", "guard autostart", "guard autostart x y z",
     "det list 99999999999999999999", "det update 99999999999999999999", "det ignore 0", "det bogus",
   };
   if (!chance(6)) {
@@ -625,7 +627,10 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
     det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
     det::SealedStore store(files, store_work, det::STORE_WORK_SIZE);
     det::DetectorModule detector(backend, store, tracker, position, clock);
-    guard::GuardModule guard_module(backend);
+    uint8_t guard_work[guard::GUARD_STORE_WORK_SIZE];
+    guard::SealedGuardStore guard_store(files, guard_work, sizeof(guard_work));
+    guard::GuardModule guard_module(backend, guard_store);
+    guard_module.begin();
     cmdch::AlertBudget budget;
     detector.shareAlertBudget(budget);
     guard_module.shareAlertBudget(budget);

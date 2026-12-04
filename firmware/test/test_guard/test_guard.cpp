@@ -8,6 +8,9 @@
 #include "../../examples/companion_radio/detector/RadioShare.h"
 #include "../../examples/companion_radio/guard/GuardFrames.h"
 #include "../../examples/companion_radio/guard/GuardModule.h"
+#include "../../examples/companion_radio/guard/GuardStore.h"
+
+#include <map>
 
 namespace {
 
@@ -147,14 +150,49 @@ public:
   }
 };
 
+// Settings storage that outlives a Rig, so a test can "restart" the module.
+class FakeGuardStore : public guard::GuardStore {
+public:
+  bool has_data = false;
+  bool can_save = true;
+  bool damaged = false;
+  int saves = 0;
+  guard::GuardSettings stored;
+
+  bool load(guard::GuardSettings& dest) override {
+    if (!has_data) {
+      return false;
+    }
+    dest = stored;
+    return true;
+  }
+  bool save(const guard::GuardSettings& src) override {
+    if (!can_save) {
+      return false;
+    }
+    stored = src;
+    has_data = true;
+    saves++;
+    return true;
+  }
+  bool damagedDataFound() const override { return damaged; }
+};
+
 struct Rig {
   CaptureSink sink;
   FakeRadio radio;
+  FakeGuardStore own_store;
+  FakeGuardStore& store;
   guard::GuardModule guard_module;
   cmdch::CommandChannel channel;
   uint32_t now;
 
-  explicit Rig(uint32_t boot_time = 1000) : guard_module(radio), channel(sink, 154), now(boot_time) {
+  explicit Rig(uint32_t boot_time = 1000) : Rig(own_store, boot_time) { }
+
+  // with storage shared between rigs: what one stored, the next one finds at its start
+  explicit Rig(FakeGuardStore& shared_store, uint32_t boot_time = 1000)
+      : store(shared_store), guard_module(radio, shared_store), channel(sink, 154), now(boot_time) {
+    guard_module.begin();
     channel.addModule(&guard_module);
     channel.loop(now);
   }
@@ -380,7 +418,7 @@ TEST(RadioShare, AStartThatFailsLeavesNoTrace) {
 
 TEST(Guard, IsOffUntilSwitchedOn) {
   Rig rig;
-  EXPECT_EQ(rig.run("guard"), "guard OFF");
+  EXPECT_EQ(rig.run("guard"), "guard OFF, autostart off");
   EXPECT_FALSE(rig.radio.wifi_on);
 
   EXPECT_EQ(rig.run("guard on"), "Guard ON: watching WiFi for attacks");
@@ -389,7 +427,7 @@ TEST(Guard, IsOffUntilSwitchedOn) {
   EXPECT_EQ(rig.run("guard on"), "Guard is already ON");
 
   rig.advance(65000);
-  EXPECT_EQ(rig.run("guard"), "guard ON, running 1m 05s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nattacks now: 0 | alerts: 0");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 1m 05s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nattacks now: 0 | alerts: 0");
 
   EXPECT_EQ(rig.run("Guard OFF"), "Guard OFF");
   EXPECT_FALSE(rig.radio.wifi_on);
@@ -401,12 +439,12 @@ TEST(Guard, SaysWhyItCannotStart) {
   Rig rig;
   rig.radio.wifi_can_start = false;
   EXPECT_EQ(rig.run("guard on"), "Guard NOT started: wifi unavailable (WiFi is used for the app connection)");
-  EXPECT_EQ(rig.run("guard"), "guard OFF");
+  EXPECT_EQ(rig.run("guard"), "guard OFF, autostart off");
 }
 
 TEST(Guard, UnknownSubcommandShowsUsageAndOtherCommandsAreNotTaken) {
   Rig rig;
-  EXPECT_EQ(rig.run("guard bogus"), "Usage: guard [on|off|list]");
+  EXPECT_EQ(rig.run("guard bogus"), "Usage: guard [on|off|list] | guard autostart on|off");
   EXPECT_EQ(rig.run("guardian"), "Unknown command 'guardian'. Send 'help'.");
   EXPECT_NE(rig.run("help").find("guard - WiFi attack watch; guard on|off"), std::string::npos);
 }
@@ -423,7 +461,7 @@ TEST(Guard, AFewDisconnectsAreNormalLife) {
   rig.radio.hear(HOME, 3);   // nine within ten seconds: one short of the limit
   rig.advance(60000);
   EXPECT_TRUE(rig.sink.alerts().empty());
-  EXPECT_EQ(rig.run("guard"), "guard ON, running 1m 08s\ndisconnect frames: 9 (0 to all devices), repeats: 0\nattacks now: 0 | alerts: 0");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 1m 08s\ndisconnect frames: 9 (0 to all devices), repeats: 0\nattacks now: 0 | alerts: 0");
   EXPECT_EQ(rig.run("guard list"), "No attacks now");
 }
 
@@ -438,7 +476,7 @@ TEST(Guard, AFloodOnOneNetworkRaisesAnAlert) {
 
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
   EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 11, 14 frames in 2 s, from the network, reason 7, rssi -48");
-  EXPECT_EQ(rig.run("guard"), "guard ON, running 2s\ndisconnect frames: 14 (0 to all devices), repeats: 0\nattacks now: 1 | alerts: 1");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 2s\ndisconnect frames: 14 (0 to all devices), repeats: 0\nattacks now: 1 | alerts: 1");
 }
 
 TEST(Guard, TheChannelReportedIsWhereTheFramesAreLoudest) {
@@ -844,6 +882,266 @@ TEST(Guard, FramesInTheNameOfDevicesOnlyAreSaid) {
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
   // no readable reason (encrypted frames): none is named
   EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 12 frames in 1 s, from devices, rssi -45");
+}
+
+/* ------------------------------------- autostart ------------------------------------- */
+
+TEST(GuardAutostart, IsOffByDefaultAndStoredWhenSet) {
+  FakeGuardStore store;
+  Rig rig(store);
+  EXPECT_EQ(rig.run("guard"), "guard OFF, autostart off");
+
+  EXPECT_EQ(rig.run("guard autostart on"), "Guard autostart on");
+  EXPECT_TRUE(store.stored.autostart);
+  EXPECT_EQ(store.saves, 1);
+  EXPECT_EQ(rig.run("guard"), "guard OFF, autostart on");   // the setting is for the next start, not for now
+  EXPECT_FALSE(rig.radio.wifi_on);
+
+  EXPECT_EQ(rig.run("GUARD AUTOSTART OFF"), "Guard autostart off");
+  EXPECT_FALSE(store.stored.autostart);
+  EXPECT_EQ(rig.run("guard autostart"), "Usage: guard autostart on|off");
+  EXPECT_EQ(rig.run("guard autostart maybe"), "Usage: guard autostart on|off");
+  EXPECT_EQ(store.saves, 2);
+}
+
+TEST(GuardAutostart, StartsByItselfAfterARestartAndSaysSo) {
+  FakeGuardStore store;
+  {
+    Rig rig(store);
+    rig.run("guard autostart on");
+  }
+  Rig rig(store);   // the restart
+  EXPECT_FALSE(rig.radio.wifi_on);   // not at once: the rest of the firmware starts first
+  rig.advance(guard::GUARD_AUTOSTART_DELAY_MILLIS - 200);
+  EXPECT_FALSE(rig.radio.wifi_on);
+  rig.advance(300);
+  EXPECT_TRUE(rig.radio.wifi_on);
+  EXPECT_TRUE(rig.radio.guard_listening);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "Guard started after reboot");
+  EXPECT_EQ(rig.run("guard").substr(0, 33), "guard ON, autostart on, running 0");
+
+  // and it works: an attack is reported
+  rig.radio.hear(HOME, 20);
+  rig.advance(300);
+  EXPECT_EQ(rig.sink.alerts().size(), 2u);
+}
+
+TEST(GuardAutostart, DoesNothingWhenOff) {
+  FakeGuardStore store;
+  Rig rig(store);
+  rig.advance(60000);
+  EXPECT_FALSE(rig.radio.wifi_on);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+}
+
+TEST(GuardAutostart, ACommandBeforeTheDelayDecides) {
+  FakeGuardStore store;
+  store.has_data = true;
+  store.stored.autostart = true;
+  {
+    Rig rig(store);
+    rig.advance(2000);
+    EXPECT_EQ(rig.run("guard off"), "Guard is already OFF");   // "do not start"
+    rig.advance(60000);
+    EXPECT_FALSE(rig.radio.wifi_on);
+    EXPECT_TRUE(rig.sink.alerts().empty());
+  }
+  {
+    Rig rig(store);
+    rig.advance(2000);
+    rig.run("guard on");   // started by hand: no "started after reboot" on top
+    rig.advance(60000);
+    EXPECT_TRUE(rig.radio.wifi_on);
+    EXPECT_EQ(rig.radio.wifi_starts, 1);
+    EXPECT_TRUE(rig.sink.alerts().empty());
+  }
+}
+
+TEST(GuardAutostart, AFailedStartIsReportedOnce) {
+  FakeGuardStore store;
+  store.has_data = true;
+  store.stored.autostart = true;
+  Rig rig(store);
+  rig.radio.wifi_can_start = false;
+  rig.advance(60000);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "Guard autostart FAILED: wifi unavailable (WiFi is used for the app connection)");
+  EXPECT_EQ(rig.run("guard"), "guard OFF, autostart on");
+}
+
+TEST(GuardAutostart, WorksAcrossTheWrapAroundOfTheMillisecondCounter) {
+  FakeGuardStore store;
+  store.has_data = true;
+  store.stored.autostart = true;
+  Rig rig(store, 0xFFFFFFFFu - 3000);
+  rig.advance(guard::GUARD_AUTOSTART_DELAY_MILLIS - 500);
+  EXPECT_FALSE(rig.radio.wifi_on);
+  rig.advance(1000);
+  EXPECT_TRUE(rig.radio.wifi_on);
+}
+
+TEST(GuardAutostart, StorageProblemsAreVisible) {
+  FakeGuardStore store;
+  Rig rig(store);
+  store.can_save = false;
+  EXPECT_EQ(rig.run("guard autostart on"), "Guard autostart on (NOT saved: storage error)");
+
+  store.damaged = true;
+  EXPECT_EQ(rig.run("guard"), "guard OFF, autostart on\nstorage: a damaged file was ignored");
+  rig.run("guard on");
+  EXPECT_NE(rig.run("guard").find("\nstorage: a damaged file was ignored"), std::string::npos);
+}
+
+/* ------------------------------- the guard's stored data ------------------------------- */
+
+namespace {
+
+// Files in memory; a write can be cut short, as by a power failure.
+class MemoryFiles : public det::BlobFiles {
+public:
+  std::map<std::string, Bytes> files;
+  int cut_write_after = -1;   // bytes of the next write that reach storage; -1 = all
+
+  size_t read(const char* path, uint8_t* dest, size_t max_len) override {
+    auto found = files.find(path);
+    if (found == files.end()) {
+      return 0;
+    }
+    size_t len = found->second.size() < max_len ? found->second.size() : max_len;
+    if (len > 0) {
+      memcpy(dest, found->second.data(), len);
+    }
+    return len;
+  }
+  bool write(const char* path, const uint8_t* src, size_t len) override {
+    if (cut_write_after >= 0) {
+      size_t kept = (size_t)cut_write_after < len ? (size_t)cut_write_after : len;
+      Bytes& file = files[path];
+      if (file.size() < kept) {
+        file.resize(kept);
+      }
+      if (kept > 0) {
+        memcpy(file.data(), src, kept);   // in place: the rest of the old file stays
+      }
+      cut_write_after = -1;
+      return false;
+    }
+    files[path] = Bytes(src, src + len);
+    return true;
+  }
+  bool remove(const char* path) override { return files.erase(path) > 0; }
+};
+
+struct StoreBoot {
+  uint8_t work[guard::GUARD_STORE_WORK_SIZE];
+  guard::SealedGuardStore store;
+
+  explicit StoreBoot(MemoryFiles& files) : store(files, work, sizeof(work)) { }
+};
+
+}  // namespace
+
+TEST(GuardStore, SettingsRoundTripAndDamagedDataIsRejected) {
+  guard::GuardSettings settings;
+  settings.autostart = true;
+  uint8_t blob[guard::GUARD_SETTINGS_BLOB_SIZE];
+  guard::encodeGuardSettings(settings, blob);
+
+  guard::GuardSettings decoded;
+  ASSERT_TRUE(guard::decodeGuardSettings(blob, sizeof(blob), decoded));
+  EXPECT_TRUE(decoded.autostart);
+
+  guard::GuardSettings untouched;
+  EXPECT_FALSE(guard::decodeGuardSettings(blob, sizeof(blob) - 1, untouched));
+  for (size_t i = 0; i < 4; i++) {   // magic, version, and flags this version does not know
+    uint8_t damaged[guard::GUARD_SETTINGS_BLOB_SIZE];
+    memcpy(damaged, blob, sizeof(blob));
+    damaged[i] ^= 0x80;
+    EXPECT_FALSE(guard::decodeGuardSettings(damaged, sizeof(damaged), untouched)) << "byte " << i;
+  }
+  EXPECT_FALSE(untouched.autostart);
+}
+
+TEST(GuardStore, KeepsTheSettingAcrossARestart) {
+  MemoryFiles files;
+  {
+    StoreBoot boot(files);
+    guard::GuardSettings settings;
+    EXPECT_FALSE(boot.store.load(settings));   // a first start: nothing stored, defaults
+    EXPECT_FALSE(settings.autostart);
+    settings.autostart = true;
+    ASSERT_TRUE(boot.store.save(settings));
+  }
+  StoreBoot boot(files);
+  guard::GuardSettings settings;
+  ASSERT_TRUE(boot.store.load(settings));
+  EXPECT_TRUE(settings.autostart);
+  EXPECT_FALSE(boot.store.damagedDataFound());
+  // its own two files, nothing of the detector's
+  ASSERT_EQ(files.files.size(), 2u);
+  EXPECT_EQ(files.files.count(guard::SealedGuardStore::SLOT_PATHS[0]), 1u);
+  EXPECT_EQ(files.files.count(guard::SealedGuardStore::SLOT_PATHS[1]), 1u);
+}
+
+TEST(GuardStore, APowerCutDuringASaveLeavesTheSettingBeforeOrAfter) {
+  size_t record_size = det::SEALED_HEADER_SIZE + guard::GUARD_CONTENT_SIZE;
+  for (int earlier_saves = 0; earlier_saves < 3; earlier_saves++) {
+    for (size_t cut = 0; cut <= record_size; cut++) {
+      MemoryFiles files;
+      {
+        StoreBoot boot(files);
+        guard::GuardSettings settings;
+        boot.store.load(settings);
+        for (int i = 0; i < earlier_saves; i++) {
+          settings.autostart = false;
+          ASSERT_TRUE(boot.store.save(settings));
+        }
+        settings.autostart = true;
+        files.cut_write_after = (int)cut;
+        EXPECT_FALSE(boot.store.save(settings));
+      }
+      StoreBoot boot(files);
+      guard::GuardSettings settings;
+      bool found = boot.store.load(settings);
+      std::string where = std::to_string(earlier_saves) + " earlier saves, cut after " + std::to_string(cut) + " bytes";
+      EXPECT_FALSE(boot.store.damagedDataFound()) << where;
+      if (cut == record_size) {
+        EXPECT_TRUE(found && settings.autostart) << where;   // everything got out: the new setting
+      } else if (settings.autostart) {
+        // the bytes that differ were out already (overwriting in place): also the new setting
+        EXPECT_TRUE(found) << where;
+      } else {
+        EXPECT_EQ(found, earlier_saves > 0) << where;        // the state before the save
+      }
+      // and saving works again
+      settings.autostart = true;
+      ASSERT_TRUE(boot.store.save(settings)) << where;
+      StoreBoot again(files);
+      guard::GuardSettings reloaded;
+      ASSERT_TRUE(again.store.load(reloaded)) << where;
+      EXPECT_TRUE(reloaded.autostart) << where;
+    }
+  }
+}
+
+TEST(GuardStore, DamagedFilesMeanDefaultsAndAWarning) {
+  MemoryFiles files;
+  {
+    StoreBoot boot(files);
+    guard::GuardSettings settings;
+    settings.autostart = true;
+    ASSERT_TRUE(boot.store.save(settings));
+    ASSERT_TRUE(boot.store.save(settings));
+  }
+  for (auto& entry : files.files) {
+    entry.second[entry.second.size() - 1] ^= 0x01;
+  }
+  StoreBoot boot(files);
+  guard::GuardSettings settings;
+  EXPECT_FALSE(boot.store.load(settings));
+  EXPECT_FALSE(settings.autostart);
+  EXPECT_TRUE(boot.store.damagedDataFound());
 }
 
 /* ---------------------------------- the alert limit ---------------------------------- */

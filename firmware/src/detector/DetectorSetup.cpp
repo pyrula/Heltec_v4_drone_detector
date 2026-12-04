@@ -11,19 +11,18 @@
 #include <target.h>   // sensors: where MeshCore keeps this node's position
 
 #include "../guard/GuardModule.h"
+#include "../guard/GuardStore.h"
 #include "Esp32Scanner.h"
 #include "RadioShare.h"
 #include "SealedStore.h"
 
-// The detector's files live next to the companion's own, in the same file system.
-// What goes into them, and how a save survives a power cut, is in SealedStore.
-// The detector's two files live next to the companion's own, in the same file system.
-// What goes into them, and how a save survives a power cut, is in SealedStore.
+// Our files live next to the companion's own, in the same file system.
+// What goes into them, and how a save survives a power cut, is in SealedRecord.
 class SpiffsFiles : public det::BlobFiles {
 public:
   size_t read(const char* path, uint8_t* dest, size_t max_len) override {
     File file = SPIFFS.open(path, "r");
-    if (!file) {
+    if (!usableFile(file)) {
       return 0;
     }
     size_t len = file.read(dest, max_len);
@@ -34,10 +33,10 @@ public:
   bool write(const char* path, const uint8_t* src, size_t len) override {
     // An existing file is overwritten in place: the record always has the same size.
     File file = SPIFFS.open(path, "r+");
-    if (!file) {
+    if (!usableFile(file)) {
       file = SPIFFS.open(path, "w", true);   // the first time: create it
     }
-    if (!file) {
+    if (!usableFile(file)) {
       return false;
     }
     size_t written = file.write(src, len);
@@ -46,6 +45,21 @@ public:
   }
 
   bool remove(const char* path) override { return SPIFFS.remove(path); }
+
+private:
+  // SPIFFS has no directories, and for that very reason opening a file that does not
+  // exist for reading gives an object that claims to be an open directory. It is not a
+  // file: nothing can be read from it or written to it.
+  static bool usableFile(File& file) {
+    if (!file) {
+      return false;
+    }
+    if (file.isDirectory()) {
+      file.close();
+      return false;
+    }
+    return true;
+  }
 };
 
 // The firmware's clock. After a power cut it starts from a fixed date in the past and
@@ -106,6 +120,11 @@ static void* allocateTable(size_t size) {
   return memory != NULL ? memory : malloc(size);
 }
 
+static SpiffsFiles& storedFiles() {
+  static SpiffsFiles files;
+  return files;
+}
+
 // The radio is one; the drone detector and the WiFi guard share it, and the limit on
 // alerts as well.
 static det::RadioShare& radioShare() {
@@ -131,8 +150,7 @@ cmdch::Module* setupDetectorModule() {
   }
 
   static det::RadioUser radio(radioShare(), RADIO_USER_DETECTOR, true);
-  static SpiffsFiles files;
-  static det::SealedStore settings_store(files, store_work, det::STORE_WORK_SIZE);
+  static det::SealedStore settings_store(storedFiles(), store_work, det::STORE_WORK_SIZE);
   static NodePosition node_position;
   static NodeClock node_clock;
   static det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
@@ -144,10 +162,16 @@ cmdch::Module* setupDetectorModule() {
 }
 
 cmdch::Module* setupGuardModule() {
+  uint8_t* store_work = (uint8_t*)allocateTable(guard::GUARD_STORE_WORK_SIZE);
+  if (store_work == NULL) {
+    return NULL;
+  }
   static det::RadioUser radio(radioShare(), RADIO_USER_GUARD, false);   // counts in the radio task, fetches no frames
-  static guard::GuardModule guard_module(radio);
+  static guard::SealedGuardStore guard_store(storedFiles(), store_work, guard::GUARD_STORE_WORK_SIZE);
+  static guard::GuardModule guard_module(radio, guard_store);
 
   guard_module.shareAlertBudget(alertBudget());
+  guard_module.begin();
   return &guard_module;
 }
 
