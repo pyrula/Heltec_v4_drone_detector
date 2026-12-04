@@ -50,6 +50,8 @@ struct DisconnectBucket {
   uint16_t repeats;       // repetitions, not included in 'frames'
   uint16_t reason;        // the reason code given; 0 = none readable
   bool reasons_differ;    // more than one reason code was given
+  uint16_t sequence;      // the running number of the first frame counted
+  bool sequences_differ;  // the others did not all carry that number (attack tools often send one number in all)
 };
 
 // What was heard since the main loop last asked.

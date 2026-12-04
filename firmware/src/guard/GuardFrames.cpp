@@ -117,6 +117,11 @@ void DisconnectCollector::add(const Disconnect& frame, int8_t rssi, uint8_t chan
     countUp(bucket->repeats);
     return;
   }
+  if (bucket->frames == 0) {
+    bucket->sequence = frame.sequence;
+  } else if (bucket->sequence != frame.sequence) {
+    bucket->sequences_differ = true;
+  }
   countUp(bucket->frames);
   if (frame.to_everyone) {
     countUp(bucket->to_everyone);

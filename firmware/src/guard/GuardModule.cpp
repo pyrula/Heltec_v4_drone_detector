@@ -65,7 +65,22 @@ static void formatTarget(const Incident& incident, bool many_networks, char* des
 // What tells an attack tool from a network's own housekeeping, as far as the frames show it:
 // ", both ways, reason 7". Tools usually send in the name of the access point AND of the
 // device, and give reason 7; an access point speaks for itself only.
-static void formatClues(const Incident& incident, bool many_networks, char* dest, size_t dest_size) {
+// The tool the frames of an attack look like; TOOL_NONE when like none in particular.
+static uint8_t toolOf(const Incident& incident) {
+  DisconnectTraits traits;
+  traits.reason = incident.reasons_differ ? 0 : incident.reason;
+  traits.number_stands = incident.frames >= 3 && !incident.sequences_differ;
+  traits.sequence = incident.sequence;
+  traits.deauth = incident.deauth > 0;
+  traits.disassoc = incident.deauth < incident.frames;
+  traits.from_network = incident.from_network > 0;
+  traits.from_devices = incident.from_network < incident.frames;
+  traits.to_everyone = incident.to_everyone * 2 >= incident.frames;
+  return toolOfDisconnects(traits);
+}
+
+// ', both ways, reason 7, like aireplay-ng'. 'with_tool': say which known tool the frames look like.
+static void formatClues(const Incident& incident, bool many_networks, bool with_tool, char* dest, size_t dest_size) {
   dest[0] = 0;
   if (many_networks) {
     return;
@@ -79,9 +94,13 @@ static void formatClues(const Incident& incident, bool many_networks, char* dest
     used = det::appendText(dest, dest_size, used, ", both ways");
   }
   if (incident.reasons_differ) {
-    det::appendText(dest, dest_size, used, ", reasons vary");
+    used = det::appendText(dest, dest_size, used, ", reasons vary");
   } else if (incident.reason != 0) {
-    det::appendText(dest, dest_size, used, ", reason %u", (unsigned)incident.reason);
+    used = det::appendText(dest, dest_size, used, ", reason %u", (unsigned)incident.reason);
+  }
+  uint8_t tool = with_tool ? toolOf(incident) : (uint8_t)TOOL_NONE;
+  if (tool != TOOL_NONE) {
+    det::appendText(dest, dest_size, used, ", like %s", toolName(tool));
   }
 }
 
@@ -109,11 +128,16 @@ void describeAttack(const Incident& incident, bool many_networks, uint32_t now, 
     seconds = 1;
   }
   bool mostly_to_everyone = !many_networks && incident.to_everyone * 2 >= incident.frames;
-  char clues[40];
-  formatClues(incident, many_networks, clues, sizeof(clues));
-  snprintf(dest, dest_size, "WIFI ATTACK: %s on %s, %u frames in %u s%s%s, rssi %d",
-           floodName(incident, many_networks), target, (unsigned)recent, (unsigned)seconds,
-           mostly_to_everyone ? " (to all devices)" : "", clues, (int)incident.strongest_rssi);
+  char clues[88];
+  for (int attempt = 0; attempt < 2; attempt++) {
+    formatClues(incident, many_networks, attempt == 0, clues, sizeof(clues));
+    int len = snprintf(dest, dest_size, "WIFI ATTACK: %s on %s, %u frames in %u s%s%s, rssi %d",
+                       floodName(incident, many_networks), target, (unsigned)recent, (unsigned)seconds,
+                       mostly_to_everyone ? " (to all devices)" : "", clues, (int)incident.strongest_rssi);
+    if (len <= (int)ONE_MESSAGE_LEN) {
+      break;   // (else once more without the tool: the message stays in one piece)
+    }
+  }
 }
 
 void describeAttackGoingOn(const Incident& incident, bool many_networks, uint32_t now, char* dest, size_t dest_size) {
@@ -121,19 +145,23 @@ void describeAttackGoingOn(const Incident& incident, bool many_networks, uint32_
   char going_for[16];
   formatTarget(incident, many_networks, target, sizeof(target));
   det::formatDuration((now - incident.first_frame_at) / 1000, going_for, sizeof(going_for));
-  char clues[40];
+  char clues[88];
   char repeats[24];
-  formatClues(incident, many_networks, clues, sizeof(clues));
   formatRepeats(incident, repeats, sizeof(repeats));
-  for (int attempt = 0; attempt < 2; attempt++) {
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (attempt < 2) {
+      formatClues(incident, many_networks, attempt == 0, clues, sizeof(clues));
+    }
     int len = snprintf(dest, dest_size, "WIFI ATTACK goes on: %s on %s, %s, %u frames%s%s, strongest rssi %d",
                        floodName(incident, many_networks), target, going_for, (unsigned)incident.frames, repeats,
                        clues, (int)incident.strongest_rssi);
     if (len <= (int)ONE_MESSAGE_LEN) {
       break;
     }
-    repeats[0] = 0;   // absurdly large numbers: the extras go, the message stays in one piece
-    clues[0] = 0;
+    if (attempt == 1) {
+      repeats[0] = 0;   // absurdly large numbers: the extras go, the message stays in one piece
+      clues[0] = 0;
+    }
   }
 }
 
@@ -142,19 +170,23 @@ void describeAttackOver(const Incident& incident, bool many_networks, char* dest
   char lasted[16];
   formatTarget(incident, many_networks, target, sizeof(target));
   det::formatDuration((incident.last_frame_at - incident.first_frame_at) / 1000, lasted, sizeof(lasted));
-  char clues[40];
+  char clues[88];
   char repeats[24];
-  formatClues(incident, many_networks, clues, sizeof(clues));
   formatRepeats(incident, repeats, sizeof(repeats));
-  for (int attempt = 0; attempt < 2; attempt++) {
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (attempt < 2) {
+      formatClues(incident, many_networks, attempt == 0, clues, sizeof(clues));
+    }
     int len = snprintf(dest, dest_size, "WIFI ATTACK over: %s on %s, lasted %s, %u frames%s%s, strongest rssi %d",
                        floodName(incident, many_networks), target, lasted, (unsigned)incident.frames, repeats, clues,
                        (int)incident.strongest_rssi);
     if (len <= (int)ONE_MESSAGE_LEN) {
       break;
     }
-    repeats[0] = 0;
-    clues[0] = 0;
+    if (attempt == 1) {
+      repeats[0] = 0;
+      clues[0] = 0;
+    }
   }
 }
 
@@ -204,17 +236,38 @@ static void formatFloodSize(const NetworkFlood& flood, char* dest, size_t dest_s
   }
 }
 
+// ', like ESP32 Marauder ("rick roll" list)', or nothing: what the frames of fake networks
+// look like, when they look like those of a known tool.
+static void formatLike(uint8_t tool, uint8_t list, char* dest, size_t dest_size) {
+  dest[0] = 0;
+  if (tool == TOOL_NONE) {
+    return;
+  }
+  if (list != LIST_NONE) {
+    snprintf(dest, dest_size, ", like %s (\"%s\" list)", toolName(tool), listName(list));
+  } else {
+    snprintf(dest, dest_size, ", like %s", toolName(tool));
+  }
+}
+
+// Adds ', e.g. "name"' when the message stays in one piece with it.
+static void appendExample(char* dest, size_t dest_size, size_t used, const char* example) {
+  if (example[0] != 0 && used + strlen(example) + 9 <= ONE_MESSAGE_LEN) {
+    det::appendText(dest, dest_size, used, ", e.g. \"%s\"", example);
+  }
+}
+
 void describeFlood(const NetworkFlood& flood, uint32_t now, char* dest, size_t dest_size) {
   char where[28];
+  char like[64];
   formatFloodWhere(flood, where, sizeof(where));
+  formatLike(flood.tool, flood.list, like, sizeof(like));
   if (flood.one_transmitter) {
     char size[48];
     formatFloodSize(flood, size, sizeof(size));
-    size_t length = det::appendText(dest, dest_size, 0, "WIFI ATTACK: network flood, %s%s, rssi %d", size, where,
-                                    floodRssi(flood));
-    if (flood.example[0] != 0) {
-      det::appendText(dest, dest_size, length, ", e.g. \"%s\"", flood.example);
-    }
+    size_t used = det::appendText(dest, dest_size, 0, "WIFI ATTACK: network flood, %s%s%s, rssi %d", size, like, where,
+                                  floodRssi(flood));
+    appendExample(dest, dest_size, used, flood.example);
     return;
   }
   NetworkFlood copy = flood;
@@ -227,33 +280,47 @@ void describeFlood(const NetworkFlood& flood, uint32_t now, char* dest, size_t d
   if (seconds == 0) {
     seconds = 1;
   }
-  size_t used = det::appendText(dest, dest_size, 0, "WIFI ATTACK: network flood, %u new networks in %u s%s, rssi %d",
-                                (unsigned)recent, (unsigned)seconds, where, (int)flood.strongest_rssi);
-  if (flood.example[0] != 0) {
-    det::appendText(dest, dest_size, used, ", e.g. \"%s\"", flood.example);
-  }
+  size_t used = det::appendText(dest, dest_size, 0, "WIFI ATTACK: network flood, %u new networks in %u s%s%s, rssi %d",
+                                (unsigned)recent, (unsigned)seconds, like, where, (int)flood.strongest_rssi);
+  appendExample(dest, dest_size, used, flood.example);
 }
 
 void describeFloodGoingOn(const NetworkFlood& flood, uint32_t now, char* dest, size_t dest_size) {
   char going_for[16];
   char where[28];
   char size[48];
+  char like[64];
   det::formatDuration((now - flood.first_frame_at) / 1000, going_for, sizeof(going_for));
   formatFloodWhere(flood, where, sizeof(where));
   formatFloodSize(flood, size, sizeof(size));
-  snprintf(dest, dest_size, "WIFI ATTACK goes on: network flood, %s, %s%s, strongest rssi %d", going_for, size, where,
-           floodRssi(flood));
+  formatLike(flood.tool, flood.list, like, sizeof(like));
+  for (int attempt = 0; attempt < 2; attempt++) {
+    int len = snprintf(dest, dest_size, "WIFI ATTACK goes on: network flood, %s, %s%s%s, strongest rssi %d", going_for,
+                       size, like, where, floodRssi(flood));
+    if (len <= (int)ONE_MESSAGE_LEN) {
+      break;
+    }
+    like[0] = 0;   // absurdly large numbers: the extra goes, the message stays in one piece
+  }
 }
 
 void describeFloodOver(const NetworkFlood& flood, char* dest, size_t dest_size) {
   char lasted[16];
   char where[28];
   char size[48];
+  char like[64];
   det::formatDuration((flood.last_frame_at - flood.first_frame_at) / 1000, lasted, sizeof(lasted));
   formatFloodWhere(flood, where, sizeof(where));
   formatFloodSize(flood, size, sizeof(size));
-  snprintf(dest, dest_size, "WIFI ATTACK over: network flood, lasted %s, %s%s, strongest rssi %d", lasted, size, where,
-           floodRssi(flood));
+  formatLike(flood.tool, flood.list, like, sizeof(like));
+  for (int attempt = 0; attempt < 2; attempt++) {
+    int len = snprintf(dest, dest_size, "WIFI ATTACK over: network flood, lasted %s, %s%s%s, strongest rssi %d", lasted,
+                       size, like, where, floodRssi(flood));
+    if (len <= (int)ONE_MESSAGE_LEN) {
+      break;
+    }
+    like[0] = 0;
+  }
 }
 
 /* ---------------------------------- one address, many names ---------------------------------- */
@@ -304,6 +371,114 @@ void describeNamesOver(const ManyNames& names, char* dest, size_t dest_size) {
            lasted, (unsigned)names.names, where, (int)names.strongest_rssi);
 }
 
+/* ------------------------------- a few fake networks ------------------------------- */
+
+// ', like ESP32 Marauder ("rick roll" list)', or ' from a tool (frames numbered alike)'
+// when the running number gave them away and it is not a known tool's.
+static void formatFakesSource(const FakeNetworks& fakes, char* dest, size_t dest_size) {
+  if (fakes.tool == TOOL_NONE) {
+    snprintf(dest, dest_size, " from a tool (frames numbered alike)");
+  } else {
+    formatLike(fakes.tool, fakes.list, dest, dest_size);
+  }
+}
+
+static void formatFakesChannel(const FakeNetworks& fakes, char* dest, size_t dest_size) {
+  dest[0] = 0;
+  if (fakes.channel >= 1 && fakes.channel <= NETWORK_CHANNEL_COUNT) {
+    snprintf(dest, dest_size, ", ch %u", (unsigned)fakes.channel);
+  }
+}
+
+void describeFakes(const FakeNetworks& fakes, char* dest, size_t dest_size) {
+  char source[64];
+  char where[12];
+  formatFakesSource(fakes, source, sizeof(source));
+  formatFakesChannel(fakes, where, sizeof(where));
+  size_t used = det::appendText(dest, dest_size, 0, "WIFI ATTACK: fake networks%s, %u networks%s, rssi %d", source,
+                                (unsigned)fakes.networks, where, (int)fakes.strongest_rssi);
+  appendExample(dest, dest_size, used, fakes.example);
+}
+
+void describeFakesGoingOn(const FakeNetworks& fakes, uint32_t now, char* dest, size_t dest_size) {
+  char source[64];
+  char where[12];
+  char going_for[16];
+  formatFakesSource(fakes, source, sizeof(source));
+  formatFakesChannel(fakes, where, sizeof(where));
+  det::formatDuration((now - fakes.first_frame_at) / 1000, going_for, sizeof(going_for));
+  snprintf(dest, dest_size, "WIFI ATTACK goes on: fake networks%s, %s, %u networks%s, strongest rssi %d", source,
+           going_for, (unsigned)fakes.networks, where, (int)fakes.strongest_rssi);
+}
+
+void describeFakesOver(const FakeNetworks& fakes, char* dest, size_t dest_size) {
+  char source[64];
+  char where[12];
+  char lasted[16];
+  formatFakesSource(fakes, source, sizeof(source));
+  formatFakesChannel(fakes, where, sizeof(where));
+  det::formatDuration((fakes.last_frame_at - fakes.first_frame_at) / 1000, lasted, sizeof(lasted));
+  snprintf(dest, dest_size, "WIFI ATTACK over: fake networks%s, lasted %s, %u networks%s, strongest rssi %d", source,
+           lasted, (unsigned)fakes.networks, where, (int)fakes.strongest_rssi);
+}
+
+/* ---------------------------------- a tool nearby ---------------------------------- */
+
+static void formatToolChannel(const ToolNearby& tool, char* dest, size_t dest_size) {
+  dest[0] = 0;
+  if (tool.channel >= 1 && tool.channel <= NETWORK_CHANNEL_COUNT) {
+    snprintf(dest, dest_size, ", ch %u", (unsigned)tool.channel);
+  }
+}
+
+void describeTool(const ToolNearby& tool, char* dest, size_t dest_size) {
+  char where[12];
+  formatToolChannel(tool, where, sizeof(where));
+  if (tool.own_network) {
+    char address[18];
+    formatAddress(tool.address, address, sizeof(address));
+    snprintf(dest, dest_size, "WIFI TOOL: network \"%s\" %s%s, rssi %d, the default name of %s", tool.name, address,
+             where[0] != 0 ? where + 1 : "", (int)tool.strongest_rssi, toolName(tool.tool));
+    return;
+  }
+  size_t used = det::appendText(dest, dest_size, 0, "WIFI TOOL: %s nearby", toolName(tool.tool));
+  if (tool.name[0] != 0) {
+    used = det::appendText(dest, dest_size, used, ", name \"%s\"", tool.name);
+  }
+  det::appendText(dest, dest_size, used, "%s, rssi %d", where, (int)tool.strongest_rssi);
+}
+
+// 'network "pwned" (ESP8266 Deauther)', or 'Pwnagotchi "pwny"'
+static void formatToolWho(const ToolNearby& tool, char* dest, size_t dest_size) {
+  if (tool.own_network) {
+    snprintf(dest, dest_size, "network \"%s\" (%s)", tool.name, toolName(tool.tool));
+  } else if (tool.name[0] != 0) {
+    snprintf(dest, dest_size, "%s \"%s\"", toolName(tool.tool), tool.name);
+  } else {
+    snprintf(dest, dest_size, "%s", toolName(tool.tool));
+  }
+}
+
+void describeToolStillHere(const ToolNearby& tool, uint32_t now, char* dest, size_t dest_size) {
+  char who[80];
+  char where[12];
+  char here_for[16];
+  formatToolWho(tool, who, sizeof(who));
+  formatToolChannel(tool, where, sizeof(where));
+  det::formatDuration((now - tool.first_frame_at) / 1000, here_for, sizeof(here_for));
+  snprintf(dest, dest_size, "WIFI TOOL still here: %s, %s%s, strongest rssi %d", who, here_for, where,
+           (int)tool.strongest_rssi);
+}
+
+void describeToolGone(const ToolNearby& tool, char* dest, size_t dest_size) {
+  char who[80];
+  char seen_for[16];
+  formatToolWho(tool, who, sizeof(who));
+  det::formatDuration((tool.last_frame_at - tool.first_frame_at) / 1000, seen_for, sizeof(seen_for));
+  snprintf(dest, dest_size, "WIFI TOOL gone: %s, seen for %s, strongest rssi %d", who, seen_for,
+           (int)tool.strongest_rssi);
+}
+
 enum AttackText : uint8_t {
   TEXT_BEGINS,
   TEXT_GOES_ON,
@@ -313,6 +488,28 @@ enum AttackText : uint8_t {
 // The text for an attack of any kind. 'attack' is the Incident, NetworkFlood or ManyNames that 'kind' says.
 static void describe(const AttackLife& attack, AttackKind kind, AttackText which, uint32_t now, char* dest,
                      size_t dest_size) {
+  if (kind == TOOL_NEARBY) {
+    const ToolNearby& tool = static_cast<const ToolNearby&>(attack);
+    if (which == TEXT_BEGINS) {
+      describeTool(tool, dest, dest_size);
+    } else if (which == TEXT_GOES_ON) {
+      describeToolStillHere(tool, now, dest, dest_size);
+    } else {
+      describeToolGone(tool, dest, dest_size);
+    }
+    return;
+  }
+  if (kind == ATTACK_FAKE_NETWORKS) {
+    const FakeNetworks& fakes = static_cast<const FakeNetworks&>(attack);
+    if (which == TEXT_BEGINS) {
+      describeFakes(fakes, dest, dest_size);
+    } else if (which == TEXT_GOES_ON) {
+      describeFakesGoingOn(fakes, now, dest, dest_size);
+    } else {
+      describeFakesOver(fakes, dest, dest_size);
+    }
+    return;
+  }
   if (kind == ATTACK_MANY_NAMES) {
     const ManyNames& names = static_cast<const ManyNames&>(attack);
     if (which == TEXT_BEGINS) {
@@ -362,6 +559,8 @@ GuardModule::GuardModule(det::ScanBackend& backend, GuardStore& store)
   memset(&_many, 0, sizeof(_many));
   memset(&_flood, 0, sizeof(_flood));
   memset(&_names, 0, sizeof(_names));
+  memset(&_fakes, 0, sizeof(_fakes));
+  memset(_tools, 0, sizeof(_tools));
 }
 
 void GuardModule::begin() {
@@ -371,7 +570,7 @@ void GuardModule::begin() {
 
 void GuardModule::help(cmdch::Reply& reply) {
   reply.line("guard - WiFi attack watch; guard on|off");
-  reply.line("guard list - attacks going on now");
+  reply.line("guard list - attacks going on now, attack tools nearby");
   reply.line("guard autostart on|off");
 }
 
@@ -384,6 +583,8 @@ bool GuardModule::start() {
   _backend.takeDisconnects(stale);   // nothing counted before this moment is ours
   NetworkReport stale_networks;
   _backend.takeNetworks(stale_networks, _now);
+  ToolReport stale_tools;
+  _backend.takeTools(stale_tools, _now);
   _one_clock_now = 0;
   _learning = true;
   _running = true;
@@ -400,6 +601,8 @@ void GuardModule::stop() {
   memset(&_many, 0, sizeof(_many));
   memset(&_flood, 0, sizeof(_flood));
   memset(&_names, 0, sizeof(_names));
+  memset(&_fakes, 0, sizeof(_fakes));
+  memset(_tools, 0, sizeof(_tools));
   _one_clock_now = 0;
 }
 
@@ -418,6 +621,19 @@ int GuardModule::attacksNow() const {
   }
   if (isAttack(_names)) {
     count++;
+  }
+  if (isAttack(_fakes)) {
+    count++;
+  }
+  return count;
+}
+
+int GuardModule::toolsNearby() const {
+  int count = 0;
+  for (int i = 0; i < TOOL_CAPACITY; i++) {
+    if (isAttack(_tools[i])) {
+      count++;
+    }
   }
   return count;
 }
@@ -442,7 +658,12 @@ void GuardModule::showStatus(cmdch::Reply& reply) {
   } else {
     reply.printf("networks heard: %u%s", (unsigned)_networks_total, _learning ? " (learning)" : "");
   }
-  reply.printf("attacks now: %d | alerts: %u", attacksNow(), (unsigned)_alerts_sent);
+  if (toolsNearby() > 0) {
+    reply.printf("attacks now: %d | tools nearby: %d | alerts: %u", attacksNow(), toolsNearby(),
+                 (unsigned)_alerts_sent);
+  } else {
+    reply.printf("attacks now: %d | alerts: %u", attacksNow(), (unsigned)_alerts_sent);
+  }
   if (_store.damagedDataFound()) {
     reply.line(STORAGE_DAMAGED_NOTE);
   }
@@ -451,15 +672,29 @@ void GuardModule::showStatus(cmdch::Reply& reply) {
 void GuardModule::showList(cmdch::Reply& reply) {
   int shown = 0;
   char text[cmdch::MAX_MESSAGE_LEN];
-  for (int i = 0; i <= INCIDENT_CAPACITY + 2; i++) {
-    AttackKind kind = i < INCIDENT_CAPACITY        ? ATTACK_ON_NETWORK
-                      : i == INCIDENT_CAPACITY     ? ATTACK_ON_MANY_NETWORKS
-                      : i == INCIDENT_CAPACITY + 1 ? ATTACK_NETWORK_FLOOD
-                                                   : ATTACK_MANY_NAMES;
-    const AttackLife& attack = kind == ATTACK_ON_NETWORK         ? static_cast<const AttackLife&>(_incidents[i])
-                               : kind == ATTACK_ON_MANY_NETWORKS ? static_cast<const AttackLife&>(_many)
-                               : kind == ATTACK_NETWORK_FLOOD    ? static_cast<const AttackLife&>(_flood)
-                                                                 : static_cast<const AttackLife&>(_names);
+  for (int i = 0; i < INCIDENT_CAPACITY + 4 + TOOL_CAPACITY; i++) {
+    AttackKind kind;
+    const AttackLife* entry;
+    if (i < INCIDENT_CAPACITY) {
+      kind = ATTACK_ON_NETWORK;
+      entry = &_incidents[i];
+    } else if (i == INCIDENT_CAPACITY) {
+      kind = ATTACK_ON_MANY_NETWORKS;
+      entry = &_many;
+    } else if (i == INCIDENT_CAPACITY + 1) {
+      kind = ATTACK_NETWORK_FLOOD;
+      entry = &_flood;
+    } else if (i == INCIDENT_CAPACITY + 2) {
+      kind = ATTACK_MANY_NAMES;
+      entry = &_names;
+    } else if (i == INCIDENT_CAPACITY + 3) {
+      kind = ATTACK_FAKE_NETWORKS;
+      entry = &_fakes;
+    } else {
+      kind = TOOL_NEARBY;
+      entry = &_tools[i - INCIDENT_CAPACITY - 4];
+    }
+    const AttackLife& attack = *entry;
     if (!isAttack(attack)) {
       continue;
     }
@@ -594,6 +829,14 @@ void GuardModule::count(Incident& incident, const DisconnectBucket& heard) {
     incident.strongest_rssi = -128;
   }
   incident.last_frame_at = _now;
+  if (heard.frames > 0) {   // do all its frames carry one running number?
+    if (incident.frames == 0) {
+      incident.sequence = heard.sequence;
+      incident.sequences_differ = heard.sequences_differ;
+    } else if (heard.sequences_differ || heard.sequence != incident.sequence) {
+      incident.sequences_differ = true;
+    }
+  }
   incident.frames += heard.frames;
   incident.to_everyone += heard.to_everyone;
   incident.deauth += heard.deauth;
@@ -778,6 +1021,9 @@ void GuardModule::absorbNetworks(const NetworkReport& report) {
     _flood.strongest_rssi = -128;
     _flood.example[0] = 0;
     _flood.first_frame_at = _now;
+    _flood.tool = TOOL_NONE;
+    _flood.list = LIST_NONE;
+    _flood.tool_frames = 0;
   }
 
   _flood.recent_new.add(_now, report.new_networks);
@@ -813,10 +1059,147 @@ void GuardModule::absorbNetworks(const NetworkReport& report) {
   }
 }
 
-// Sends what is due for one attack and moves it on.
+// A tool that shows itself: a new one is told at once.
+void GuardModule::noteToolNearby(uint8_t tool, bool own_network, const uint8_t* address, const char* name,
+                                 int8_t rssi, uint8_t channel) {
+  ToolNearby* entry = NULL;
+  ToolNearby* free_place = NULL;
+  for (int i = 0; i < TOOL_CAPACITY; i++) {
+    ToolNearby& candidate = _tools[i];
+    if (candidate.state == INCIDENT_FREE) {
+      if (free_place == NULL) {
+        free_place = &candidate;
+      }
+    } else if (candidate.tool == tool && candidate.own_network == own_network &&
+               memcmp(candidate.address, address, 6) == 0) {
+      entry = &candidate;
+      break;
+    }
+  }
+  if (entry == NULL) {
+    if (free_place == NULL) {
+      return;   // more of them at once than are followed: the next look may find a place
+    }
+    entry = free_place;
+    memset(entry, 0, sizeof(*entry));
+    entry->state = INCIDENT_ATTACK_NEW;
+    entry->first_frame_at = _now;
+    entry->tool = tool;
+    entry->own_network = own_network;
+    memcpy(entry->address, address, 6);
+    entry->strongest_rssi = -128;
+  }
+  entry->last_frame_at = _now;
+  if (name[0] != 0) {
+    memcpy(entry->name, name, sizeof(entry->name));
+    entry->name[sizeof(entry->name) - 1] = 0;
+  }
+  if (rssi >= entry->strongest_rssi) {
+    entry->strongest_rssi = rssi;
+    entry->channel = channel;
+  }
+  if (entry->state == INCIDENT_OVER) {   // it is back before we said it was gone
+    entry->state = entry->announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
+  }
+}
+
+// The traces of known attack tools.
+void GuardModule::absorbTools(const ToolReport& report) {
+  if (report.pwnagotchi_heard > 0) {
+    noteToolNearby(TOOL_PWNAGOTCHI, false, report.pwnagotchi_unit, report.pwnagotchi_name, report.pwnagotchi_rssi,
+                   report.pwnagotchi_channel);
+  }
+  if (report.own_heard > 0) {
+    noteToolNearby(report.own_tool, true, report.own_address, report.own_name, report.own_rssi, report.own_channel);
+  }
+
+  bool by_number = report.standing_now >= FAKE_NETWORKS && report.standing_heard > 0;
+  bool by_list = report.listed_now >= FAKE_NETWORKS && report.listed_heard > 0;
+
+  // What a flood of networks looks like, should there be one (or one in the making).
+  if (_flood.state != INCIDENT_FREE) {
+    if (report.numbered_heard > 0) {
+      _flood.tool_frames += report.numbered_heard;
+      if (_flood.tool_frames >= FLOOD_TOOL_FRAMES && _flood.tool == TOOL_NONE) {
+        _flood.tool = report.numbered_tool;
+      }
+    }
+    if (by_number && report.standing_tool != TOOL_NONE) {
+      _flood.tool = report.standing_tool;
+    }
+    if (by_list) {
+      _flood.tool = report.listed_tool;
+      _flood.list = report.listed_list;
+    }
+  }
+  if (isAttack(_flood) || _flood.state == INCIDENT_OVER) {
+    // The flood rules tell about these networks, with more to say (how many, one
+    // transmitter): what was found here is their hint, not a second attack.
+    memset(&_fakes, 0, sizeof(_fakes));
+    return;
+  }
+
+  if (by_number || by_list) {
+    if (_fakes.state == INCIDENT_FREE) {
+      memset(&_fakes, 0, sizeof(_fakes));
+      _fakes.state = INCIDENT_WATCHED;
+      _fakes.first_frame_at = _now;
+      _fakes.strongest_rssi = -128;
+    }
+    _fakes.last_frame_at = _now;
+    uint32_t networks = report.standing_now > report.listed_now ? report.standing_now : report.listed_now;
+    if (networks > _fakes.networks) {
+      _fakes.networks = networks;
+    }
+    int8_t rssi;
+    uint8_t channel;
+    const char* example;
+    if (by_list) {
+      _fakes.tool = report.listed_tool;
+      _fakes.list = report.listed_list;
+      rssi = report.listed_rssi;
+      channel = report.listed_channel;
+      example = report.listed_name;
+    } else {
+      if (report.standing_tool != TOOL_NONE) {
+        _fakes.tool = report.standing_tool;
+      }
+      rssi = report.standing_rssi;
+      channel = report.standing_channel;
+      example = report.standing_name;
+    }
+    if (rssi >= _fakes.strongest_rssi) {
+      _fakes.strongest_rssi = rssi;
+      _fakes.channel = channel;
+    }
+    if (example[0] != 0) {
+      memcpy(_fakes.example, example, sizeof(_fakes.example));
+      _fakes.example[sizeof(_fakes.example) - 1] = 0;
+    }
+    if (_fakes.state == INCIDENT_WATCHED && _now - _fakes.first_frame_at >= FAKE_NETWORKS_WAIT_MILLIS) {
+      _fakes.state = INCIDENT_ATTACK_NEW;
+    } else if (_fakes.state == INCIDENT_OVER) {   // they are back before we said it was over
+      _fakes.state = _fakes.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
+    }
+    return;
+  }
+  // An attack goes on while two of them are still heard.
+  bool still_there = (report.standing_now >= FAKE_NETWORKS_STILL_THERE && report.standing_heard > 0) ||
+                     (report.listed_now >= FAKE_NETWORKS_STILL_THERE && report.listed_heard > 0);
+  if (still_there && (isAttack(_fakes) || _fakes.state == INCIDENT_OVER)) {
+    _fakes.last_frame_at = _now;
+    if (_fakes.state == INCIDENT_OVER) {
+      _fakes.state = _fakes.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
+    }
+  }
+}
+
+// Sends what is due for one attack (or one tool nearby) and moves it on.
 void GuardModule::drive(AttackLife& attack, AttackKind kind, cmdch::CommandChannel& channel) {
   char text[cmdch::MAX_MESSAGE_LEN];
   uint32_t silent_for = _now - attack.last_frame_at;
+  uint32_t over_after = kind == TOOL_NEARBY ? TOOL_GONE_MILLIS : ATTACK_OVER_MILLIS;
+  uint32_t remind_after = kind == TOOL_NEARBY ? TOOL_REMINDER_MILLIS : REMINDER_MILLIS;
 
   switch (attack.state) {
     case INCIDENT_WATCHED:
@@ -826,7 +1209,7 @@ void GuardModule::drive(AttackLife& attack, AttackKind kind, cmdch::CommandChann
       break;
 
     case INCIDENT_ATTACK_NEW:
-      if (silent_for >= ATTACK_OVER_MILLIS) {
+      if (silent_for >= over_after) {
         attack.state = INCIDENT_OVER;   // over before we could say it began: the summary tells it all
       } else if (allowAlert()) {
         describe(attack, kind, TEXT_BEGINS, _now, text, sizeof(text));
@@ -838,9 +1221,9 @@ void GuardModule::drive(AttackLife& attack, AttackKind kind, cmdch::CommandChann
       break;
 
     case INCIDENT_ATTACK:
-      if (silent_for >= ATTACK_OVER_MILLIS) {
+      if (silent_for >= over_after) {
         attack.state = INCIDENT_OVER;
-      } else if (_now - attack.last_alert_at >= REMINDER_MILLIS && allowAlert()) {
+      } else if (_now - attack.last_alert_at >= remind_after && allowAlert()) {
         describe(attack, kind, TEXT_GOES_ON, _now, text, sizeof(text));
         channel.alert("%s", text);
         attack.last_alert_at = _now;
@@ -890,6 +1273,10 @@ void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     if (_backend.takeNetworks(networks, now_millis)) {
       absorbNetworks(networks);
     }
+    ToolReport tools;   // after the networks: a flood found there takes the fake networks found here
+    if (_backend.takeTools(tools, now_millis)) {
+      absorbTools(tools);
+    }
     // After the networks counted so far: what the radio collected while the main loop
     // stood still still belongs to the time before.
     if (_learning && now_millis - _started_at >= NETWORK_LEARNING_MILLIS) {
@@ -903,6 +1290,10 @@ void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
   drive(_many, ATTACK_ON_MANY_NETWORKS, channel);
 
   drive(_names, ATTACK_MANY_NAMES, channel);
+  drive(_fakes, ATTACK_FAKE_NETWORKS, channel);
+  for (int i = 0; i < TOOL_CAPACITY; i++) {
+    drive(_tools[i], TOOL_NEARBY, channel);
+  }
 
   uint8_t flood_was = _flood.state;
   drive(_flood, ATTACK_NETWORK_FLOOD, channel);

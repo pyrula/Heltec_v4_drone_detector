@@ -9,7 +9,8 @@ addition:
 - it **detects drones**: Remote ID broadcast over WiFi and Bluetooth, and WiFi networks that look
   like a drone;
 - it **detects WiFi attacks**: a flood of frames disconnecting devices, a flood of fake networks,
-  a transmitter answering to every network name (karma);
+  a transmitter answering to every network name (karma), and known attack tools by what they
+  leave in their frames (Pwnagotchi, ESP32 Marauder, ESP8266 Deauther and others);
 - it **keeps the contacts and channels safe**: a restart in the middle of a save (power cut,
   firmware upload) no longer shortens the contact list.
 
@@ -25,7 +26,7 @@ This project does **not** contain MeshCore code. The firmware is made of two par
 | The detector module | this project, the `firmware\` folder |
 
 The MeshCore version is pinned in `firmware\meshcore\VERSION`. The two parts meet in a small patch
-(34 lines in three MeshCore files) and one build configuration file. Details and the manual way:
+(37 lines in three MeshCore files) and one build configuration file. Details and the manual way:
 [docs/meshcore_integration.md](docs/meshcore_integration.md).
 
 ## Quick start (Windows)
@@ -83,7 +84,7 @@ start).
 | `det possible on\|off`, `det ignore [n\|clear]` | networks that look like a drone; the ignore list |
 | `det selftest` | check of the decoder and of the alert |
 | `guard`, `guard on\|off` | state of WiFi attack detection; switching it on and off |
-| `guard list` | attacks going on now |
+| `guard list` | attacks going on now, attack tools nearby |
 | `guard autostart on\|off` | start after a restart |
 
 The full description of how it works, the requirements and the known limitations:

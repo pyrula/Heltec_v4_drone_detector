@@ -6,13 +6,14 @@
 #include "GuardFrames.h"
 #include "GuardNetworks.h"
 #include "GuardStore.h"
+#include "GuardTools.h"
 
 // The "guard" commands of the command channel: watching for attacks on WiFi networks.
 //
 //   guard                    state and counters
 //   guard on | off           start / stop watching (not kept across a reboot)
 //   guard autostart on | off whether watching starts by itself after a reboot (stored)
-//   guard list               the attacks going on now
+//   guard list               the attacks going on now, and the attack tools nearby
 //
 // Recognised so far:
 //  - floods of frames that disconnect devices from a network (deauthentication,
@@ -20,7 +21,10 @@
 //  - floods of fake networks: many networks that were not there before, within seconds,
 //    or many networks that carry one clock, which means one transmitter behind them all;
 //  - one address that announces itself under many network names ("karma": it answers
-//    "that is me" to whatever network a device asks for).
+//    "that is me" to whatever network a device asks for);
+//  - known attack tools, by what they leave in their frames (ToolPatterns): a Pwnagotchi
+//    or a tool's own network nearby, fake networks too few for a flood, and a hint in
+//    the alerts above when the frames look like those of a known tool.
 //
 // The module only listens. It shares the radio with the drone detector: the radio
 // runs while either of them is switched on.
@@ -70,6 +74,24 @@ const uint32_t ONE_CLOCK_STILL_THERE = 5;         // of them within 8 to 16 s, a
 const uint32_t MANY_NAMES = 4;                    // different names from one address within a minute
 const uint32_t MANY_NAMES_STILL_THERE = 2;        // ... and it changed its name just now: it goes on
 
+// Fake networks too few for the flood rules: this many networks whose running number
+// stands still, or names of one list of a tool, within TOOL_RECENT_SECONDS. One such
+// name alone may be somebody's real network.
+const uint32_t FAKE_NETWORKS = 3;
+const uint32_t FAKE_NETWORKS_STILL_THERE = 2;
+// A flood of them is reported by the flood rules within seconds, with more to tell:
+// this long they are given before fake networks are reported on their own.
+const uint32_t FAKE_NETWORKS_WAIT_MILLIS = 5000;
+// Announcements carrying a number a known tool writes, within a flood: enough to say what it looks like.
+const uint32_t FLOOD_TOOL_FRAMES = 5;
+
+// A tool nearby (a Pwnagotchi, a tool's own network) is not heard all the time: both sides
+// hop through the channels. It counts as gone after this much silence, and is mentioned
+// again this often while it stays.
+const uint32_t TOOL_GONE_MILLIS = 180000;
+const uint32_t TOOL_REMINDER_MILLIS = 1800000;
+const int TOOL_CAPACITY = 4;                      // tools nearby followed at the same time
+
 const uint32_t ATTACK_OVER_MILLIS = 30000;        // silence after which an attack counts as over
 const uint32_t REMINDER_MILLIS = 300000;          // an attack that goes on is mentioned again this often
 const int INCIDENT_CAPACITY = 8;                  // networks followed at the same time
@@ -106,6 +128,8 @@ enum AttackKind : uint8_t {
   ATTACK_ON_MANY_NETWORKS,   // disconnect frames spread over many networks (an Incident)
   ATTACK_NETWORK_FLOOD,      // fake networks (a NetworkFlood)
   ATTACK_MANY_NAMES,         // one address under many network names (a ManyNames)
+  ATTACK_FAKE_NETWORKS,      // a few fake networks that give themselves away (a FakeNetworks)
+  TOOL_NEARBY,               // a tool that shows itself (a ToolNearby)
 };
 
 // Disconnect frames about one network, or about many taken together.
@@ -122,6 +146,8 @@ struct Incident : AttackLife {
   uint32_t repeats;          // repetitions of frames already counted
   uint16_t reason;           // the reason code given; 0 = none readable
   bool reasons_differ;
+  uint16_t sequence;         // the running number of the first frame
+  bool sequences_differ;     // not all frames carried that number
 };
 
 // Networks that were not there before, appearing in numbers.
@@ -139,6 +165,11 @@ struct NetworkFlood : AttackLife {
   uint32_t clock_networks;    // different networks that carried it
   int8_t clock_rssi;
   uint8_t clock_channel;
+
+  // what its frames look like, when they look like those of a known tool
+  uint8_t tool;               // Tool; TOOL_NONE = nothing known
+  uint8_t list;               // NameList, when its names are from a tool's list
+  uint32_t tool_frames;       // announcements with a number a known tool writes
 };
 
 // One address that announces itself under many network names.
@@ -149,6 +180,28 @@ struct ManyNames : AttackLife {
   int8_t strongest_rssi;
   uint8_t channel;
   char examples[2][NETWORK_NAME_SIZE];
+};
+
+// A few fake networks, found by what gives them away: a running number that stands
+// still, or names from a tool's list.
+struct FakeNetworks : AttackLife {
+  uint8_t tool;               // Tool; TOOL_NONE = a tool, but no known one
+  uint8_t list;               // NameList; LIST_NONE = found by their running number
+  uint32_t networks;          // the most heard at one time
+  int8_t strongest_rssi;
+  uint8_t channel;
+  char example[NETWORK_NAME_SIZE];
+};
+
+// A tool that shows itself: a Pwnagotchi announcing itself, or a network under the name
+// a tool gives the network it sets up for its own use.
+struct ToolNearby : AttackLife {
+  uint8_t tool;               // Tool
+  bool own_network;           // found by its network's name (else: it announces itself)
+  uint8_t address[6];
+  char name[NETWORK_NAME_SIZE];   // of the network, or the name the unit gives itself; "" = none read
+  int8_t strongest_rssi;
+  uint8_t channel;
 };
 
 class GuardModule : public cmdch::Module {
@@ -168,6 +221,7 @@ public:
   bool isRunning() const { return _running; }
   const GuardSettings& settings() const { return _settings; }
   int attacksNow() const;
+  int toolsNearby() const;
   uint32_t alertsSent() const { return _alerts_sent; }
   uint32_t framesCounted() const { return _frames_total; }
   uint32_t networksHeard() const { return _networks_total; }
@@ -185,6 +239,9 @@ private:
   void absorbNetworks(const NetworkReport& report);
   void absorbOneClock(const NetworkReport& report);
   void absorbNames(const NetworkReport& report);
+  void absorbTools(const ToolReport& report);
+  void noteToolNearby(uint8_t tool, bool own_network, const uint8_t* address, const char* name, int8_t rssi,
+                      uint8_t channel);
   void drive(AttackLife& attack, AttackKind kind, cmdch::CommandChannel& channel);
   bool allowAlert();
 
@@ -204,6 +261,8 @@ private:
   Incident _many;         // frames about networks that are not under attack themselves, taken together
   NetworkFlood _flood;
   ManyNames _names;
+  FakeNetworks _fakes;
+  ToolNearby _tools[TOOL_CAPACITY];
 
   uint32_t _networks_total;
   uint16_t _one_clock_now;   // the most networks with one clock, as of the latest look
@@ -225,5 +284,11 @@ void describeFloodOver(const NetworkFlood& flood, char* dest, size_t dest_size);
 void describeNames(const ManyNames& names, char* dest, size_t dest_size);
 void describeNamesGoingOn(const ManyNames& names, uint32_t now, char* dest, size_t dest_size);
 void describeNamesOver(const ManyNames& names, char* dest, size_t dest_size);
+void describeFakes(const FakeNetworks& fakes, char* dest, size_t dest_size);
+void describeFakesGoingOn(const FakeNetworks& fakes, uint32_t now, char* dest, size_t dest_size);
+void describeFakesOver(const FakeNetworks& fakes, char* dest, size_t dest_size);
+void describeTool(const ToolNearby& tool, char* dest, size_t dest_size);
+void describeToolStillHere(const ToolNearby& tool, uint32_t now, char* dest, size_t dest_size);
+void describeToolGone(const ToolNearby& tool, char* dest, size_t dest_size);
 
 }  // namespace guard

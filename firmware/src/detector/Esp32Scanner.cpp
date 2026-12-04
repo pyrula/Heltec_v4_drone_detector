@@ -165,6 +165,7 @@ void Esp32Scanner::setGuardListening(bool on) {
     }
     portENTER_CRITICAL(&_queue_lock);
     _networks.setTable(_network_table, _network_capacity);
+    _tools.clear();
     portEXIT_CRITICAL(&_queue_lock);
   }
   _guard_listening = on;
@@ -175,6 +176,13 @@ bool Esp32Scanner::takeNetworks(guard::NetworkReport& dest, uint32_t now_millis)
   _networks.take(dest, now_millis);
   portEXIT_CRITICAL(&_queue_lock);
   return _network_table != NULL;
+}
+
+bool Esp32Scanner::takeTools(guard::ToolReport& dest, uint32_t now_millis) {
+  portENTER_CRITICAL(&_queue_lock);
+  _tools.take(dest, now_millis);
+  portEXIT_CRITICAL(&_queue_lock);
+  return true;
 }
 
 void Esp32Scanner::newNetworkCrowd(bool was_a_flood) {
@@ -226,10 +234,13 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
     guard::Beacon beacon;
     if ((subtype == WIFI_SUBTYPE_BEACON || subtype == WIFI_SUBTYPE_ANSWER) &&
         guard::readBeacon(packet->payload, len, beacon)) {
+      guard::Announcement announcement;   // the same frame, for the traces of attack tools
+      guard::readAnnouncement(packet->payload, len, beacon, announcement);
       uint32_t now = millis();
       portENTER_CRITICAL(&self->_queue_lock);
       // rx_ctrl.timestamp: the radio's own microsecond count at the arrival of the frame
       self->_networks.add(beacon, (int8_t)packet->rx_ctrl.rssi, channel, now, (uint32_t)packet->rx_ctrl.timestamp);
+      self->_tools.add(announcement, (int8_t)packet->rx_ctrl.rssi, channel, now);
       portEXIT_CRITICAL(&self->_queue_lock);
       // no return: such a frame can also carry Remote ID or be a drone's own network
     }

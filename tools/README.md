@@ -32,7 +32,8 @@ press RST.
 `rid_transmitter\` – a separate program (not MeshCore) that sends signals for testing the detector:
 the Remote ID of a made-up drone (WiFi, Bluetooth), a "drone's" network without Remote ID,
 disconnection frames about a made-up network, a flood of made-up networks, "karma" answers from a
-made-up address. It transmits nothing until it gets `start`, and stops by itself after the given
+made-up address, and what known attack tools leave in their frames (an announcement like a
+Pwnagotchi's, the running numbers and a name list of ESP32 Marauder). It transmits nothing until it gets `start`, and stops by itself after the given
 time. The commands are described at the top of `rid_transmitter\src\main.cpp`.
 
 ```

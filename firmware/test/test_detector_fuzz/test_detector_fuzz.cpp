@@ -62,6 +62,8 @@ static bool chance(uint32_t one_in) {
 
 typedef std::vector<uint8_t> Bytes;
 
+static long pwnagotchis_read = 0;   // frames of the decoder test that were read as a Pwnagotchi's
+
 /* ------------------------------------ seed frames ------------------------------------ */
 
 struct Seed {
@@ -78,6 +80,15 @@ static const uint8_t NETWORK_BEACON[] = {
   '0',  '0',  '0',  '1',  0x03, 0x01, 0x06,
 };
 
+// A Pwnagotchi announcing itself: its fixed sender address, its description as element 222.
+static const uint8_t PWNAGOTCHI_BEACON[] = {
+  0x80, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD,
+  0xB8, 0x27, 0xEB, 0x12, 0x34, 0x56, 0x00, 0x00, 0,    0,    0,    0,    0,    0,    0,    0,
+  0x64, 0x00, 0x11, 0x04, 224,  4,    'i',  'd',  'i',  'd',  222,  27,   '{',  '"',  'n',  'a',
+  'm',  'e',  '"',  ':',  '"',  'f',  'u',  'z',  'z',  'y',  '"',  ',',  '"',  'v',  '"',  ':',
+  '"',  '1',  '.',  '5',  '"',  '}',  ' ',
+};
+
 static std::vector<Seed> makeSeeds() {
   std::vector<Seed> seeds = {
     SEED(det::TRANSPORT_WIFI, rid_vectors::S1_WIFI_BEACON),
@@ -92,6 +103,7 @@ static std::vector<Seed> makeSeeds() {
     SEED(det::TRANSPORT_BLE, rid_samples::BLE_BASIC_ID),
     SEED(det::TRANSPORT_BLE, rid_samples::BLE_LOCATION),
     SEED(det::TRANSPORT_WIFI, NETWORK_BEACON),
+    SEED(det::TRANSPORT_WIFI, PWNAGOTCHI_BEACON),
   };
   return seeds;
 }
@@ -263,6 +275,16 @@ static void fuzzDecoders(const std::vector<Seed>& seeds, long iterations, long c
     if (guard::readBeacon(copy.block, copy.len, beacon)) {
       CHECK(copy.len >= 36, "a beacon of %zu bytes", copy.len);
       checkText(beacon.name, sizeof(beacon.name), "beacon name");
+
+      guard::Announcement announcement;
+      memset(&announcement, 0xEE, sizeof(announcement));
+      guard::readAnnouncement(copy.block, copy.len, beacon, announcement);
+      checkText(announcement.name, sizeof(announcement.name), "announcement name");
+      checkText(announcement.unit_name, sizeof(announcement.unit_name), "unit name");
+      CHECK(announcement.pwnagotchi || announcement.unit_name[0] == 0, "a unit name without a unit");
+      if (announcement.pwnagotchi) {
+        pwnagotchis_read++;
+      }
     }
   }
 }
@@ -388,7 +410,8 @@ static void fuzzBlobs(long iterations, long accepted[3]) {
 class CheckingSink : public cmdch::Sink {
 public:
   explicit CheckingSink(size_t max_len)
-      : _max_len(max_len), messages(0), alerts(0), flood_alerts(0), karma_alerts(0), longest(0) { }
+      : _max_len(max_len), messages(0), alerts(0), flood_alerts(0), karma_alerts(0), tool_alerts(0),
+        fake_alerts(0), longest(0) { }
 
   void deliver(const char* text, bool is_alert) override {
     size_t len = strlen(text);
@@ -412,6 +435,12 @@ public:
       if (strstr(text, "karma") != NULL) {
         karma_alerts++;
       }
+      if (strncmp(text, "WIFI TOOL", 9) == 0) {
+        tool_alerts++;
+      }
+      if (strstr(text, "fake networks") != NULL) {
+        fake_alerts++;
+      }
     }
     if (len > longest) {
       longest = len;
@@ -423,6 +452,8 @@ public:
   long alerts;
   long flood_alerts;
   long karma_alerts;
+  long tool_alerts;
+  long fake_alerts;
   size_t longest;
 };
 
@@ -454,8 +485,15 @@ public:
     if (on) {
       networks.setTable(network_table, NETWORK_PLACES);
       networks.clear();
+      tools.clear();
     }
   }
+  // ... and its look-out for the traces of attack tools
+  bool takeTools(guard::ToolReport& dest, uint32_t now_millis) override {
+    tools.take(dest, now_millis);
+    return true;
+  }
+  guard::ToolCollector tools;
   static const int NETWORK_PLACES = 64;
   guard::KnownNetwork network_table[NETWORK_PLACES];
   guard::NetworkCollector networks;
@@ -631,6 +669,8 @@ struct SystemTotals {
   long alerts;
   long flood_alerts;
   long karma_alerts;
+  long tool_alerts;
+  long fake_alerts;
   size_t longest;
   uint32_t decoded;
   uint32_t rejected;
@@ -729,6 +769,32 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
                                       : (uint64_t)randomBelow(clocks) * 7919000 + (uint64_t)heard_at * 1000;
             backend.networks.add(beacon, (int8_t)(rng() & 0xFF), (uint8_t)randomBelow(16), heard_at,
                                  heard_at * 1000 + randomBelow(chance(4) ? 5000 : 50));
+
+            // the same announcement for the look-out for tools: a running number that runs,
+            // stands still or is a known tool's; now and then a name a tool would use
+            static const char* const TOOL_NAMES[] = {
+              "pwned", "MarauderOTA", "GhostNet", "01 Never gonna give you up", "02 Never gonna let you down",
+              "03 Never gonna run around", "04 and desert you", "Loading...", "Get Off My LAN", "Titanic Syncing",
+            };
+            guard::Announcement announcement;
+            memset(&announcement, 0, sizeof(announcement));
+            memcpy(announcement.network, beacon.network, 6);
+            memcpy(announcement.name, beacon.name, sizeof(announcement.name));
+            if (chance(6)) {
+              snprintf(announcement.name, sizeof(announcement.name), "%s",
+                       TOOL_NAMES[randomBelow(sizeof(TOOL_NAMES) / sizeof(TOOL_NAMES[0]))]);
+            }
+            announcement.sequence = chance(3) ? 0x6CC0 : chance(2) ? 0x0550 : (uint16_t)rng();
+            announcement.marked_repeat = chance(10);
+            if (chance(50)) {
+              announcement.pwnagotchi = true;
+              size_t unit_len = randomBelow(sizeof(announcement.unit_name));
+              for (size_t c = 0; c < unit_len; c++) {
+                announcement.unit_name[c] = (char)(0x20 + randomBelow(0x5F));
+              }
+              announcement.unit_name[unit_len] = 0;
+            }
+            backend.tools.add(announcement, (int8_t)(rng() & 0xFF), (uint8_t)randomBelow(16), heard_at);
           }
         }
       } else if (kind < 85) {
@@ -754,7 +820,9 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
       CHECK(visible >= 0 && visible <= det::TRACK_CAPACITY, "visible %d", visible);
       CHECK(tracker.logCount() <= det::LOG_CAPACITY, "log count %d", tracker.logCount());
       int attacks = guard_module.attacksNow();
-      CHECK(attacks >= 0 && attacks <= guard::INCIDENT_CAPACITY + 3, "attacks %d", attacks);
+      CHECK(attacks >= 0 && attacks <= guard::INCIDENT_CAPACITY + 4, "attacks %d", attacks);
+      int tools_nearby = guard_module.toolsNearby();
+      CHECK(tools_nearby >= 0 && tools_nearby <= guard::TOOL_CAPACITY, "tools nearby %d", tools_nearby);
       for (int i = 0; i < tracker.capacity(); i++) {
         const det::Track& track = tracker.at(i);
         CHECK(track.state <= det::TRACK_LOST, "track state %u", track.state);
@@ -787,6 +855,8 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
   totals.alerts += sink.alerts;
   totals.flood_alerts += sink.flood_alerts;
   totals.karma_alerts += sink.karma_alerts;
+  totals.tool_alerts += sink.tool_alerts;
+  totals.fake_alerts += sink.fake_alerts;
   if (sink.longest > totals.longest) {
     totals.longest = sink.longest;
   }
@@ -813,9 +883,12 @@ void runAll(uint32_t seed, long iterations, int sessions) {
     fuzzSystem(seeds, iterations / sessions, files, totals);
   }
   printf("system: %d sessions, %ld frames (%u decoded, %u rejected), %ld commands, %ld power cuts during a save -> "
-         "%ld messages (%ld alerts, %ld of them about network floods, %ld about karma), longest %zu bytes\n",
+         "%ld messages (%ld alerts, %ld of them about network floods, %ld about karma, %ld about tools nearby, "
+         "%ld about fake networks), longest %zu bytes\n",
          sessions, totals.frames, (unsigned)totals.decoded, (unsigned)totals.rejected, totals.commands, files.cuts,
-         totals.messages, totals.alerts, totals.flood_alerts, totals.karma_alerts, totals.longest);
+         totals.messages, totals.alerts, totals.flood_alerts, totals.karma_alerts, totals.tool_alerts,
+         totals.fake_alerts, totals.longest);
+  printf("tools: %ld damaged frames read as a Pwnagotchi's announcement\n", pwnagotchis_read);
   printf("OK seed %u\n", (unsigned)seed);
 }
 

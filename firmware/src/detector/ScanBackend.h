@@ -5,6 +5,7 @@
 
 #include "../guard/GuardFrames.h"
 #include "../guard/GuardNetworks.h"
+#include "../guard/GuardTools.h"
 
 // Interfaces between the detector logic and the hardware, so the logic can be tested on a PC.
 
@@ -85,6 +86,12 @@ public:
     return false;
   }
   virtual void newNetworkCrowd(bool was_a_flood) { (void)was_a_flood; }
+  // ... and the traces of known attack tools. False: this radio side does not look for them.
+  virtual bool takeTools(guard::ToolReport& dest, uint32_t now_millis) {
+    (void)dest;
+    (void)now_millis;
+    return false;
+  }
 };
 
 const uint16_t DEFAULT_UPDATE_SECS = 60;

@@ -28,7 +28,7 @@ A requirement enters the project only when it meets at least one of these condit
 | Command channel | the `NodeCmd` channel in the MeshCore app: commands, answers, alerts | Done |
 | Stored data | contacts and channels survive a restart in the middle of a save | Done |
 | Drone detection | Remote ID over WiFi and Bluetooth, WiFi networks typical of drones | Done; the range measurement in the field waits for battery power |
-| WiFi attack detection | deauthentication flood, flood of fake networks, karma, impersonating a network | In progress: deauthentication flood, flood of fake networks and karma are done |
+| WiFi attack detection | deauthentication flood, flood of fake networks, karma, impersonating a network | In progress: deauthentication flood, flood of fake networks, karma and known attack tools are done |
 | Battery power | a day of work in the field, protection of the battery | Planned |
 
 Hardware: Heltec WiFi LoRa 32 V4 (ESP32-S3 with external PSRAM memory). Base: MeshCore
@@ -50,6 +50,7 @@ needs no changes.
 | K-07 | Commands: `help`, `ping`, `status`, `testalert [s]` | Done |
 | K-08 | New functions come as separate modules, without reworking MeshCore files | Done |
 | K-09 | `status` shows the version of the module next to the version of MeshCore | Done |
+| K-10 | The module notices when its files were compiled for another firmware variant (Bluetooth or USB) than the one they are in, and stays switched off instead of reading MeshCore's data at wrong places | Done; the check itself was not tried on the hardware |
 
 ### Stored data
 
@@ -246,7 +247,7 @@ module the alert gives only the coordinates of the drone and the pilot.
 | N-04 | With detection off, the WiFi radio is off and the module behaves like the ordinary firmware | M | Done | |
 | N-06 | The Remote ID decoder does not depend on the hardware and has PC tests on reference frames | M | Done | |
 | N-07 | `det selftest` passes reference frames through the whole path, from the decoder to the alert, without using the radio | S | Done | |
-| N-08 | The module is in separate files, and the changes in MeshCore files are short hooks under `#ifdef` | M | Done | 34 lines in three files |
+| N-08 | The module is in separate files, and the changes in MeshCore files are short hooks under `#ifdef` | M | Done | 37 lines in three files |
 | N-09 | Reception is checked over the air with a test transmitter | M | Done | WiFi Beacon, NAN, Bluetooth 4 and a drone's network; without a real drone |
 
 ### Known limitations
@@ -288,7 +289,7 @@ detection and still transmits nothing.
 | Flood of fake networks (beacon flood) | Yes | Dozens of new networks within seconds, or many networks sent by one transmitter |
 | Impersonating a chosen network (evil twin) | Planned | For networks on the watch list |
 | A transmitter answering to every network name asked for (karma) | Yes | One address under many network names; it is visible only while it has somebody to answer |
-| Known tools by their characteristic frames | Planned | |
+| Known attack tools by what they leave in their frames | Yes | A Pwnagotchi nearby, a tool's own network under its default name, a few fake networks of a tool, and a hint in the other alerts. Patterns from the tools' source code |
 | Attacks on networks in the 5 GHz band | No | The radio is 2.4 GHz only |
 | Eavesdropping and other passive attacks | No | They transmit nothing |
 | WPS cracking, attacks in data frames | No | The module analyses management frames only |
@@ -313,9 +314,12 @@ detection and still transmits nothing.
 | G-13 | Impersonating a watched network: the same name from an unknown transmitter address, or with weaker protection than remembered | M | Planned | Needs the watch list (G-20…G-22) |
 | G-14 | A transmitter answering with many different network names (karma): an alert when one transmitter address gives at least 4 different network names within 60 s | S | Done | Beacons and probe responses are counted; a hidden name does not count. Works from the first second. The attack goes on while the address keeps changing its name. The alert says `karma` |
 | G-15 | Flood of login attempts at one network | C | Planned | |
-| G-16 | Known tools by their characteristic frames | S | Planned | A table of patterns in one place, like the drone patterns |
+| G-16 | Known attack tools are recognised by what they leave in their frames; the patterns are in one source file that is easy to extend | S | Done | `firmware/src/guard/ToolPatterns.cpp`, with the source of every pattern. Tools: Pwnagotchi, ESP32 Marauder, ESP8266 Deauther, aireplay-ng, bettercap, and the default network names of four more |
+| G-16a | A tool that shows itself is reported at once: a Pwnagotchi announcing itself, or a network under the name a tool gives the network it sets up for its own use | S | Done | Mentioned again every 30 minutes while it stays, and when it has not been heard for 3 minutes. Up to 4 at a time |
+| G-16b | The alerts about disconnections and about floods of networks say which known tool the frames look like | S | Done | `…, reason 2, like ESP32 Marauder`. Only a hint: it says what the frames look like, not who sends them |
 | G-17 | Flood of Bluetooth advertisements that cause pairing pop-ups | C | Planned | |
 | G-18 | Many networks from one transmitter: an alert when at least 10 different networks heard within about 10 s carry the same clock in their beacons | S | Done | Works from the first second, also for a flood already going on when `guard` is switched on and for lists shorter than 20 networks. The alert says `from one transmitter` |
+| G-19 | A few fake networks, too few for the flood rules: an alert when at least 3 networks announce themselves with a running number that stands still, or at least 3 names of one list of a known tool are heard, within 15 s | S | Done | Reported after 5 s, in which a real flood is reported by the flood rules instead. Goes on while 2 of them are heard |
 
 ### Watched networks
 
@@ -331,7 +335,7 @@ detection and still transmits nothing.
 |---|---|---|---|---|
 | G-30 | The alert says: kind of attack, name and address of the network, channel, number of frames, signal strength | M | In progress | Without the network name for now. For disconnections it also gives the direction of the frames (`from the network`, `from devices`, `both ways`) and the reason code |
 | G-31 | After the attack stops a summary comes: duration, total number of frames, strongest signal | M | Done | After 30 s of quiet |
-| G-32 | An attack that goes on does not bury the user in alerts: a reminder every 5 minutes; a shared limit of 6 alerts per minute with drone detection | M | Done | The reminder was checked in the PC tests only |
+| G-32 | An attack that goes on does not bury the user in alerts: a reminder every 5 minutes (a tool nearby: every 30 minutes); a shared limit of 6 alerts per minute with drone detection | M | Done | The reminders were checked in the PC tests only |
 | G-33 | `guard log` shows the latest events; the log survives a restart | S | Planned | |
 | G-34 | The alert shows on the OLED screen like drone alerts | M | Done | |
 
@@ -346,6 +350,13 @@ node: WIFI ATTACK: network flood, 12 networks from one transmitter, ch 11, rssi 
 node: WIFI ATTACK over: network flood, lasted 29s, 60 networks from one transmitter, ch 6, strongest rssi -48
 node: WIFI ATTACK: karma, 02:47:55:43:00:01 gives 5 network names, ch 6, rssi -52, e.g. "TEST-KARMA-05", "TEST-KARMA-04"
 node: WIFI ATTACK over: karma, 02:47:55:43:00:01, lasted 17s, 12 network names, ch 6, strongest rssi -50
+node: WIFI TOOL: Pwnagotchi nearby, name "TEST-HELTEC", ch 6, rssi -34
+node: WIFI TOOL: network "pwned" 02:47:55:44:00:01 ch 1, rssi -36, the default name of ESP8266 Deauther
+node: WIFI TOOL gone: Pwnagotchi "TEST-HELTEC", seen for 14s, strongest rssi -34
+node: WIFI ATTACK: fake networks, like ESP32 Marauder ("rick roll" list), 8 networks, ch 1, rssi -36, e.g. "08 and hurt you"
+node: WIFI ATTACK: fake networks from a tool (frames numbered alike), 5 networks, ch 2, rssi -35, e.g. "TEST-FLOOD-003"
+node: WIFI ATTACK: network flood, 15 networks from one transmitter, like ESP32 Marauder, ch 11, rssi -33, e.g. "TEST-FLOOD-052"
+node: WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 18 frames in 3 s, both ways, reason 7, like aireplay-ng, rssi -34
 ```
 
 How one transmitter is recognised (G-18): every beacon of a network carries the clock of its
@@ -362,6 +373,24 @@ single address. Measured in ordinary surroundings (5 minutes, 7 transmitters, 18
 transmitter gave exactly one name. Probe responses also enter the table of networks and the
 recognition of one transmitter (G-18), so a karma that changes its address with every name is
 reported as a flood of networks from one transmitter.
+
+How known tools are recognised (G-16, G-19). Every frame carries a running number that its
+transmitter counts up. Tools that send a prepared frame again and again leave the number of their
+template in all of them: a network whose announcements keep one number is not a network but such a
+tool, whichever it is, and a known number tells which. The patterns were taken from the tools'
+published source code on 2026-12-04:
+
+| Tool | What gives it away | Used for |
+|---|---|---|
+| Pwnagotchi | announces itself with beacons from the fixed address `de:ad:be:ef:de:ad`, without a network name, with a description of itself | `WIFI TOOL: Pwnagotchi nearby`, with the name the unit gives itself |
+| ESP32 Marauder (also on the WiFi board of a Flipper Zero) | fake networks with the running number always 1740; disconnections with the number always 4095; the name lists "rick roll" (8 names) and "funny" (12) | hint in flood alerts; fake networks below the flood thresholds |
+| ESP8266 Deauther | every deauthentication followed by a disassociation, reason code 1 | hint in disconnection alerts |
+| aireplay-ng (also behind airgeddon, wifite) | deauthentications with reason code 7, in the name of the network and of the device in turn, or to all devices | hint |
+| bettercap (the engine of a Pwnagotchi) | the same with reason code 6 | hint |
+| Default names of the tools' own networks | `pwned` (ESP8266 Deauther), `MarauderOTA` (ESP32 Marauder), `ManagementAP` (ESP32 Wi-Fi Penetration Tool), `GhostNet` (Ghost ESP), `BruceNet` (Bruce), `NEMO Free WiFi` (M5 NEMO) | `WIFI TOOL: network "…"` |
+
+A name of the "funny" list alone (e.g. `FBI Surveillance Van 4`) is also a popular real network
+name: one or two of them cause nothing.
 
 ### General requirements
 
@@ -394,6 +423,14 @@ reported as a flood of networks from one transmitter.
   heard within a minute, so with little traffic an attack may go unnoticed. One such address is
   reported at a time (the next one after the first has ended), six are followed. An access point
   that gives four or more network names under one address would be reported as karma.
+- G-16, G-19: the patterns come from the tools' source code and were tried only with the test
+  transmitter, which was built from the same sources; none of the tools was at hand. Another version
+  of a tool, or one changed by its user, may send differently: then the hint is missing, while the
+  alerts about floods (G-10…G-18) do not depend on the patterns. Whether the ESP8266 leaves the
+  running number of the Deauther's frames at zero is not known; its hint does not rely on it.
+  A default network name can be changed with one setting, and anybody can name a network `pwned`.
+  A Pwnagotchi hops through the channels as the module does: it may take a while until one of its
+  announcements is heard.
 - Checked only with the test transmitter, not with real attack tools.
 
 ## 4. Battery power (planned)
@@ -433,7 +470,7 @@ attack. How to use them: [../tools/README.md](../tools/README.md).
 | T-03 | "Possible drone" test: an access point from a computer with a network name matching a drone pattern | S | Done | |
 | T-04 | The transmitters use an openly test identifier (`TEST-…`) and work only for the time of the trials | M | Done | The transmitter broadcasts nothing without the `start` command and stops by itself after the given time |
 | T-06 | The test transmitter can pretend to be a drone's network: it announces a network with a given name and address prefix, also with a hidden name | M | Done | |
-| G-50 | The test transmitter sends test frames of attacks: disconnections, flood of networks, a network with a watched name, "karma" answers | M | In progress | Done: disconnections, flood of networks and "karma" answers (12 `TEST-KARMA-…` names from one made-up address, to a made-up device). The frames concern only made-up networks nobody is connected to |
+| G-50 | The test transmitter sends test frames of attacks: disconnections, flood of networks, a network with a watched name, "karma" answers | M | In progress | Done: disconnections, flood of networks, "karma" answers (12 `TEST-KARMA-…` names from one made-up address, to a made-up device), and the traces of known tools: an announcement like a Pwnagotchi's (named `TEST-HELTEC`), the running numbers and the "rick roll" list of ESP32 Marauder, reason code and pairs of the ESP8266 Deauther. The frames concern only made-up networks nobody is connected to |
 | G-51 | Test network to watch: an access point from a computer | S | Planned | The tool exists already (`tools/hotspot.ps1`) |
 
 ## Out of scope

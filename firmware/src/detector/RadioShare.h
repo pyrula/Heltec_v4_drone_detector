@@ -87,6 +87,9 @@ public:
     return _share._radio.takeNetworks(dest, now_millis);
   }
   void newNetworkCrowd(bool was_a_flood) override { _share._radio.newNetworkCrowd(was_a_flood); }
+  bool takeTools(guard::ToolReport& dest, uint32_t now_millis) override {
+    return _share._radio.takeTools(dest, now_millis);
+  }
 
 private:
   void updateFrameQueue() {

@@ -5,6 +5,40 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [0.3.0] - 2026-12-04
+
+### Added
+
+- Known attack tools are recognised by what they leave in their frames (`guard`). The patterns are
+  in `firmware/src/guard/ToolPatterns.cpp`, taken from the tools' source code:
+  - `WIFI TOOL: Pwnagotchi nearby` when a Pwnagotchi announces itself, and `WIFI TOOL: network "…"`
+    for a network under the default name of a tool's own network (ESP8266 Deauther, ESP32 Marauder,
+    ESP32 Wi-Fi Penetration Tool, Ghost ESP, Bruce, M5 NEMO); mentioned again every 30 minutes and
+    when gone;
+  - `WIFI ATTACK: fake networks …` for a few fake networks that are too few for the flood rules:
+    networks whose running number stands still, or names of a tool's list (ESP32 Marauder's
+    "rick roll" list has 8 networks and passed unnoticed before);
+  - a hint in the alerts about disconnections and network floods: `…, like ESP32 Marauder`.
+- `guard list` and `guard` also show the tools nearby.
+- The module notices when its object files were compiled for another firmware variant and stays
+  switched off (one more line in the patch to MeshCore: 37 lines in three files).
+- Test transmitter: `set pwn`, `set floodnames`, `set floodseq marauder`, `set deauthreason`,
+  `set deauthseq`, `set deauthpair`.
+
+### Fixed
+
+- Building: the Bluetooth and the USB variant could end up with object files of each other. The
+  module's sources lie outside the MeshCore project, and PlatformIO keeps their object files in one
+  folder shared by all environments; the two variants lay out MeshCore's data differently. Seen as
+  a nonsense `unread queue` number in `status` of a USB build and slower answers; the code affected
+  only reads that data. `scripts\build.cmd` now compiles the module anew for every variant. When
+  building by hand, delete `meshcore/.pio/build/firmware` between environments (integration guide,
+  chapter 3).
+
+### Changed
+
+- Alerts about disconnections and network floods may end in `, like <tool>`.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
@@ -52,5 +86,6 @@ The first numbered version. Built with MeshCore `companion-v1.19.0` for the Helt
 - The public documentation is in English; `docs/wymagania.md` became `docs/requirements.md` and
   `docs/integracja_meshcore.md` became `docs/meshcore_integration.md`.
 
+[0.3.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.3.0
 [0.2.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.2.0
 [0.1.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.1.0

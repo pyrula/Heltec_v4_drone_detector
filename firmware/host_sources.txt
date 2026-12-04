@@ -14,3 +14,5 @@ guard/GuardFrames.cpp
 guard/GuardModule.cpp
 guard/GuardNetworks.cpp
 guard/GuardStore.cpp
+guard/GuardTools.cpp
+guard/ToolPatterns.cpp

@@ -107,6 +107,7 @@ public:
   guard::DisconnectCollector collector;
   std::vector<guard::KnownNetwork> network_table;
   guard::NetworkCollector networks;
+  guard::ToolCollector tools;
   int crowds_started = 0;
 
   FakeRadio() : network_table(1024) { networks.setTable(network_table.data(), (int)network_table.size()); }
@@ -144,6 +145,7 @@ public:
   void setGuardListening(bool on) override {
     if (on) {
       networks.clear();
+      tools.clear();
     }
     guard_listening = on;
   }
@@ -158,6 +160,44 @@ public:
   void newNetworkCrowd(bool was_a_flood) override {
     networks.newCrowd(was_a_flood);
     crowds_started++;
+  }
+  bool takeTools(guard::ToolReport& dest, uint32_t now_millis) override {
+    tools.take(dest, now_millis);
+    return true;
+  }
+
+  // One network announces itself once, with the given running number; both the table of
+  // networks and the look-out for tools hear it. 'clock_offset': clock minus time of reception.
+  void hearAnnouncement(uint32_t now, const Address& network, const char* name, uint16_t sequence,
+                        uint64_t clock_offset, uint8_t channel = 6, int8_t rssi = -60) {
+    if (!wifi_on || !guard_listening) {
+      return;
+    }
+    guard::Beacon beacon;
+    memcpy(beacon.network, network.bytes, 6);
+    snprintf(beacon.name, sizeof(beacon.name), "%s", name);
+    beacon.clock = clock_offset + (uint64_t)now * 1000;
+    networks.add(beacon, rssi, channel, now, now * 1000);
+    guard::Announcement announcement;
+    memset(&announcement, 0, sizeof(announcement));
+    memcpy(announcement.network, network.bytes, 6);
+    snprintf(announcement.name, sizeof(announcement.name), "%s", name);
+    announcement.sequence = sequence;
+    tools.add(announcement, rssi, channel, now);
+  }
+
+  // A Pwnagotchi announces itself.
+  void hearPwnagotchi(uint32_t now, const Address& unit, const char* unit_name, uint8_t channel = 6,
+                      int8_t rssi = -60) {
+    if (!wifi_on || !guard_listening) {
+      return;
+    }
+    guard::Announcement announcement;
+    memset(&announcement, 0, sizeof(announcement));
+    memcpy(announcement.network, unit.bytes, 6);
+    announcement.pwnagotchi = true;
+    snprintf(announcement.unit_name, sizeof(announcement.unit_name), "%s", unit_name);
+    tools.add(announcement, rssi, channel, now);
   }
 
   // Networks number 'first' to 'first + count - 1' announce themselves once each.
@@ -287,6 +327,32 @@ struct Rig {
 
   void hearNames(int address, int first, int count, uint8_t channel = 6, int8_t rssi = -60) {
     radio.hearNames(now, address, first, count, channel, rssi);
+  }
+
+  // Fake networks number 'first' and up announce themselves once each, all of one
+  // transmitter and all with one running number. 'names': their names, else "Fake-<n>".
+  void hearFakes(int first, int count, uint16_t sequence, const char* const* names = NULL, uint8_t channel = 6,
+                 int8_t rssi = -60) {
+    for (int k = 0; k < count; k++) {
+      char name[40];
+      if (names != NULL) {
+        snprintf(name, sizeof(name), "%s", names[k]);
+      } else {
+        snprintf(name, sizeof(name), "Fake-%d", first + k);
+      }
+      radio.hearAnnouncement(now, numbered(first + k), name, sequence, 5000000000ull, channel, rssi);
+    }
+  }
+
+  // Real networks number 'first' and up announce themselves once each: every one with
+  // its own clock and a running number that runs.
+  void hearRealNetworks(int first, int count) {
+    for (int n = first; n < first + count; n++) {
+      char name[40];
+      snprintf(name, sizeof(name), "Net-%d", n);
+      uint16_t sequence = (uint16_t)(((now / 100) * 7 + (uint32_t)n * 13) << 4);
+      radio.hearAnnouncement(now, numbered(n), name, sequence, ownClock(n));
+    }
   }
 
   // lets time pass while one transmitter announces the same networks once a second, with
@@ -613,7 +679,7 @@ TEST(Guard, FramesToAllDevicesAreReportedSooner) {
   rig.advance(300);
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
   EXPECT_EQ(rig.sink.alerts()[0],
-            "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 4 frames in 1 s (to all devices), from the network, reason 7, rssi -50");
+            "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 4 frames in 1 s (to all devices), from the network, reason 7, like aireplay-ng, rssi -50");
 }
 
 TEST(Guard, DisassociationsAreNamedAsSuch) {
@@ -966,7 +1032,7 @@ TEST(Guard, FramesInBothDirectionsAndDifferentReasonsAreSaid) {
   rig.advance(300);
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
   EXPECT_EQ(rig.sink.alerts()[0],
-            "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 16 frames in 1 s, both ways, reason 7, rssi -45");
+            "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 16 frames in 1 s, both ways, reason 7, like aireplay-ng, rssi -45");
 
   guard::Disconnect other_reason = heardDisconnect(HOME, guard::DISCONNECT_DEAUTH, false, 1);
   other_reason.sequence = 999;
@@ -2393,4 +2459,982 @@ TEST(GuardNames, EveryTextFitsOneMessage) {
   EXPECT_LE(strlen(text), 154u) << text;
   guard::describeNamesOver(names, text, sizeof(text));
   EXPECT_LE(strlen(text), 154u) << text;
+}
+
+/* --------------------------------- known attack tools --------------------------------- */
+
+namespace {
+
+const Address PWNAGOTCHI_SENDER = { { 0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD } };
+const Address UNIT = { { 0xB8, 0x27, 0xEB, 0x12, 0x34, 0x56 } };
+const uint16_t MARAUDER_BEACON_NUMBER = 0x6CC0;   // bytes c0 6c
+const uint16_t MARAUDER_DISCONNECT_NUMBER = 0xFFF0;   // bytes f0 ff
+
+const char* const RICK_ROLL[8] = {
+  "01 Never gonna give you up", "02 Never gonna let you down", "03 Never gonna run around", "04 and desert you",
+  "05 Never gonna make you cry", "06 Never gonna say goodbye", "07 Never gonna tell a lie", "08 and hurt you",
+};
+
+Bytes element(uint8_t type, const std::string& content) {
+  Bytes bytes;
+  bytes.push_back(type);
+  bytes.push_back((uint8_t)content.size());
+  bytes.insert(bytes.end(), content.begin(), content.end());
+  return bytes;
+}
+
+Bytes joined(const Bytes& first, const Bytes& second) {
+  Bytes all = first;
+  all.insert(all.end(), second.begin(), second.end());
+  return all;
+}
+
+// A beacon as a Pwnagotchi sends it: its fixed address as the sender, the unit's own as the third.
+Bytes pwnagotchiFrame(const Address& unit, const Bytes& elements, const Address& sender = PWNAGOTCHI_SENDER) {
+  Bytes frame = beaconFrame(unit, elements);
+  memcpy(&frame[10], sender.bytes, 6);
+  return frame;
+}
+
+guard::Announcement announcementOf(const Bytes& frame) {
+  guard::Beacon beacon;
+  EXPECT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  guard::Announcement announcement;
+  memset(&announcement, 0xEE, sizeof(announcement));
+  guard::readAnnouncement(frame.data(), frame.size(), beacon, announcement);
+  return announcement;
+}
+
+guard::Announcement heardAnnouncement(int n, const char* name, uint16_t sequence) {
+  guard::Announcement announcement;
+  memset(&announcement, 0, sizeof(announcement));
+  memcpy(announcement.network, numbered(n).bytes, 6);
+  snprintf(announcement.name, sizeof(announcement.name), "%s", name);
+  announcement.sequence = sequence;
+  return announcement;
+}
+
+guard::DisconnectTraits traits(uint16_t reason, bool deauth, bool disassoc, bool from_network, bool from_devices,
+                               bool to_everyone = false) {
+  guard::DisconnectTraits result;
+  memset(&result, 0, sizeof(result));
+  result.reason = reason;
+  result.deauth = deauth;
+  result.disassoc = disassoc;
+  result.from_network = from_network;
+  result.from_devices = from_devices;
+  result.to_everyone = to_everyone;
+  return result;
+}
+
+}  // namespace
+
+TEST(ToolPatterns, EveryToolHasAName) {
+  for (int tool = guard::TOOL_NONE + 1; tool < guard::TOOL_COUNT; tool++) {
+    EXPECT_GT(strlen(guard::toolName((uint8_t)tool)), 3u) << tool;
+  }
+  EXPECT_STREQ("", guard::toolName(guard::TOOL_NONE));
+  EXPECT_STREQ("", guard::toolName(guard::TOOL_COUNT));
+  EXPECT_STREQ("", guard::toolName(255));
+  EXPECT_STREQ("ESP32 Marauder", guard::toolName(guard::TOOL_MARAUDER));
+}
+
+TEST(ToolPatterns, ThePwnagotchisAddressAndElements) {
+  EXPECT_TRUE(guard::isPwnagotchiSender(PWNAGOTCHI_SENDER.bytes));
+  EXPECT_FALSE(guard::isPwnagotchiSender(HOME.bytes));
+  for (int type = 0; type < 256; type++) {
+    EXPECT_EQ(type >= 222 && type <= 226, guard::isPwnagotchiElement((uint8_t)type)) << type;
+  }
+}
+
+TEST(ToolPatterns, TheNumberMarauderWritesIntoItsFakeNetworks) {
+  EXPECT_EQ(guard::TOOL_MARAUDER, guard::toolOfBeaconNumber(MARAUDER_BEACON_NUMBER));
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfBeaconNumber(0));
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfBeaconNumber(0x6CC1));
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfBeaconNumber(MARAUDER_DISCONNECT_NUMBER));
+}
+
+TEST(ToolPatterns, DisconnectsOfMarauderAreKnownByTheirStandingNumber) {
+  guard::DisconnectTraits marauder = traits(2, true, false, true, false);
+  marauder.number_stands = true;
+  marauder.sequence = MARAUDER_DISCONNECT_NUMBER;
+  EXPECT_EQ(guard::TOOL_MARAUDER, guard::toolOfDisconnects(marauder));
+
+  marauder.number_stands = false;   // a few frames that happen to carry it
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfDisconnects(marauder));
+  marauder.number_stands = true;
+  marauder.sequence = 0x0010;
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfDisconnects(marauder));
+}
+
+TEST(ToolPatterns, DisconnectsOfTheOtherToolsAreKnownByReasonAndDirection) {
+  // ESP8266 Deauther: both kinds of frame, reason 1
+  EXPECT_EQ(guard::TOOL_DEAUTHER, guard::toolOfDisconnects(traits(1, true, true, true, true)));
+  EXPECT_EQ(guard::TOOL_DEAUTHER, guard::toolOfDisconnects(traits(1, true, true, true, false, true)));
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfDisconnects(traits(1, true, false, true, true)));
+  // aireplay-ng: deauthentications with reason 7, both ways or to everyone
+  EXPECT_EQ(guard::TOOL_AIREPLAY, guard::toolOfDisconnects(traits(7, true, false, true, true)));
+  EXPECT_EQ(guard::TOOL_AIREPLAY, guard::toolOfDisconnects(traits(7, true, false, true, false, true)));
+  // bettercap: the same with reason 6
+  EXPECT_EQ(guard::TOOL_BETTERCAP, guard::toolOfDisconnects(traits(6, true, false, true, true)));
+}
+
+TEST(ToolPatterns, AnAccessPointSpeakingForItselfLooksLikeNoTool) {
+  // reasons 6 and 7 are what access points give themselves: to one device, in their own name
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfDisconnects(traits(7, true, false, true, false)));
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfDisconnects(traits(6, true, false, true, false)));
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfDisconnects(traits(7, false, true, true, true)));   // disassociations
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfDisconnects(traits(0, true, false, true, true)));   // no reason readable
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfDisconnects(traits(3, true, false, true, true)));
+}
+
+TEST(ToolPatterns, NamesOfTheListsAreFoundExactly) {
+  guard::ListedName found;
+  ASSERT_TRUE(guard::findListedName("01 Never gonna give you up", found));
+  EXPECT_EQ(guard::TOOL_MARAUDER, found.tool);
+  EXPECT_EQ(guard::LIST_RICK_ROLL, found.list);
+  EXPECT_EQ(0, found.index);
+  ASSERT_TRUE(guard::findListedName("08 and hurt you", found));
+  EXPECT_EQ(7, found.index);
+  ASSERT_TRUE(guard::findListedName("Winternet is Coming", found));
+  EXPECT_EQ(guard::LIST_FUNNY, found.list);
+  EXPECT_EQ(11, found.index);
+
+  EXPECT_FALSE(guard::findListedName("", found));
+  EXPECT_FALSE(guard::findListedName("01 Never gonna give you u", found));
+  EXPECT_FALSE(guard::findListedName("01 never gonna give you up", found));
+  EXPECT_FALSE(guard::findListedName("Home WiFi", found));
+
+  EXPECT_STREQ("rick roll", guard::listName(guard::LIST_RICK_ROLL));
+  EXPECT_STREQ("funny", guard::listName(guard::LIST_FUNNY));
+  EXPECT_STREQ("", guard::listName(guard::LIST_NONE));
+  EXPECT_EQ(guard::TOOL_MARAUDER, guard::toolOfList(guard::LIST_FUNNY));
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfList(guard::LIST_NONE));
+}
+
+TEST(ToolPatterns, EveryListedNameFitsANetworkNameAndIsFoundOnce) {
+  int found_names = 0;
+  for (uint8_t list = 1; list < guard::LIST_COUNT; list++) {
+    EXPECT_GT(strlen(guard::listName(list)), 0u);
+  }
+  for (const char* name : RICK_ROLL) {
+    guard::ListedName found;
+    ASSERT_TRUE(guard::findListedName(name, found)) << name;
+    EXPECT_LT(strlen(name), guard::NETWORK_NAME_SIZE);
+    EXPECT_LT(found.index, guard::LIST_MAX_NAMES);
+    found_names++;
+  }
+  EXPECT_EQ(8, found_names);
+}
+
+TEST(ToolPatterns, TheToolsOwnNetworksAreKnownByTheirDefaultNames) {
+  EXPECT_EQ(guard::TOOL_DEAUTHER, guard::toolOfOwnNetwork("pwned"));
+  EXPECT_EQ(guard::TOOL_MARAUDER, guard::toolOfOwnNetwork("MarauderOTA"));
+  EXPECT_EQ(guard::TOOL_PENTEST_ESP32, guard::toolOfOwnNetwork("ManagementAP"));
+  EXPECT_EQ(guard::TOOL_GHOST_ESP, guard::toolOfOwnNetwork("GhostNet"));
+  EXPECT_EQ(guard::TOOL_BRUCE, guard::toolOfOwnNetwork("BruceNet"));
+  EXPECT_EQ(guard::TOOL_NEMO, guard::toolOfOwnNetwork("NEMO Free WiFi"));
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfOwnNetwork("pwned2"));
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfOwnNetwork("Pwned"));
+  EXPECT_EQ(guard::TOOL_NONE, guard::toolOfOwnNetwork(""));
+}
+
+/* ------------------------------ reading an announcement ------------------------------ */
+
+TEST(GuardTools, ReadsTheRunningNumberAndTheRepeatMark) {
+  Bytes frame = beaconFrame(HOME, nameElement("Home"));
+  frame[22] = 0xC0;
+  frame[23] = 0x6C;
+  guard::Announcement announcement = announcementOf(frame);
+  EXPECT_EQ(0x6CC0, announcement.sequence);
+  EXPECT_FALSE(announcement.marked_repeat);
+  EXPECT_FALSE(announcement.pwnagotchi);
+  EXPECT_STREQ("Home", announcement.name);
+  EXPECT_EQ(0, memcmp(announcement.network, HOME.bytes, 6));
+  EXPECT_STREQ("", announcement.unit_name);
+
+  frame[1] |= 0x08;
+  EXPECT_TRUE(announcementOf(frame).marked_repeat);
+}
+
+TEST(GuardTools, RecognisesAPwnagotchiAndReadsTheNameItGivesItself) {
+  Bytes elements = joined(element(224, "0123456789abcdef"),
+                          element(222, "{\"name\":\"pwny\",\"version\":\"1.5.5\",\"pwnd_tot\":42}"));
+  guard::Announcement announcement = announcementOf(pwnagotchiFrame(UNIT, elements));
+  EXPECT_TRUE(announcement.pwnagotchi);
+  EXPECT_STREQ("pwny", announcement.unit_name);
+  EXPECT_EQ(0, memcmp(announcement.network, UNIT.bytes, 6));
+  EXPECT_STREQ("", announcement.name);
+
+  // the same text as another program writes it, with spaces
+  elements = element(222, "{\"epoch\": 3, \"name\" : \"second one\", \"x\": 1}");
+  EXPECT_STREQ("second one", announcementOf(pwnagotchiFrame(UNIT, elements)).unit_name);
+}
+
+TEST(GuardTools, ThePwnagotchisAddressAloneIsNotEnough) {
+  // somebody's access point with that address as a joke: a network like any other
+  guard::Announcement announcement = announcementOf(pwnagotchiFrame(UNIT, nameElement("dead beef")));
+  EXPECT_FALSE(announcement.pwnagotchi);
+  EXPECT_STREQ("dead beef", announcement.name);
+
+  // its elements from another sender: not one either
+  Bytes elements = element(222, "{\"name\":\"pwny\"}");
+  EXPECT_FALSE(announcementOf(pwnagotchiFrame(UNIT, elements, HOME)).pwnagotchi);
+
+  // and it announces itself in beacons, not in answers
+  Bytes answer = pwnagotchiFrame(UNIT, elements);
+  answer[0] = 0x50;
+  EXPECT_FALSE(announcementOf(answer).pwnagotchi);
+}
+
+TEST(GuardTools, APwnagotchiWhoseNameCannotBeReadIsStillOne) {
+  // compressed description
+  Bytes elements = joined(element(223, "\x01"), element(222, "x\x9c\"name\":\"zzz\""));
+  guard::Announcement announcement = announcementOf(pwnagotchiFrame(UNIT, elements));
+  EXPECT_TRUE(announcement.pwnagotchi);
+  EXPECT_STREQ("", announcement.unit_name);
+
+  // no description at all, only its identity
+  announcement = announcementOf(pwnagotchiFrame(UNIT, element(224, "0123456789abcdef")));
+  EXPECT_TRUE(announcement.pwnagotchi);
+  EXPECT_STREQ("", announcement.unit_name);
+
+  // a description without a name, with a name that is not text, with the word inside other text
+  EXPECT_STREQ("", announcementOf(pwnagotchiFrame(UNIT, element(222, "{\"version\":\"1\"}"))).unit_name);
+  EXPECT_STREQ("", announcementOf(pwnagotchiFrame(UNIT, element(222, "{\"name\":17}"))).unit_name);
+  EXPECT_STREQ("", announcementOf(pwnagotchiFrame(UNIT, element(222, "{\"x\":\"a \\\"name\\\" b\"}"))).unit_name);
+  EXPECT_STREQ("", announcementOf(pwnagotchiFrame(UNIT, element(222, "{\"nickname\":\"nick\"}"))).unit_name);
+  EXPECT_STREQ("", announcementOf(pwnagotchiFrame(UNIT, element(222, "{\"name\""))).unit_name);
+  EXPECT_STREQ("", announcementOf(pwnagotchiFrame(UNIT, element(222, ""))).unit_name);
+}
+
+TEST(GuardTools, AHostileUnitNameIsMadeSafe) {
+  // unprintable bytes, a backslash, and no end
+  std::string text = "{\"name\":\"a";
+  text += '\x01';
+  text += "b\\c";
+  text += '\xFF';
+  guard::Announcement announcement = announcementOf(pwnagotchiFrame(UNIT, element(222, text)));
+  EXPECT_STREQ("a?b?c?", announcement.unit_name);
+
+  // longer than a network name: cut
+  std::string long_text = "{\"name\":\"" + std::string(200, 'n') + "\"}";
+  announcement = announcementOf(pwnagotchiFrame(UNIT, element(222, long_text)));
+  EXPECT_EQ(std::string(32, 'n'), announcement.unit_name);
+
+  // only the first piece of the description is looked at
+  Bytes two_pieces = joined(element(222, "{\"version\":\"1\","), element(222, "\"name\":\"late\"}"));
+  EXPECT_STREQ("", announcementOf(pwnagotchiFrame(UNIT, two_pieces)).unit_name);
+}
+
+TEST(GuardTools, ElementsCutShortAreNotReadBeyondTheFrame) {
+  Bytes elements = element(222, "{\"name\":\"pwny\"}");
+  Bytes frame = pwnagotchiFrame(UNIT, elements);
+  for (size_t len = 36; len <= frame.size(); len++) {
+    Bytes exact(frame.begin(), frame.begin() + (long)len);   // its own block: reading beyond it is caught
+    guard::Beacon beacon;
+    ASSERT_TRUE(guard::readBeacon(exact.data(), exact.size(), beacon));
+    guard::Announcement announcement;
+    guard::readAnnouncement(exact.data(), exact.size(), beacon, announcement);
+    EXPECT_EQ(len == frame.size(), announcement.pwnagotchi) << len;
+  }
+  // an element that claims more than is there
+  Bytes lying = pwnagotchiFrame(UNIT, Bytes{ 222, 200, '{', '"' });
+  EXPECT_FALSE(announcementOf(lying).pwnagotchi);
+}
+
+/* --------------------------------- counting the traces --------------------------------- */
+
+TEST(ToolCollector, ANetworkWhoseNumberStandsStillIsNoticed) {
+  guard::ToolCollector collector;
+  guard::ToolReport report;
+
+  collector.add(heardAnnouncement(1, "Fake", 0x1230), -60, 6, 1000);
+  collector.take(report, 1100);
+  EXPECT_EQ(0, report.standing_now);   // one announcement says nothing yet
+
+  collector.add(heardAnnouncement(1, "Fake", 0x1230), -55, 3, 1200);
+  collector.take(report, 1300);
+  EXPECT_EQ(1, report.standing_now);
+  EXPECT_EQ(1, report.standing_heard);
+  EXPECT_EQ(guard::TOOL_NONE, report.standing_tool);
+  EXPECT_EQ(-55, report.standing_rssi);
+  EXPECT_EQ(3, report.standing_channel);
+  EXPECT_STREQ("Fake", report.standing_name);
+
+  collector.take(report, 1500);   // nothing new heard, but it is still there
+  EXPECT_EQ(1, report.standing_now);
+  EXPECT_EQ(0, report.standing_heard);
+}
+
+TEST(ToolCollector, ANumberThatRunsIsARealTransmitter) {
+  guard::ToolCollector collector;
+  guard::ToolReport report;
+  for (int i = 0; i < 50; i++) {
+    collector.add(heardAnnouncement(1, "Home", (uint16_t)(i << 4)), -60, 6, 1000 + (uint32_t)i * 100);
+  }
+  collector.take(report, 7000);
+  EXPECT_EQ(0, report.standing_now);
+  EXPECT_EQ(0, report.standing_heard);
+
+  // one that stood still and then runs again is no longer counted
+  collector.add(heardAnnouncement(2, "Odd", 0x0500), -60, 6, 7000);
+  collector.add(heardAnnouncement(2, "Odd", 0x0500), -60, 6, 7100);
+  collector.take(report, 7200);
+  EXPECT_EQ(1, report.standing_now);
+  collector.add(heardAnnouncement(2, "Odd", 0x0510), -60, 6, 7300);
+  collector.take(report, 7400);
+  EXPECT_EQ(0, report.standing_now);
+}
+
+TEST(ToolCollector, AFrameSentAgainCarriesItsNumberAgainAndRightlySo) {
+  guard::ToolCollector collector;
+  guard::ToolReport report;
+  collector.add(heardAnnouncement(1, "Home", 0x0500), -60, 6, 1000);
+  guard::Announcement again = heardAnnouncement(1, "Home", 0x0500);
+  again.marked_repeat = true;
+  for (int i = 0; i < 5; i++) {
+    collector.add(again, -60, 6, 1001 + (uint32_t)i);
+  }
+  collector.take(report, 1100);
+  EXPECT_EQ(0, report.standing_now);
+}
+
+TEST(ToolCollector, StandingNetworksAreCountedAndForgottenWhenTheyGoQuiet) {
+  guard::ToolCollector collector;
+  guard::ToolReport report;
+  for (int pass = 0; pass < 2; pass++) {
+    for (int n = 0; n < 5; n++) {
+      collector.add(heardAnnouncement(n, "Fake", 0x0770), -60, 6, 1000 + (uint32_t)pass * 500);
+    }
+  }
+  collector.take(report, 2000);
+  EXPECT_EQ(5, report.standing_now);
+  EXPECT_EQ(5, report.standing_heard);
+
+  // two of them keep going, the others stop
+  for (uint32_t at = 3000; at <= 20000; at += 1000) {
+    collector.add(heardAnnouncement(0, "Fake", 0x0770), -60, 6, at);
+    collector.add(heardAnnouncement(1, "Fake", 0x0770), -60, 6, at);
+  }
+  collector.take(report, 20000);
+  EXPECT_EQ(2, report.standing_now);
+
+  collector.take(report, 20000 + (guard::TOOL_RECENT_SECONDS + 2) * 1024);
+  EXPECT_EQ(0, report.standing_now);
+
+  // one that comes back has to show its number twice again
+  collector.add(heardAnnouncement(0, "Fake", 0x0770), -60, 6, 60000);
+  collector.take(report, 60100);
+  EXPECT_EQ(0, report.standing_now);
+  collector.add(heardAnnouncement(0, "Fake", 0x0770), -60, 6, 60200);
+  collector.take(report, 60300);
+  EXPECT_EQ(1, report.standing_now);
+}
+
+TEST(ToolCollector, TheNumberOfAKnownToolNamesIt) {
+  guard::ToolCollector collector;
+  guard::ToolReport report;
+  collector.add(heardAnnouncement(1, "x", MARAUDER_BEACON_NUMBER), -60, 6, 1000);
+  collector.take(report, 1100);
+  EXPECT_EQ(1, report.numbered_heard);   // counted whichever network it was of
+  EXPECT_EQ(guard::TOOL_MARAUDER, report.numbered_tool);
+  EXPECT_EQ(0, report.standing_now);
+
+  collector.add(heardAnnouncement(1, "x", MARAUDER_BEACON_NUMBER), -60, 6, 1200);
+  collector.take(report, 1300);
+  EXPECT_EQ(1, report.standing_now);
+  EXPECT_EQ(guard::TOOL_MARAUDER, report.standing_tool);
+
+  collector.take(report, 1400);
+  EXPECT_EQ(0, report.numbered_heard);
+  EXPECT_EQ(guard::TOOL_NONE, report.numbered_tool);
+}
+
+TEST(ToolCollector, ManyRealNetworksNeverLookLikeATool) {
+  guard::ToolCollector collector;
+  guard::ToolReport report;
+  // far more networks than places, heard over and over, each counting its number up
+  for (int pass = 0; pass < 40; pass++) {
+    for (int n = 0; n < 500; n++) {
+      collector.add(heardAnnouncement(n, "Net", (uint16_t)((pass * 3 + n) << 4)), -60, 6, 1000 + (uint32_t)pass * 100);
+    }
+    collector.take(report, 1050 + (uint32_t)pass * 100);
+    ASSERT_EQ(0, report.standing_now) << pass;
+    ASSERT_EQ(0, report.standing_heard) << pass;
+  }
+}
+
+TEST(ToolCollector, NamesOfAToolsListAreCountedPerListAndForgotten) {
+  guard::ToolCollector collector;
+  guard::ToolReport report;
+  collector.add(heardAnnouncement(1, RICK_ROLL[0], 0x0010), -60, 6, 1000);
+  collector.add(heardAnnouncement(2, RICK_ROLL[1], 0x0020), -50, 11, 1000);
+  collector.add(heardAnnouncement(1, RICK_ROLL[0], 0x0030), -60, 6, 1100);   // the same name again
+  collector.add(heardAnnouncement(3, "FBI Surveillance Van 4", 0x0040), -70, 1, 1100);
+  collector.add(heardAnnouncement(4, "Home", 0x0050), -40, 6, 1100);
+  collector.take(report, 1200);
+  EXPECT_EQ(2, report.listed_now);
+  EXPECT_EQ(guard::LIST_RICK_ROLL, report.listed_list);
+  EXPECT_EQ(guard::TOOL_MARAUDER, report.listed_tool);
+  EXPECT_EQ(4, report.listed_heard);
+  EXPECT_EQ(-50, report.listed_rssi);
+  EXPECT_EQ(11, report.listed_channel);
+  EXPECT_STREQ("FBI Surveillance Van 4", report.listed_name);
+
+  collector.add(heardAnnouncement(5, RICK_ROLL[7], 0x0060), -60, 6, 5000);
+  collector.take(report, 5100);
+  EXPECT_EQ(3, report.listed_now);
+  EXPECT_EQ(1, report.listed_heard);
+
+  // the first two were last heard 15 s ago and more: only the third is left, then none
+  collector.take(report, 1100 + (guard::TOOL_RECENT_SECONDS + 2) * 1024);
+  EXPECT_EQ(1, report.listed_now);
+  collector.take(report, 5000 + (guard::TOOL_RECENT_SECONDS + 2) * 1024);
+  EXPECT_EQ(0, report.listed_now);
+  EXPECT_EQ(guard::LIST_NONE, report.listed_list);
+}
+
+TEST(ToolCollector, AToolsOwnNetworkAndAPwnagotchiAreHandedOn) {
+  guard::ToolCollector collector;
+  guard::ToolReport report;
+  collector.take(report, 1000);
+  EXPECT_EQ(0, report.own_heard);
+  EXPECT_EQ(0, report.pwnagotchi_heard);
+
+  collector.add(heardAnnouncement(7, "pwned", 0x0010), -70, 1, 1000);
+  collector.add(heardAnnouncement(7, "pwned", 0x0020), -62, 2, 1100);
+  guard::Announcement unit;
+  memset(&unit, 0, sizeof(unit));
+  memcpy(unit.network, UNIT.bytes, 6);
+  unit.pwnagotchi = true;
+  snprintf(unit.unit_name, sizeof(unit.unit_name), "pwny");
+  collector.add(unit, -80, 4, 1000);
+  unit.unit_name[0] = 0;   // the next one's name could not be read: the one known stays
+  collector.add(unit, -75, 5, 1100);
+  collector.take(report, 1200);
+
+  EXPECT_EQ(2, report.own_heard);
+  EXPECT_EQ(guard::TOOL_DEAUTHER, report.own_tool);
+  EXPECT_EQ(0, memcmp(report.own_address, numbered(7).bytes, 6));
+  EXPECT_STREQ("pwned", report.own_name);
+  EXPECT_EQ(-62, report.own_rssi);
+  EXPECT_EQ(2, report.own_channel);
+
+  EXPECT_EQ(2, report.pwnagotchi_heard);
+  EXPECT_EQ(0, memcmp(report.pwnagotchi_unit, UNIT.bytes, 6));
+  EXPECT_STREQ("pwny", report.pwnagotchi_name);
+  EXPECT_EQ(-75, report.pwnagotchi_rssi);
+  EXPECT_EQ(5, report.pwnagotchi_channel);
+  EXPECT_EQ(0, report.standing_now);   // a Pwnagotchi's frames are not looked at as a network's
+
+  collector.take(report, 1300);
+  EXPECT_EQ(0, report.own_heard);
+  EXPECT_EQ(0, report.pwnagotchi_heard);
+}
+
+TEST(ToolCollector, ClearForgetsEverything) {
+  guard::ToolCollector collector;
+  guard::ToolReport report;
+  for (int pass = 0; pass < 2; pass++) {
+    for (int n = 0; n < 3; n++) {
+      collector.add(heardAnnouncement(n, RICK_ROLL[n], 0x0770), -60, 6, 1000);
+    }
+  }
+  collector.clear();
+  collector.take(report, 1100);
+  EXPECT_EQ(0, report.standing_now);
+  EXPECT_EQ(0, report.listed_now);
+  EXPECT_EQ(0, report.numbered_heard);
+}
+
+TEST(ToolCollector, CountersStopAtTheirLimitAndTimeMayWrapAround) {
+  guard::ToolCollector collector;
+  guard::ToolReport report;
+  for (int i = 0; i < 70000; i++) {
+    collector.add(heardAnnouncement(1, RICK_ROLL[0], MARAUDER_BEACON_NUMBER), -60, 6, 1000);
+  }
+  collector.take(report, 1100);
+  EXPECT_EQ(65535, report.standing_heard);
+  EXPECT_EQ(65535, report.numbered_heard);
+  EXPECT_EQ(65535, report.listed_heard);
+
+  // across the wrap of the millisecond counter
+  guard::ToolCollector late;
+  late.add(heardAnnouncement(1, "x", 0x0100), -60, 6, 0xFFFFFF00u);
+  late.add(heardAnnouncement(1, "x", 0x0100), -60, 6, 0x00000100u);
+  late.take(report, 0x00000200u);
+  EXPECT_EQ(1, report.standing_now);
+}
+
+/* ------------------------------- what the guard makes of it ------------------------------- */
+
+TEST(GuardTools, APwnagotchiNearbyIsToldAtOnce) {
+  Rig rig;
+  rig.run("guard on");
+  rig.radio.hearPwnagotchi(rig.now, UNIT, "pwny", 4, -63);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI TOOL: Pwnagotchi nearby, name \"pwny\", ch 4, rssi -63");
+  EXPECT_EQ(1, rig.guard_module.toolsNearby());
+  EXPECT_EQ(0, rig.guard_module.attacksNow());
+
+  // heard again and again: nothing more to say
+  for (int i = 0; i < 20; i++) {
+    rig.radio.hearPwnagotchi(rig.now, UNIT, "pwny", 4, -63);
+    rig.advance(5000);
+  }
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);
+}
+
+TEST(GuardTools, APwnagotchiWithoutAReadableNameIsToldToo) {
+  Rig rig;
+  rig.run("guard on");
+  rig.radio.hearPwnagotchi(rig.now, UNIT, "", 11, -70);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI TOOL: Pwnagotchi nearby, ch 11, rssi -70");
+}
+
+TEST(GuardTools, AToolThatStaysIsMentionedAgainRarelyAndThatItIsGone) {
+  Rig rig;
+  rig.run("guard on");
+  uint32_t until = rig.now + guard::TOOL_REMINDER_MILLIS + 20000;
+  while (rig.now < until) {
+    rig.radio.hearPwnagotchi(rig.now, UNIT, "pwny", 4, rig.now < 600000 ? -63 : -51);
+    rig.advance(10000);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(rig.sink.alerts()[1], "WIFI TOOL still here: Pwnagotchi \"pwny\", 30m 00s, ch 4, strongest rssi -51");
+
+  // silence shorter than the limit: both sides hop through the channels
+  rig.advance(guard::TOOL_GONE_MILLIS - 20000);
+  EXPECT_EQ(rig.sink.alerts().size(), 2u);
+  rig.radio.hearPwnagotchi(rig.now, UNIT, "pwny", 4, -70);
+  rig.advance(guard::TOOL_GONE_MILLIS - 20000);
+  EXPECT_EQ(rig.sink.alerts().size(), 2u);
+
+  rig.advance(30000);
+  ASSERT_EQ(rig.sink.alerts().size(), 3u);
+  EXPECT_EQ(rig.sink.alerts()[2].find("WIFI TOOL gone: Pwnagotchi \"pwny\", seen for "), 0u) << rig.sink.alerts()[2];
+  EXPECT_NE(rig.sink.alerts()[2].find(", strongest rssi -51"), std::string::npos);
+  EXPECT_EQ(0, rig.guard_module.toolsNearby());
+
+  // when it comes back, it is new again
+  rig.radio.hearPwnagotchi(rig.now, UNIT, "pwny", 4, -63);
+  rig.advance(300);
+  EXPECT_EQ(rig.sink.alerts().size(), 4u);
+}
+
+TEST(GuardTools, AToolsOwnNetworkIsToldWithItsDefaultName) {
+  Rig rig;
+  rig.run("guard on");
+  rig.radio.hearAnnouncement(rig.now, numbered(7), "pwned", 0x0010, ownClock(7), 1, -58);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0],
+            "WIFI TOOL: network \"pwned\" 02:99:00:00:00:07 ch 1, rssi -58, the default name of ESP8266 Deauther");
+
+  std::string list = rig.run("guard list");
+  EXPECT_NE(list.find("1. network \"pwned\" (ESP8266 Deauther), "), std::string::npos) << list;
+  std::string status = rig.run("guard");
+  EXPECT_NE(status.find("attacks now: 0 | tools nearby: 1 | alerts: 1"), std::string::npos) << status;
+}
+
+TEST(GuardTools, SeveralToolsAreFollowedSeparatelyAndTheSameOneOnce) {
+  Rig rig;
+  rig.run("guard on");
+  rig.radio.hearAnnouncement(rig.now, numbered(7), "pwned", 0x0010, ownClock(7));
+  rig.advance(300);
+  rig.radio.hearAnnouncement(rig.now, numbered(8), "MarauderOTA", 0x0010, ownClock(8));
+  rig.advance(300);
+  rig.radio.hearPwnagotchi(rig.now, UNIT, "pwny");
+  rig.advance(300);
+  rig.radio.hearAnnouncement(rig.now, numbered(7), "pwned", 0x0020, ownClock(7));
+  rig.advance(300);
+  EXPECT_EQ(rig.sink.alerts().size(), 3u);
+  EXPECT_EQ(3, rig.guard_module.toolsNearby());
+
+  // more of them than can be followed: the extra ones are told once a place is free
+  rig.radio.hearAnnouncement(rig.now, numbered(9), "GhostNet", 0x0010, ownClock(9));
+  rig.advance(300);
+  rig.radio.hearAnnouncement(rig.now, numbered(10), "BruceNet", 0x0010, ownClock(10));
+  rig.advance(300);
+  EXPECT_EQ(guard::TOOL_CAPACITY, rig.guard_module.toolsNearby());
+  EXPECT_EQ(rig.sink.alerts().size(), 4u);
+}
+
+TEST(GuardTools, AnOrdinaryNetworkIsNoTool) {
+  Rig rig;
+  rig.run("guard on");
+  for (int i = 0; i < 100; i++) {
+    rig.hearRealNetworks(0, 30);
+    rig.advance(500);
+  }
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  EXPECT_EQ(0, rig.guard_module.toolsNearby());
+}
+
+TEST(GuardTools, AFewFakeNetworksAreFoundByTheirStandingNumber) {
+  Rig rig;
+  rig.startAndLearn(10);
+  for (int i = 0; i < 9; i++) {
+    rig.hearRealNetworks(0, 10);
+    rig.hearFakes(100, 3, 0x1230);
+    rig.advance(500);
+  }
+  EXPECT_TRUE(rig.sink.alerts().empty());   // a flood would be told by the flood rules by now
+
+  for (int i = 0; i < 6; i++) {
+    rig.hearRealNetworks(0, 10);
+    rig.hearFakes(100, 3, 0x1230);
+    rig.advance(500);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0],
+            "WIFI ATTACK: fake networks from a tool (frames numbered alike), 3 networks, ch 6, rssi -60, e.g. \"Fake-102\"");
+  EXPECT_EQ(1, rig.guard_module.attacksNow());
+}
+
+TEST(GuardTools, TwoNetworksWithAStandingNumberAreNotEnough) {
+  Rig rig;
+  rig.startAndLearn(10);
+  for (int i = 0; i < 60; i++) {
+    rig.hearRealNetworks(0, 10);
+    rig.hearFakes(100, 2, 0x1230);
+    rig.advance(500);
+  }
+  EXPECT_TRUE(rig.sink.alerts().empty());
+}
+
+TEST(GuardTools, TheNumberOfAKnownToolIsNamed) {
+  Rig rig;
+  rig.run("guard on");   // needs no knowledge of the surroundings
+  for (int i = 0; i < 15; i++) {
+    rig.hearFakes(100, 5, MARAUDER_BEACON_NUMBER, NULL, 3, -48);
+    rig.advance(500);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0],
+            "WIFI ATTACK: fake networks, like ESP32 Marauder, 5 networks, ch 3, rssi -48, e.g. \"Fake-104\"");
+}
+
+TEST(GuardTools, TheRickRollListIsFoundAlthoughItIsTooShortForAFlood) {
+  Rig rig;
+  rig.startAndLearn(10);
+  for (int i = 0; i < 15; i++) {
+    rig.hearRealNetworks(0, 10);
+    rig.hearFakes(100, 8, MARAUDER_BEACON_NUMBER, RICK_ROLL, 1, -50);
+    rig.advance(500);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: fake networks, like ESP32 Marauder (\"rick roll\" list), 8 networks, "
+                                  "ch 1, rssi -50, e.g. \"08 and hurt you\"");
+}
+
+TEST(GuardTools, NamesOfAListAreEnoughWithoutAStandingNumber) {
+  Rig rig;
+  rig.run("guard on");
+  for (int i = 0; i < 15; i++) {
+    for (int k = 0; k < 4; k++) {   // sent by something that numbers its frames properly
+      uint16_t sequence = (uint16_t)((i * 4 + k) << 4);
+      rig.radio.hearAnnouncement(rig.now, numbered(100 + k), RICK_ROLL[k], sequence, ownClock(100 + k));
+    }
+    rig.advance(500);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0].find("WIFI ATTACK: fake networks, like ESP32 Marauder (\"rick roll\" list), 4 networks"),
+            0u)
+      << rig.sink.alerts()[0];
+}
+
+TEST(GuardTools, OneOrTwoFunnyNamesMayBeSomebodysRealNetworks) {
+  Rig rig;
+  rig.run("guard on");
+  const char* const two_names[2] = { "FBI Surveillance Van 4", "Get Off My LAN" };
+  for (int i = 0; i < 120; i++) {
+    for (int k = 0; k < 2; k++) {
+      uint16_t sequence = (uint16_t)((i * 2 + k) << 4);
+      rig.radio.hearAnnouncement(rig.now, numbered(100 + k), two_names[k], sequence, ownClock(100 + k));
+    }
+    rig.advance(500);
+  }
+  EXPECT_TRUE(rig.sink.alerts().empty());
+}
+
+TEST(GuardTools, FakeNetworksGoOnWhileTwoAreHeardAndEndWithASummary) {
+  Rig rig;
+  rig.run("guard on");
+  for (int i = 0; i < 15; i++) {
+    rig.hearFakes(100, 6, MARAUDER_BEACON_NUMBER);
+    rig.advance(500);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+
+  // four of them stop; the two that are left keep it going, quietly
+  for (int i = 0; i < 120; i++) {
+    rig.hearFakes(100, 2, MARAUDER_BEACON_NUMBER);
+    rig.advance(500);
+  }
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);
+  std::string list = rig.run("guard list");
+  EXPECT_NE(list.find("1. fake networks, like ESP32 Marauder, "), std::string::npos) << list;
+  EXPECT_NE(list.find(", 6 networks, ch 6, strongest rssi -60"), std::string::npos) << list;
+
+  rig.advance(guard::ATTACK_OVER_MILLIS + 20000);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(rig.sink.alerts()[1].find("WIFI ATTACK over: fake networks, like ESP32 Marauder, lasted 1m "), 0u)
+      << rig.sink.alerts()[1];
+  EXPECT_NE(rig.sink.alerts()[1].find(", 6 networks, ch 6, strongest rssi -60"), std::string::npos);
+  EXPECT_EQ(0, rig.guard_module.attacksNow());
+}
+
+TEST(GuardTools, FakeNetworksThatLastAreRemindedOf) {
+  Rig rig;
+  rig.run("guard on");
+  uint32_t until = rig.now + guard::REMINDER_MILLIS + 20000;
+  while (rig.now < until) {
+    rig.hearFakes(100, 4, 0x0AA0);
+    rig.advance(1000);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(rig.sink.alerts()[1].find("WIFI ATTACK goes on: fake networks from a tool (frames numbered alike), 5m "), 0u)
+      << rig.sink.alerts()[1];
+}
+
+TEST(GuardTools, AFloodTakesWhatIsKnownOfTheToolAsItsHint) {
+  Rig rig;
+  rig.run("guard on");
+  for (int i = 0; i < 20; i++) {
+    rig.hearFakes(100, 12, MARAUDER_BEACON_NUMBER, NULL, 11, -40);
+    rig.advance(500);
+  }
+  // one alert, by the flood rule, which says more; no second one about "fake networks"
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0].find("WIFI ATTACK: network flood, 12 networks from one transmitter, like ESP32 Marauder, "
+                                      "ch 11, rssi -40"),
+            0u)
+      << rig.sink.alerts()[0];
+  EXPECT_EQ(1, rig.guard_module.attacksNow());
+
+  rig.advance(guard::ATTACK_OVER_MILLIS + 20000);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_NE(rig.sink.alerts()[1].find("12 networks from one transmitter, like ESP32 Marauder, ch 11"), std::string::npos)
+      << rig.sink.alerts()[1];
+}
+
+TEST(GuardTools, AFloodOfAToolsListSaysWhichList) {
+  Rig rig;
+  rig.run("guard on");
+  const char* names[12];
+  for (int k = 0; k < 12; k++) {
+    names[k] = RICK_ROLL[k % 8];   // twelve networks, the eight names among them
+  }
+  for (int i = 0; i < 6; i++) {
+    rig.hearFakes(100, 12, MARAUDER_BEACON_NUMBER, names);
+    rig.advance(500);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_NE(rig.sink.alerts()[0].find("12 networks from one transmitter, like ESP32 Marauder (\"rick roll\" list), ch 6"),
+            std::string::npos)
+      << rig.sink.alerts()[0];
+}
+
+TEST(GuardTools, AFloodWithNumbersThatRunGetsNoHint) {
+  Rig rig;
+  rig.run("guard on");
+  for (int i = 0; i < 6; i++) {
+    rig.hearOneTransmitter(100, 12);
+    for (int k = 0; k < 12; k++) {
+      guard::Announcement announcement = heardAnnouncement(100 + k, "Fake", (uint16_t)((i * 12 + k) << 4));
+      rig.radio.tools.add(announcement, -60, 6, rig.now);
+    }
+    rig.advance(500);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0].find("like"), std::string::npos) << rig.sink.alerts()[0];
+}
+
+TEST(GuardTools, DisconnectsWithMaraudersStandingNumberSayWhatTheyLookLike) {
+  Rig rig;
+  rig.run("guard on");
+  for (int i = 0; i < 12; i++) {
+    guard::Disconnect frame = heardDisconnect(HOME, guard::DISCONNECT_DEAUTH, true, 2);
+    frame.sequence = MARAUDER_DISCONNECT_NUMBER;
+    rig.radio.collector.add(frame, -47, 6);
+  }
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 12 frames in 1 s (to all devices), "
+                                  "from the network, reason 2, like ESP32 Marauder, rssi -47");
+}
+
+TEST(GuardTools, DisconnectsInPairsWithReasonOneLookLikeTheDeauther) {
+  Rig rig;
+  rig.run("guard on");
+  for (int i = 0; i < 6; i++) {
+    rig.radio.collector.add(heardDisconnect(HOME, guard::DISCONNECT_DEAUTH, true, 1), -47, 6);
+    rig.radio.collector.add(heardDisconnect(HOME, guard::DISCONNECT_DISASSOC, true, 1), -47, 6);
+  }
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_NE(rig.sink.alerts()[0].find(", reason 1, like ESP8266 Deauther, rssi -47"), std::string::npos)
+      << rig.sink.alerts()[0];
+}
+
+TEST(GuardTools, ARouterSendingManyDisconnectsItselfGetsNoToolsName) {
+  Rig rig;
+  rig.run("guard on");
+  for (int i = 0; i < 12; i++) {   // to one device, in its own name, numbers running
+    guard::Disconnect frame = heardDisconnect(HOME, guard::DISCONNECT_DEAUTH, false, 7);
+    frame.sequence = (uint16_t)(i << 4);
+    rig.radio.collector.add(frame, -47, 6);
+  }
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0].find("like"), std::string::npos) << rig.sink.alerts()[0];
+}
+
+TEST(GuardTools, SwitchingOffForgetsToolsAndFakeNetworksWithoutSummaries) {
+  Rig rig;
+  rig.run("guard on");
+  rig.radio.hearPwnagotchi(rig.now, UNIT, "pwny");
+  for (int i = 0; i < 15; i++) {
+    rig.hearFakes(100, 5, MARAUDER_BEACON_NUMBER);
+    rig.advance(500);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  rig.run("guard off");
+  rig.advance(guard::TOOL_GONE_MILLIS + 60000);
+  EXPECT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(0, rig.guard_module.toolsNearby());
+  EXPECT_EQ(0, rig.guard_module.attacksNow());
+
+  // switched on again, it starts from nothing: one announcement with that number says nothing
+  rig.run("guard on");
+  rig.hearFakes(100, 5, MARAUDER_BEACON_NUMBER);
+  rig.advance(10000);
+  EXPECT_EQ(rig.sink.alerts().size(), 2u);
+}
+
+TEST(GuardTools, EveryTextAboutToolsFitsOneMessage) {
+  char text[cmdch::MAX_MESSAGE_LEN];
+  const std::string longest_name(32, 'W');
+
+  for (int tool = guard::TOOL_NONE; tool < guard::TOOL_COUNT; tool++) {
+    for (int own = 0; own < 2; own++) {
+      guard::ToolNearby nearby;
+      memset(&nearby, 0, sizeof(nearby));
+      nearby.tool = (uint8_t)tool;
+      nearby.own_network = own == 1;
+      memset(nearby.address, 0xFF, 6);
+      snprintf(nearby.name, sizeof(nearby.name), "%s", longest_name.c_str());
+      nearby.strongest_rssi = -128;
+      nearby.channel = 13;
+      nearby.last_frame_at = 0xFFFFFFFFu;
+      guard::describeTool(nearby, text, sizeof(text));
+      EXPECT_LE(strlen(text), 154u) << text;
+      guard::describeToolStillHere(nearby, 0xFFFFFFFFu, text, sizeof(text));
+      EXPECT_LE(strlen(text), 154u) << text;
+      guard::describeToolGone(nearby, text, sizeof(text));
+      EXPECT_LE(strlen(text), 154u) << text;
+    }
+
+    for (int list = guard::LIST_NONE; list < guard::LIST_COUNT; list++) {
+      guard::FakeNetworks fakes;
+      memset(&fakes, 0, sizeof(fakes));
+      fakes.tool = (uint8_t)tool;
+      fakes.list = (uint8_t)list;
+      fakes.networks = 0xFFFFFFFFu;
+      fakes.strongest_rssi = -128;
+      fakes.channel = 13;
+      fakes.last_frame_at = 0xFFFFFFFFu;
+      snprintf(fakes.example, sizeof(fakes.example), "%s", longest_name.c_str());
+      guard::describeFakes(fakes, text, sizeof(text));
+      EXPECT_LE(strlen(text), 154u) << text;
+      guard::describeFakesGoingOn(fakes, 0xFFFFFFFFu, text, sizeof(text));
+      EXPECT_LE(strlen(text), 154u) << text;
+      guard::describeFakesOver(fakes, text, sizeof(text));
+      EXPECT_LE(strlen(text), 154u) << text;
+
+      for (int one = 0; one < 2; one++) {
+        guard::NetworkFlood flood;
+        memset(&flood, 0, sizeof(flood));
+        flood.tool = (uint8_t)tool;
+        flood.list = (uint8_t)list;
+        flood.networks = 0xFFFFFFFFu;
+        flood.clock_networks = 0xFFFFFFFFu;
+        flood.one_transmitter = one == 1;
+        flood.clock_channel = 13;
+        flood.clock_rssi = -128;
+        flood.strongest_rssi = -128;
+        flood.last_frame_at = 0xFFFFFFFFu;
+        flood.recent_new.in_this_half = 0xFFFFFFFFu;
+        flood.recent_new.half_started = 0xFFFFFFF0u;
+        snprintf(flood.example, sizeof(flood.example), "%s", longest_name.c_str());
+        guard::describeFlood(flood, 0xFFFFFFFFu, text, sizeof(text));
+        EXPECT_LE(strlen(text), 154u) << text;
+        guard::describeFloodGoingOn(flood, 0xFFFFFFFFu, text, sizeof(text));
+        EXPECT_LE(strlen(text), 154u) << text;
+        guard::describeFloodOver(flood, text, sizeof(text));
+        EXPECT_LE(strlen(text), 154u) << text;
+      }
+    }
+  }
+
+  // disconnects: the longest wording of everything, with a tool's name
+  guard::Incident incident;
+  memset(&incident, 0, sizeof(incident));
+  memset(incident.network, 0xFF, 6);
+  incident.channel = 13;
+  incident.strongest_rssi = -128;
+  incident.frames = 0xFFFFFFFFu;
+  incident.to_everyone = 0xFFFFFFFFu;
+  incident.deauth = 0x7FFFFFFFu;   // both kinds
+  incident.from_network = 0xFFFFFFFFu;
+  incident.reason = 1;
+  incident.repeats = 0xFFFFFFFFu;
+  incident.last_frame_at = 0xFFFFFFFFu;
+  incident.recent_frames.in_this_half = 0xFFFFFFFFu;
+  incident.recent_frames.half_started = 0xFFFFFFF0u;
+  guard::describeAttack(incident, false, 0xFFFFFFFFu, text, sizeof(text));
+  EXPECT_LE(strlen(text), 154u) << text;
+  guard::describeAttackGoingOn(incident, false, 0xFFFFFFFFu, text, sizeof(text));
+  EXPECT_LE(strlen(text), 154u) << text;
+  guard::describeAttackOver(incident, false, text, sizeof(text));
+  EXPECT_LE(strlen(text), 154u) << text;
+}
+
+// The firmware gives the guard the radio through a RadioShare (the detector uses the same
+// radio): everything the guard asks the radio for has to get through it.
+TEST(GuardTools, TheGuardHearsOfToolsThroughTheSharedRadioToo) {
+  CaptureSink sink;
+  FakeRadio radio;
+  det::RadioShare share(radio);
+  det::RadioUser guard_user(share, 2, false);
+  FakeGuardStore store;
+  guard::GuardModule guard_module(guard_user, store);
+  cmdch::CommandChannel channel(sink, 154);
+  guard_module.begin();
+  channel.addModule(&guard_module);
+  uint32_t now = 1000;
+  channel.loop(now);
+  channel.submit("guard on", 8);
+  channel.loop(now);
+
+  for (int i = 0; i < 20; i++) {
+    radio.hearPwnagotchi(now, UNIT, "pwny");
+    for (int k = 0; k < 4; k++) {   // fake networks too few for a flood, with a standing number
+      radio.hearAnnouncement(now, numbered(100 + k), RICK_ROLL[k], MARAUDER_BEACON_NUMBER, 5000000000ull);
+    }
+    for (int step = 0; step < 5; step++) {
+      now += 100;
+      channel.loop(now);
+    }
+  }
+  std::vector<std::string> alerts = sink.alerts();
+  ASSERT_EQ(alerts.size(), 2u);
+  EXPECT_EQ(alerts[0], "WIFI TOOL: Pwnagotchi nearby, name \"pwny\", ch 6, rssi -60");
+  EXPECT_EQ(alerts[1].find("WIFI ATTACK: fake networks, like ESP32 Marauder (\"rick roll\" list), 4 networks"), 0u)
+      << alerts[1];
 }

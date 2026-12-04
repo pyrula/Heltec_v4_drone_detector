@@ -37,6 +37,10 @@
 //   set deauthrepeats <0..7>  send every frame that many more times, marked as a repetition with
 //                          the same running number: what a router does when a device does not answer
 //   set deauthboth on|off  send in the name of the network and of the device in turn, as attack tools do
+//   set deauthreason <1..65535>  the reason code given (default 7, as aireplay-ng gives)
+//   set deauthseq run|marauder|zero  the running number of the frames: counted up (default), or
+//                          always 4095 as ESP32 Marauder writes it, or always 0
+//   set deauthpair on|off  follow every frame with a disassociation, as the ESP8266 Deauther does
 //
 // It can also announce networks that do not exist, as a "beacon flood" tool does: open networks
 // named TEST-FLOOD-..., from made-up addresses 02:47:55:42:xx:xx, on the beacon channel.
@@ -44,8 +48,11 @@
 //   set floodcount <1..200>  how many networks the list has (default 60); they are announced in turn
 //   set floodrate <1..400> beacons per second, all networks together (default 100)
 //   set floodrandom on|off a new made-up address and name with every beacon instead of a list
-//   set floodseq run|stop  the running number of the frames: counted up by the WiFi driver
-//                          (default), or always zero, as tools that send a fixed template do
+//   set floodseq run|stop|marauder  the running number of the frames: counted up by the WiFi driver
+//                          (default), or always zero, as tools that send a fixed template do, or
+//                          always 1740, the number in ESP32 Marauder's template
+//   set floodnames test|rickroll  the names of the list: TEST-FLOOD-... (default), or the eight
+//                          names of ESP32 Marauder's "rick roll" list in turn
 //
 // And it can play the "karma" trick: one made-up address, 02:47:55:43:00:01, that announces itself
 // under one network name after the other (TEST-KARMA-01 to -12), as an attacker does who answers
@@ -53,6 +60,12 @@
 //   set karma on|off       such answers (default off)
 //   set karmarate <1..100> answers per second (default 10); each one carries the next name
 //   set karmaloud on|off   send them as beacons to everybody instead of as answers to one device
+//
+// To test the recognition of known attack tools it can announce itself the way a Pwnagotchi does:
+// a beacon from that tool's fixed address de:ad:be:ef:de:ad, with a description that names it
+// "TEST-HELTEC". A real Pwnagotchi nearby would see a peer of that name, nothing more.
+//   set pwn on|off         such announcements, two a second (default off)
+// A tool's own network under its default name: set ssid pwned, set net on.
 //
 // (The clock value inside the beacons cannot be chosen: the ESP32 writes its own clock into every
 // beacon it sends, whatever the frame handed to it says. Measured on 2026-12-04. So all the made-up
@@ -84,6 +97,15 @@ extern "C" {
 #define MAX_SECONDS        600
 #define SECONDS_2019       1546300800UL   // Remote ID time starts on 2019-01-01
 
+// The running number of the frames we send ourselves.
+enum SequenceMode : uint8_t {
+  SEQUENCE_RUNS,       // counted up, as a real transmitter does
+  SEQUENCE_ZERO,       // always 0
+  SEQUENCE_MARAUDER,   // what ESP32 Marauder's templates hold: 1740 in beacons, 4095 in disconnects
+};
+
+#define PWNAGOTCHI_MILLIS  500      // time between the announcements of the made-up Pwnagotchi
+
 struct Config {
   bool wifi_beacon = true;
   bool wifi_nan = true;
@@ -107,16 +129,22 @@ struct Config {
   bool deauth_spread = false;                    // a different made-up network in every frame
   uint32_t deauth_repeats = 0;                   // repetitions of every frame
   bool deauth_both = false;                      // in the name of the network and of the device in turn
+  uint16_t deauth_reason = 7;
+  uint8_t deauth_sequence = SEQUENCE_RUNS;       // SequenceMode
+  bool deauth_pair = false;                      // every frame followed by a disassociation
 
   bool flood = false;                            // beacons of made-up networks
   uint32_t flood_count = 60;                     // networks in the list
   uint32_t flood_rate = 100;                     // beacons per second, all networks together
   bool flood_random = false;                     // a new address with every beacon
-  bool flood_sequence_runs = true;               // the frames' running number advances
+  uint8_t flood_sequence = SEQUENCE_RUNS;        // SequenceMode
+  bool flood_rick_roll = false;                  // names of Marauder's list instead of TEST-FLOOD-...
 
   bool karma = false;                            // one address under many network names
   uint32_t karma_rate = 10;                      // frames per second
   bool karma_loud = false;                       // as beacons instead of answers to a search
+
+  bool pwnagotchi = false;                       // announcements the way a Pwnagotchi sends them
 };
 
 static Config config;
@@ -130,6 +158,7 @@ static uint32_t next_ble_at = 0;
 static uint32_t next_net_at = 0;
 static uint32_t next_deauth_at = 0;
 static uint32_t next_karma_at = 0;
+static uint32_t next_pwnagotchi_at = 0;
 static uint32_t flood_started_at = 0;
 static uint32_t flood_due = 0;   // beacons that should have gone out since the start
 
@@ -148,6 +177,7 @@ static uint32_t net_sent = 0;
 static uint32_t deauth_sent = 0;
 static uint32_t flood_sent = 0;
 static uint32_t karma_sent = 0;
+static uint32_t pwnagotchi_sent = 0;
 static uint32_t tx_errors = 0;
 
 static char line[96];
@@ -332,15 +362,29 @@ static void sendFloodBeacon() {
   } else {
     list_index = (list_index + 1) % config.flood_count;
     address[5] = (uint8_t)list_index;
-    snprintf(name, sizeof(name), "TEST-FLOOD-%03u", (unsigned)(list_index + 1));
+    if (config.flood_rick_roll) {
+      // the list in ESP32 Marauder's WiFiScan.h; with floodcount 8 exactly what that tool announces
+      static const char* const RICK_ROLL[8] = {
+        "01 Never gonna give you up", "02 Never gonna let you down", "03 Never gonna run around",
+        "04 and desert you",          "05 Never gonna make you cry", "06 Never gonna say goodbye",
+        "07 Never gonna tell a lie",  "08 and hurt you",
+      };
+      snprintf(name, sizeof(name), "%s", RICK_ROLL[list_index % 8]);
+    } else {
+      snprintf(name, sizeof(name), "TEST-FLOOD-%03u", (unsigned)(list_index + 1));
+    }
   }
   int len = (int)buildBeacon(address, name, strlen(name));
-  if (config.flood_sequence_runs) {
+  if (config.flood_sequence == SEQUENCE_RUNS) {
     sendRaw(config.channel, len, flood_sent);   // the driver numbers the frames
     return;
   }
+  if (config.flood_sequence == SEQUENCE_MARAUDER) {
+    frame_buffer[22] = 0xC0;   // as in that tool's beacon template
+    frame_buffer[23] = 0x6C;
+  }
   esp_wifi_set_channel(config.channel, WIFI_SECOND_CHAN_NONE);
-  if (esp_wifi_80211_tx(WIFI_IF_STA, frame_buffer, len, false) == ESP_OK) {   // false: the zero in the frame stays
+  if (esp_wifi_80211_tx(WIFI_IF_STA, frame_buffer, len, false) == ESP_OK) {   // false: the number in the frame stays
     flood_sent++;
   } else {
     tx_errors++;
@@ -357,6 +401,54 @@ static void sendKarma() {
   snprintf(name, sizeof(name), "TEST-KARMA-%02u", (unsigned)(name_index + 1));
   size_t len = buildBeacon(ADDRESS, name, strlen(name), config.karma_loud ? NULL : ASKING_DEVICE);
   sendRaw(config.channel, (int)len, karma_sent);
+}
+
+// A beacon the way a Pwnagotchi announces itself to others of its kind (pwngrid, wifi/pack.go):
+// from the fixed address de:ad:be:ef:de:ad, this board's address as the third one, no network
+// name, an identity and a description of itself as JSON text.
+static void sendPwnagotchi() {
+  static const uint8_t SIGNATURE_ADDRESS[6] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD };
+  static const char IDENTITY[] = "TEST: not a real unit, a test transmitter";
+  static const char DESCRIPTION[] =
+    "{\"name\":\"TEST-HELTEC\",\"version\":\"test\",\"identity\":\"TEST\",\"pwnd_run\":0,\"pwnd_tot\":0,"
+    "\"uptime\":1,\"epoch\":1,\"policy\":{}}";
+  uint8_t own_address[6];
+  esp_read_mac(own_address, ESP_MAC_WIFI_STA);
+
+  size_t n = 0;
+  frame_buffer[n++] = 0x80;   // beacon
+  frame_buffer[n++] = 0x00;
+  frame_buffer[n++] = 0x00;   // duration
+  frame_buffer[n++] = 0x00;
+  memset(&frame_buffer[n], 0xFF, 6);   // to everybody
+  n += 6;
+  memcpy(&frame_buffer[n], SIGNATURE_ADDRESS, 6);
+  n += 6;
+  memcpy(&frame_buffer[n], own_address, 6);
+  n += 6;
+  frame_buffer[n++] = 0x00;   // running number: that tool leaves it at zero
+  frame_buffer[n++] = 0x00;
+  memset(&frame_buffer[n], 0, 8);   // clock (the chip writes its own)
+  n += 8;
+  frame_buffer[n++] = 0x64;   // interval 100
+  frame_buffer[n++] = 0x00;
+  frame_buffer[n++] = 0x11;   // capabilities 1041, as in pwngrid
+  frame_buffer[n++] = 0x04;
+  frame_buffer[n++] = 224;    // identity
+  frame_buffer[n++] = (uint8_t)(sizeof(IDENTITY) - 1);
+  memcpy(&frame_buffer[n], IDENTITY, sizeof(IDENTITY) - 1);
+  n += sizeof(IDENTITY) - 1;
+  frame_buffer[n++] = 222;    // description
+  frame_buffer[n++] = (uint8_t)(sizeof(DESCRIPTION) - 1);
+  memcpy(&frame_buffer[n], DESCRIPTION, sizeof(DESCRIPTION) - 1);
+  n += sizeof(DESCRIPTION) - 1;
+
+  esp_wifi_set_channel(config.channel, WIFI_SECOND_CHAN_NONE);
+  if (esp_wifi_80211_tx(WIFI_IF_STA, frame_buffer, (int)n, false) == ESP_OK) {
+    pwnagotchi_sent++;
+  } else {
+    tx_errors++;
+  }
 }
 
 // The WiFi library refuses to send deauthentication frames: it asks this function first.
@@ -396,10 +488,13 @@ static void sendDisconnect() {
   memcpy(&frame_buffer[n], network, 6);   // network address
   n += 6;
   running_number = (uint16_t)((running_number + 1) & 0x0FFF);
-  frame_buffer[n++] = (uint8_t)(running_number << 4);   // our own running number, so repetitions can repeat it
-  frame_buffer[n++] = (uint8_t)(running_number >> 4);
-  frame_buffer[n++] = 0x07;   // reason 7, the one attack tools usually give
-  frame_buffer[n++] = 0x00;
+  uint16_t number = config.deauth_sequence == SEQUENCE_MARAUDER ? 0x0FFF   // bytes f0 ff, as in that tool's template
+                    : config.deauth_sequence == SEQUENCE_ZERO   ? 0
+                                                                : running_number;
+  frame_buffer[n++] = (uint8_t)(number << 4);   // our own running number, so repetitions can repeat it
+  frame_buffer[n++] = (uint8_t)(number >> 4);
+  frame_buffer[n++] = (uint8_t)(config.deauth_reason & 0xFF);
+  frame_buffer[n++] = (uint8_t)(config.deauth_reason >> 8);
 
   esp_wifi_set_channel(config.channel, WIFI_SECOND_CHAN_NONE);
   for (uint32_t copy = 0; copy <= config.deauth_repeats; copy++) {
@@ -407,6 +502,15 @@ static void sendDisconnect() {
       frame_buffer[1] |= 0x08;   // "this is a repetition"
     }
     // false: the driver must not replace our running number with its own
+    if (esp_wifi_80211_tx(WIFI_IF_STA, frame_buffer, (int)n, false) == ESP_OK) {
+      deauth_sent++;
+    } else {
+      tx_errors++;
+    }
+  }
+  if (config.deauth_pair) {
+    frame_buffer[0] = 0xA0;   // the same frame as a disassociation
+    frame_buffer[1] = 0x00;
     if (esp_wifi_80211_tx(WIFI_IF_STA, frame_buffer, (int)n, false) == ESP_OK) {
       deauth_sent++;
     } else {
@@ -493,21 +597,24 @@ static void stopTransmitting(const char* why) {
   stopWifi();
   digitalWrite(LED_PIN, LOW);
   Serial.printf("STOPPED (%s): %u beacons, %u nan, %u ble updates, %u network beacons, %u disconnects, "
-                "%u flood beacons, %u karma, %u errors\n",
+                "%u flood beacons, %u karma, %u pwnagotchi, %u errors\n",
                 why, (unsigned)beacons_sent, (unsigned)nan_sent, (unsigned)ble_updates, (unsigned)net_sent,
-                (unsigned)deauth_sent, (unsigned)flood_sent, (unsigned)karma_sent, (unsigned)tx_errors);
+                (unsigned)deauth_sent, (unsigned)flood_sent, (unsigned)karma_sent, (unsigned)pwnagotchi_sent,
+                (unsigned)tx_errors);
 }
 
 static void startTransmitting(uint32_t seconds) {
   if (transmitting) {
     stopTransmitting("restart");
   }
-  if ((config.wifi_beacon || config.wifi_nan || config.net || config.deauth || config.flood || config.karma) &&
+  if ((config.wifi_beacon || config.wifi_nan || config.net || config.deauth || config.flood || config.karma ||
+       config.pwnagotchi) &&
       !startWifi()) {
     Serial.println("ERROR: WiFi did not start");
     return;
   }
   beacons_sent = nan_sent = ble_updates = net_sent = deauth_sent = flood_sent = karma_sent = tx_errors = 0;
+  pwnagotchi_sent = 0;
   fillStaticData();
   started_at = millis();
   stop_at = started_at + seconds * 1000UL;
@@ -516,14 +623,16 @@ static void startTransmitting(uint32_t seconds) {
   next_net_at = started_at;
   next_deauth_at = started_at;
   next_karma_at = started_at;
+  next_pwnagotchi_at = started_at;
   flood_started_at = started_at;
   flood_due = 0;
   ble_message_index = 0;
   transmitting = true;
-  Serial.printf("STARTED for %u s: id %s, wifi %d nan %d ble %d net %d deauth %d flood %d karma %d, interval %u ms, "
-                "channel %u\n",
+  Serial.printf("STARTED for %u s: id %s, wifi %d nan %d ble %d net %d deauth %d flood %d karma %d pwn %d, "
+                "interval %u ms, channel %u\n",
                 (unsigned)seconds, config.id, config.wifi_beacon, config.wifi_nan, config.ble, config.net,
-                config.deauth, config.flood, config.karma, (unsigned)config.interval_ms, (unsigned)config.channel);
+                config.deauth, config.flood, config.karma, config.pwnagotchi, (unsigned)config.interval_ms,
+                (unsigned)config.channel);
 }
 
 static bool parseOnOff(const char* text, bool& value) {
@@ -536,6 +645,16 @@ static bool parseOnOff(const char* text, bool& value) {
     return true;
   }
   return false;
+}
+
+// "runs", "stands still at 0", or "stands still at <the number of Marauder's template>"
+static const char* sequenceText(uint8_t mode, const char* marauder_number) {
+  static char text[32];
+  if (mode == SEQUENCE_RUNS) {
+    return "runs";
+  }
+  snprintf(text, sizeof(text), "stands still at %s", mode == SEQUENCE_MARAUDER ? marauder_number : "0");
+  return text;
 }
 
 static void printStatus() {
@@ -558,6 +677,9 @@ static void printStatus() {
                 config.deauth_all ? "all devices" : "one made-up device",
                 config.deauth_spread ? "64 made-up networks in turn" : "the made-up network 02:47:55:41:52:44",
                 (unsigned)config.deauth_repeats, config.deauth_both ? "both ways" : "from the network");
+  Serial.printf("DISCONNECT FRAMES reason %u, running number %s%s\n", (unsigned)config.deauth_reason,
+                sequenceText(config.deauth_sequence, "4095"),
+                config.deauth_pair ? ", each followed by a disassociation" : "");
   if (config.flood_random) {
     Serial.printf("FLOOD %s, %u beacons per second, a new made-up network with every beacon\n",
                   config.flood ? "on" : "off", (unsigned)config.flood_rate);
@@ -565,13 +687,17 @@ static void printStatus() {
     Serial.printf("FLOOD %s, %u beacons per second, %u made-up networks in turn\n", config.flood ? "on" : "off",
                   (unsigned)config.flood_rate, (unsigned)config.flood_count);
   }
-  Serial.printf("FLOOD BEACONS running number %s\n", config.flood_sequence_runs ? "runs" : "stands still");
+  Serial.printf("FLOOD BEACONS running number %s, names %s\n", sequenceText(config.flood_sequence, "1740"),
+                config.flood_rick_roll ? "of the \"rick roll\" list" : "TEST-FLOOD-...");
   Serial.printf("KARMA %s, %u per second, 12 names in turn from 02:47:55:43:00:01, as %s\n", config.karma ? "on" : "off",
                 (unsigned)config.karma_rate, config.karma_loud ? "beacons" : "answers to a made-up device");
+  Serial.printf("PWNAGOTCHI %s, 2 per second, named TEST-HELTEC, from DE:AD:BE:EF:DE:AD\n",
+                config.pwnagotchi ? "on" : "off");
   Serial.printf("SENT %u beacons, %u nan, %u ble updates, %u network beacons, %u disconnects, %u flood beacons, "
-                "%u karma, %u errors\n",
+                "%u karma, %u pwnagotchi, %u errors\n",
                 (unsigned)beacons_sent, (unsigned)nan_sent, (unsigned)ble_updates, (unsigned)net_sent,
-                (unsigned)deauth_sent, (unsigned)flood_sent, (unsigned)karma_sent, (unsigned)tx_errors);
+                (unsigned)deauth_sent, (unsigned)flood_sent, (unsigned)karma_sent, (unsigned)pwnagotchi_sent,
+                (unsigned)tx_errors);
 }
 
 static void handleSet(char* name, char* value) {
@@ -658,10 +784,42 @@ static void handleSet(char* name, char* value) {
       config.karma_rate = (uint32_t)rate;
     }
   } else if (strcmp(name, "floodseq") == 0) {
-    ok = strcmp(value, "run") == 0 || strcmp(value, "stop") == 0;
-    if (ok) {
-      config.flood_sequence_runs = strcmp(value, "run") == 0;
+    ok = true;
+    if (strcmp(value, "run") == 0) {
+      config.flood_sequence = SEQUENCE_RUNS;
+    } else if (strcmp(value, "stop") == 0) {
+      config.flood_sequence = SEQUENCE_ZERO;
+    } else if (strcmp(value, "marauder") == 0) {
+      config.flood_sequence = SEQUENCE_MARAUDER;
+    } else {
+      ok = false;
     }
+  } else if (strcmp(name, "floodnames") == 0) {
+    ok = strcmp(value, "test") == 0 || strcmp(value, "rickroll") == 0;
+    if (ok) {
+      config.flood_rick_roll = strcmp(value, "rickroll") == 0;
+    }
+  } else if (strcmp(name, "deauthseq") == 0) {
+    ok = true;
+    if (strcmp(value, "run") == 0) {
+      config.deauth_sequence = SEQUENCE_RUNS;
+    } else if (strcmp(value, "zero") == 0) {
+      config.deauth_sequence = SEQUENCE_ZERO;
+    } else if (strcmp(value, "marauder") == 0) {
+      config.deauth_sequence = SEQUENCE_MARAUDER;
+    } else {
+      ok = false;
+    }
+  } else if (strcmp(name, "deauthreason") == 0) {
+    long reason = atol(value);
+    ok = reason >= 1 && reason <= 65535;
+    if (ok) {
+      config.deauth_reason = (uint16_t)reason;
+    }
+  } else if (strcmp(name, "deauthpair") == 0) {
+    ok = parseOnOff(value, config.deauth_pair);
+  } else if (strcmp(name, "pwn") == 0) {
+    ok = parseOnOff(value, config.pwnagotchi);
   } else if (strcmp(name, "floodcount") == 0) {
     long count = atol(value);
     ok = count >= 1 && count <= 200;
@@ -792,6 +950,11 @@ void loop() {
   if (config.karma && (int32_t)(now - next_karma_at) >= 0) {
     next_karma_at = now + 1000 / config.karma_rate;
     sendKarma();
+  }
+
+  if (config.pwnagotchi && (int32_t)(now - next_pwnagotchi_at) >= 0) {
+    next_pwnagotchi_at = now + PWNAGOTCHI_MILLIS;
+    sendPwnagotchi();
   }
 
   if (config.flood) {

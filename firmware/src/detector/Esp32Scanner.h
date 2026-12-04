@@ -42,6 +42,7 @@ public:
   void setGuardListening(bool on) override;
   bool takeDisconnects(guard::DisconnectReport& dest) override;
   bool takeNetworks(guard::NetworkReport& dest, uint32_t now_millis) override;
+  bool takeTools(guard::ToolReport& dest, uint32_t now_millis) override;
   void newNetworkCrowd(bool was_a_flood) override;
 
 private:
@@ -97,6 +98,7 @@ private:
   volatile bool _guard_listening;
   guard::DisconnectCollector _disconnects;
   guard::NetworkCollector _networks;
+  guard::ToolCollector _tools;
   guard::KnownNetwork* _network_table;   // allocated when the guard first listens, then kept
   int _network_capacity;
 };
