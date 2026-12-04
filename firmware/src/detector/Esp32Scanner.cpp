@@ -51,12 +51,18 @@ static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 6, 3, 4, 6, 5, 7, 6, 8, 9, 6, 1
 #define FRAME_QUEUE_SIZE_EXTERNAL 256
 #define FRAME_QUEUE_SIZE_INTERNAL 8
 
+// Networks the guard remembers having heard (12 bytes each). A block of flats has one to
+// two hundred in reach; the rest is room for what a flood of fake ones brings.
+#define NETWORK_TABLE_SIZE_EXTERNAL 1024
+#define NETWORK_TABLE_SIZE_INTERNAL 128
+
 Esp32Scanner* Esp32Scanner::_instance = NULL;
 
 Esp32Scanner::Esp32Scanner()
     : _wifi_running(false), _wifi_error(""), _hop_index(0), _hop_timer(NULL), _ble_wanted(false),
       _wifi_frames(0), _wifi_beacons(0), _ble_adverts(0), _dropped_frames(0), _queue(NULL), _queue_capacity(0),
-      _queue_enabled(false), _queue_head(0), _queue_count(0), _queue_peak(0), _guard_listening(false) {
+      _queue_enabled(false), _queue_head(0), _queue_count(0), _queue_peak(0), _guard_listening(false),
+      _network_table(NULL), _network_capacity(0) {
   portMUX_INITIALIZE(&_queue_lock);
   memset(_recent_networks, 0, sizeof(_recent_networks));
   memset(_ble_error, 0, sizeof(_ble_error));
@@ -137,7 +143,43 @@ void Esp32Scanner::setFrameQueue(bool on) {
 }
 
 void Esp32Scanner::setGuardListening(bool on) {
+  if (on && !_guard_listening) {
+    if (_network_table == NULL) {
+      _network_capacity = NETWORK_TABLE_SIZE_EXTERNAL;
+      _network_table = (guard::KnownNetwork*)heap_caps_malloc(_network_capacity * sizeof(guard::KnownNetwork),
+                                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (_network_table == NULL) {
+        _network_capacity = NETWORK_TABLE_SIZE_INTERNAL;
+        _network_table = (guard::KnownNetwork*)malloc(_network_capacity * sizeof(guard::KnownNetwork));
+      }
+      if (_network_table == NULL) {
+        _network_capacity = 0;
+      }
+    }
+    // An empty table: what was around when the guard last listened says nothing about now.
+    // Done outside the lock (it takes a moment in external RAM): the WiFi task does not
+    // touch the table while the guard is not listening.
+    if (_network_table != NULL) {
+      memset(_network_table, 0, _network_capacity * sizeof(guard::KnownNetwork));
+    }
+    portENTER_CRITICAL(&_queue_lock);
+    _networks.setTable(_network_table, _network_capacity);
+    portEXIT_CRITICAL(&_queue_lock);
+  }
   _guard_listening = on;
+}
+
+bool Esp32Scanner::takeNetworks(guard::NetworkReport& dest) {
+  portENTER_CRITICAL(&_queue_lock);
+  _networks.take(dest);
+  portEXIT_CRITICAL(&_queue_lock);
+  return _network_table != NULL;
+}
+
+void Esp32Scanner::newNetworkCrowd(bool was_a_flood) {
+  portENTER_CRITICAL(&_queue_lock);
+  _networks.newCrowd(was_a_flood);
+  portEXIT_CRITICAL(&_queue_lock);
 }
 
 bool Esp32Scanner::takeDisconnects(guard::DisconnectReport& dest) {
@@ -179,6 +221,14 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
       self->_disconnects.add(disconnect, (int8_t)packet->rx_ctrl.rssi, channel);
       portEXIT_CRITICAL(&self->_queue_lock);
       return;   // counted; such a frame carries nothing else of interest
+    }
+    guard::Beacon beacon;
+    if (subtype == WIFI_SUBTYPE_BEACON && guard::readBeacon(packet->payload, len, beacon)) {
+      uint32_t now = millis();
+      portENTER_CRITICAL(&self->_queue_lock);
+      self->_networks.add(beacon, (int8_t)packet->rx_ctrl.rssi, channel, now);
+      portEXIT_CRITICAL(&self->_queue_lock);
+      // no return: a beacon can also carry Remote ID or be a drone's own network
     }
   }
 

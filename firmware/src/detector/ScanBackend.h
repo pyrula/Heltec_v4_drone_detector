@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "../guard/GuardFrames.h"
+#include "../guard/GuardNetworks.h"
 
 // Interfaces between the detector logic and the hardware, so the logic can be tested on a PC.
 
@@ -75,6 +76,14 @@ public:
     (void)dest;
     return false;
   }
+  // ... and noticing networks that were not there before. False from takeNetworks()
+  // means this radio side does not keep track of them. newNetworkCrowd(): see
+  // guard::NetworkCollector.
+  virtual bool takeNetworks(guard::NetworkReport& dest) {
+    (void)dest;
+    return false;
+  }
+  virtual void newNetworkCrowd(bool was_a_flood) { (void)was_a_flood; }
 };
 
 const uint16_t DEFAULT_UPDATE_SECS = 60;

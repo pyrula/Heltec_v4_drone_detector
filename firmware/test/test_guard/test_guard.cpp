@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -98,6 +99,11 @@ public:
   int frame_queue_switches = 0;
   bool guard_listening = false;
   guard::DisconnectCollector collector;
+  std::vector<guard::KnownNetwork> network_table;
+  guard::NetworkCollector networks;
+  int crowds_started = 0;
+
+  FakeRadio() : network_table(1024) { networks.setTable(network_table.data(), (int)network_table.size()); }
 
   bool startWifi() override {
     if (!wifi_can_start) {
@@ -129,10 +135,36 @@ public:
     frame_queue = on;
     frame_queue_switches++;
   }
-  void setGuardListening(bool on) override { guard_listening = on; }
+  void setGuardListening(bool on) override {
+    if (on) {
+      networks.clear();
+    }
+    guard_listening = on;
+  }
   bool takeDisconnects(guard::DisconnectReport& dest) override {
     collector.take(dest);
     return true;
+  }
+  bool takeNetworks(guard::NetworkReport& dest) override {
+    networks.take(dest);
+    return true;
+  }
+  void newNetworkCrowd(bool was_a_flood) override {
+    networks.newCrowd(was_a_flood);
+    crowds_started++;
+  }
+
+  // Networks number 'first' to 'first + count - 1' announce themselves once each.
+  void hearNetworks(uint32_t now, int first, int count, uint8_t channel = 6, int8_t rssi = -60) {
+    if (!wifi_on || !guard_listening) {
+      return;
+    }
+    for (int n = first; n < first + count; n++) {
+      guard::Beacon beacon;
+      memcpy(beacon.network, numbered(n).bytes, 6);
+      snprintf(beacon.name, sizeof(beacon.name), "Net-%d", n);
+      networks.add(beacon, rssi, channel, now);
+    }
   }
 
   // 'count' disconnect frames about one network arrive, as the radio task would count them.
@@ -208,6 +240,26 @@ struct Rig {
       }
     }
     return answer;
+  }
+
+  void hearNetworks(int first, int count, uint8_t channel = 6, int8_t rssi = -60) {
+    radio.hearNetworks(now, first, count, channel, rssi);
+  }
+
+  // lets time pass while the same networks announce themselves once a second
+  void advanceHearing(uint32_t millis, int first, int count) {
+    while (millis > 0) {
+      uint32_t step = millis < 1000 ? millis : 1000;
+      hearNetworks(first, count);
+      advance(step);
+      millis -= step;
+    }
+  }
+
+  // "guard on", then the time in which the guard only takes in what is around
+  void startAndLearn(int networks_around = 0) {
+    run("guard on");
+    advanceHearing(guard::NETWORK_LEARNING_MILLIS + 1000, 0, networks_around);
   }
 
   // lets time pass, with the main loop running ten times a second
@@ -427,7 +479,7 @@ TEST(Guard, IsOffUntilSwitchedOn) {
   EXPECT_EQ(rig.run("guard on"), "Guard is already ON");
 
   rig.advance(65000);
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 1m 05s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nattacks now: 0 | alerts: 0");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 1m 05s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 0\nattacks now: 0 | alerts: 0");
 
   EXPECT_EQ(rig.run("Guard OFF"), "Guard OFF");
   EXPECT_FALSE(rig.radio.wifi_on);
@@ -461,7 +513,7 @@ TEST(Guard, AFewDisconnectsAreNormalLife) {
   rig.radio.hear(HOME, 3);   // nine within ten seconds: one short of the limit
   rig.advance(60000);
   EXPECT_TRUE(rig.sink.alerts().empty());
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 1m 08s\ndisconnect frames: 9 (0 to all devices), repeats: 0\nattacks now: 0 | alerts: 0");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 1m 08s\ndisconnect frames: 9 (0 to all devices), repeats: 0\nnetworks heard: 0\nattacks now: 0 | alerts: 0");
   EXPECT_EQ(rig.run("guard list"), "No attacks now");
 }
 
@@ -476,7 +528,7 @@ TEST(Guard, AFloodOnOneNetworkRaisesAnAlert) {
 
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
   EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 11, 14 frames in 2 s, from the network, reason 7, rssi -48");
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 2s\ndisconnect frames: 14 (0 to all devices), repeats: 0\nattacks now: 1 | alerts: 1");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 2s\ndisconnect frames: 14 (0 to all devices), repeats: 0\nnetworks heard: 0 (learning)\nattacks now: 1 | alerts: 1");
 }
 
 TEST(Guard, TheChannelReportedIsWhereTheFramesAreLoudest) {
@@ -1188,6 +1240,539 @@ TEST(Guard, EveryTextFitsOneMessage) {
     guard::describeAttackGoingOn(incident, many == 1, 0xFFFFFFFFu, text, sizeof(text));
     EXPECT_LE(strlen(text), 154u) << text;
     guard::describeAttackOver(incident, many == 1, text, sizeof(text));
+    EXPECT_LE(strlen(text), 154u) << text;
+  }
+}
+
+/* ------------------------------- floods of fake networks ------------------------------- */
+
+namespace {
+
+// A beacon as it is on the air: header, the fixed fields, then the given elements.
+Bytes beaconFrame(const Address& network, const Bytes& elements, uint8_t subtype = 8) {
+  Bytes frame;
+  frame.push_back((uint8_t)(subtype << 4));
+  frame.push_back(0x00);
+  frame.push_back(0x00);   // duration
+  frame.push_back(0x00);
+  frame.insert(frame.end(), EVERYONE.bytes, EVERYONE.bytes + 6);
+  frame.insert(frame.end(), network.bytes, network.bytes + 6);
+  frame.insert(frame.end(), network.bytes, network.bytes + 6);
+  frame.push_back(0x10);   // sequence
+  frame.push_back(0x00);
+  frame.insert(frame.end(), 8, 0x11);   // timestamp
+  frame.push_back(0x64);   // interval
+  frame.push_back(0x00);
+  frame.push_back(0x01);   // capabilities
+  frame.push_back(0x04);
+  frame.insert(frame.end(), elements.begin(), elements.end());
+  return frame;
+}
+
+Bytes nameElement(const std::string& name) {
+  Bytes element;
+  element.push_back(0x00);
+  element.push_back((uint8_t)name.size());
+  element.insert(element.end(), name.begin(), name.end());
+  return element;
+}
+
+guard::Beacon heardBeacon(int n, const char* name = "") {
+  guard::Beacon beacon;
+  memcpy(beacon.network, numbered(n).bytes, 6);
+  snprintf(beacon.name, sizeof(beacon.name), "%s", name);
+  return beacon;
+}
+
+// A collector with a table of its own.
+struct NetworkTable {
+  std::vector<guard::KnownNetwork> places;
+  guard::NetworkCollector collector;
+
+  explicit NetworkTable(int capacity = 1024) : places((size_t)capacity) {
+    collector.setTable(places.data(), capacity);
+  }
+
+  guard::NetworkReport take() {
+    guard::NetworkReport report;
+    collector.take(report);
+    return report;
+  }
+};
+
+}  // namespace
+
+TEST(GuardNetworks, ReadsABeaconWithItsName) {
+  Bytes elements = nameElement("Cafe Central");
+  Bytes rates = { 0x01, 0x02, 0x82, 0x84 };
+  elements.insert(elements.end(), rates.begin(), rates.end());
+  Bytes frame = beaconFrame(HOME, elements);
+
+  guard::Beacon beacon;
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_EQ(memcmp(beacon.network, HOME.bytes, 6), 0);
+  EXPECT_STREQ(beacon.name, "Cafe Central");
+
+  // the name is found behind other elements too
+  Bytes name_last = rates;
+  Bytes name = nameElement("Behind");
+  name_last.insert(name_last.end(), name.begin(), name.end());
+  frame = beaconFrame(HOME, name_last);
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_STREQ(beacon.name, "Behind");
+}
+
+TEST(GuardNetworks, HiddenAndUnreadableNamesAreEmptyOrMadeSafe) {
+  guard::Beacon beacon;
+
+  Bytes frame = beaconFrame(HOME, nameElement(""));
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_STREQ(beacon.name, "");
+
+  frame = beaconFrame(HOME, nameElement(std::string(8, '\0')));   // hidden: as many zero bytes as the name has
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_STREQ(beacon.name, "");
+
+  frame = beaconFrame(HOME, nameElement("a\x01\x7F\xC5\x82z\n"));   // control characters, non-ASCII
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_STREQ(beacon.name, "a????z?");
+
+  frame = beaconFrame(HOME, nameElement(std::string(32, 'x')));   // the longest name there is
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_EQ(std::string(beacon.name), std::string(32, 'x'));
+
+  frame = beaconFrame(HOME, nameElement(std::string(33, 'x')));   // longer than a name can be
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_STREQ(beacon.name, "");
+
+  frame = beaconFrame(HOME, nameElement("Complete"));
+  frame.resize(frame.size() - 3);   // cut off in the middle of the name
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_STREQ(beacon.name, "");
+
+  frame = beaconFrame(HOME, Bytes());   // no elements at all
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_STREQ(beacon.name, "");
+
+  frame = beaconFrame(HOME, Bytes(1, 0x00));   // one stray byte after the fixed fields
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_STREQ(beacon.name, "");
+}
+
+TEST(GuardNetworks, OtherFramesAreNotBeacons) {
+  guard::Beacon beacon;
+  Bytes frame = beaconFrame(HOME, nameElement("Net"), 5);   // an answer to a search, not a beacon
+  EXPECT_FALSE(guard::readBeacon(frame.data(), frame.size(), beacon));
+
+  frame = beaconFrame(HOME, nameElement("Net"));
+  frame[0] = 0x88;   // a data frame with the same subtype number
+  EXPECT_FALSE(guard::readBeacon(frame.data(), frame.size(), beacon));
+
+  frame = beaconFrame(HOME, Bytes());
+  frame.resize(frame.size() - 1);   // one byte short of the fixed fields
+  EXPECT_FALSE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_FALSE(guard::readBeacon(frame.data(), 0, beacon));
+
+  Bytes disconnect = disconnectFrame(12, PHONE, HOME, HOME, 7);
+  EXPECT_FALSE(guard::readBeacon(disconnect.data(), disconnect.size(), beacon));
+}
+
+TEST(NetworkCollector, ANetworkIsNewOnce) {
+  NetworkTable table;
+  table.collector.add(heardBeacon(1, "First"), -70, 3, 1000);
+  table.collector.add(heardBeacon(1, "First"), -60, 3, 1100);
+  table.collector.add(heardBeacon(2, "Second"), -50, 11, 1200);
+  table.collector.add(heardBeacon(3), -40, 11, 1300);   // hides its name
+
+  guard::NetworkReport report = table.take();
+  EXPECT_EQ(report.new_networks, 3);
+  EXPECT_EQ(report.new_per_channel[2], 1);
+  EXPECT_EQ(report.new_per_channel[10], 2);
+  EXPECT_EQ(report.strongest_rssi, -40);
+  EXPECT_STREQ(report.latest_name, "Second");   // the latest that showed one
+  EXPECT_EQ(report.crowd_heard, 0);
+
+  // the next round starts afresh, and the networks are known by now
+  table.collector.add(heardBeacon(1, "First"), -60, 3, 5000);
+  table.collector.add(heardBeacon(2, "Second"), -60, 3, 5000);
+  report = table.take();
+  EXPECT_EQ(report.new_networks, 0);
+  EXPECT_EQ(report.strongest_rssi, -128);
+  EXPECT_STREQ(report.latest_name, "");
+}
+
+TEST(NetworkCollector, ANetworkSilentForTenMinutesIsNewAgain) {
+  NetworkTable table;
+  uint32_t now = 0xFFFFFFFFu - 200000;   // the millisecond counter wraps around on the way
+  table.collector.add(heardBeacon(1), -70, 6, now);
+  table.take();
+
+  now += 9 * 60 * 1000;
+  table.collector.add(heardBeacon(1), -70, 6, now);   // nine minutes: still the same network
+  EXPECT_EQ(table.take().new_networks, 0);
+
+  now += 9 * 60 * 1000;
+  table.collector.add(heardBeacon(1), -70, 6, now);   // heard in between: the silence counts from there
+  EXPECT_EQ(table.take().new_networks, 0);
+
+  now += 11 * 60 * 1000;
+  table.collector.add(heardBeacon(1), -70, 6, now);
+  EXPECT_EQ(table.take().new_networks, 1);
+}
+
+TEST(NetworkCollector, WithoutATableNothingIsCounted) {
+  guard::NetworkCollector collector;
+  collector.add(heardBeacon(1), -70, 6, 1000);
+  collector.newCrowd(false);
+  collector.newCrowd(true);
+  collector.clear();
+  guard::NetworkReport report;
+  collector.take(report);
+  EXPECT_EQ(report.new_networks, 0);
+}
+
+TEST(NetworkCollector, AFloodOfEverNewAddressesDoesNotPushOutTheRealNetworks) {
+  NetworkTable table;
+  uint32_t now = 1000;
+  for (int round = 0; round < 3; round++) {   // 150 real networks, each heard several times
+    for (int n = 0; n < 150; n++) {
+      table.collector.add(heardBeacon(n), -70, 6, now);
+    }
+    now += 2000;
+  }
+  EXPECT_EQ(table.take().new_networks, 150);
+
+  for (int n = 0; n < 20000; n++) {   // twenty times what the table holds, each heard once
+    table.collector.add(heardBeacon(1000 + n), -40, 6, now + (uint32_t)n / 10);
+  }
+  now += 2000;
+  EXPECT_EQ(table.take().new_networks, 20000);
+
+  for (int n = 0; n < 150; n++) {
+    table.collector.add(heardBeacon(n), -70, 6, now);
+  }
+  EXPECT_EQ(table.take().new_networks, 0);   // all of them still known
+}
+
+TEST(NetworkCollector, CountersStopAtTheirLimitInsteadOfWrapping) {
+  NetworkTable table;
+  for (int n = 0; n < 70000; n++) {
+    table.collector.add(heardBeacon(n), -60, 6, 1000);
+  }
+  guard::NetworkReport report = table.take();
+  EXPECT_EQ(report.new_networks, 65535);
+  EXPECT_EQ(report.new_per_channel[5], 255);
+}
+
+TEST(NetworkCollector, NetworksThatCameInACrowdAreReportedWhenHeardAgain) {
+  NetworkTable table;
+  uint32_t now = 100000;
+  for (int n = 0; n < 12; n++) {   // twelve at once: a crowd, the first ones included
+    table.collector.add(heardBeacon(n), -60, 6, now);
+  }
+  guard::NetworkReport report = table.take();
+  EXPECT_EQ(report.new_networks, 12);
+  EXPECT_EQ(report.crowd_heard, 0);   // new ones are reported as new, not also as heard again
+
+  now += 5000;
+  for (int n = 0; n < 12; n++) {
+    table.collector.add(heardBeacon(n), -60, 6, now);
+    table.collector.add(heardBeacon(n), -60, 6, now + 100);   // twice within the same few seconds
+  }
+  EXPECT_EQ(table.take().crowd_heard, 12);   // each once
+
+  now += 5000;
+  for (int n = 0; n < 12; n++) {
+    table.collector.add(heardBeacon(n), -60, 6, now);
+  }
+  EXPECT_EQ(table.take().crowd_heard, 12);   // and again some seconds later
+
+  table.collector.newCrowd(false);   // not a flood: from here on they are ordinary networks
+  now += 5000;
+  for (int n = 0; n < 12; n++) {
+    table.collector.add(heardBeacon(n), -60, 6, now);
+  }
+  report = table.take();
+  EXPECT_EQ(report.crowd_heard, 0);
+  EXPECT_EQ(report.new_networks, 0);
+}
+
+TEST(NetworkCollector, TheNetworksOfAFloodThatIsOverAreNewWhenTheyComeBack) {
+  NetworkTable table;
+  uint32_t now = 100000;
+  table.collector.add(heardBeacon(50), -60, 6, now - 60000);   // a network that was there before
+  for (int n = 0; n < 12; n++) {
+    table.collector.add(heardBeacon(n), -60, 6, now);
+  }
+  table.take();
+  table.collector.newCrowd(true);   // it was a flood, and it is over
+
+  now += 60000;
+  table.collector.add(heardBeacon(50), -60, 6, now);
+  for (int n = 0; n < 12; n++) {
+    table.collector.add(heardBeacon(n), -60, 6, now);
+  }
+  guard::NetworkReport report = table.take();
+  EXPECT_EQ(report.new_networks, 12);   // those of the flood; the one from before is still known
+  EXPECT_EQ(report.crowd_heard, 0);
+
+  now += 5000;
+  for (int n = 0; n < 12; n++) {   // new once, not every time
+    table.collector.add(heardBeacon(n), -60, 6, now);
+  }
+  EXPECT_EQ(table.take().new_networks, 0);
+}
+
+TEST(NetworkCollector, NetworksArrivingOneByOneAreNotACrowd) {
+  NetworkTable table;
+  uint32_t now = 100000;
+  for (int n = 0; n < 40; n++) {   // one every two seconds
+    table.collector.add(heardBeacon(n), -60, 6, now);
+    now += 2000;
+  }
+  EXPECT_EQ(table.take().new_networks, 40);
+  for (int n = 0; n < 40; n++) {
+    table.collector.add(heardBeacon(n), -60, 6, now);
+  }
+  EXPECT_EQ(table.take().crowd_heard, 0);
+}
+
+TEST(NetworkCollector, AnOldCrowdIsNeverTakenForTheCurrentOne) {
+  NetworkTable table;
+  uint32_t now = 100000;
+  for (int n = 0; n < 12; n++) {
+    table.collector.add(heardBeacon(n), -60, 6, now);
+  }
+  // the crowd number comes round again after 255 crowds, ten seconds apart here; the
+  // networks keep announcing themselves all the time
+  for (int crowd = 0; crowd < 255; crowd++) {
+    table.collector.newCrowd(crowd % 2 == 1);
+    now += 10000;
+    for (int n = 0; n < 12; n++) {
+      table.collector.add(heardBeacon(n), -60, 6, now);
+    }
+  }
+  guard::NetworkReport report = table.take();
+  EXPECT_EQ(report.new_networks, 12);
+  EXPECT_EQ(report.crowd_heard, 0);
+}
+
+TEST(GuardFlood, TheSurroundingsAtTheStartAreTakenInNotJudged) {
+  Rig rig;
+  rig.run("guard on");
+  rig.hearNetworks(0, 60);   // a block of flats: sixty networks within the first seconds
+  rig.advance(2000);
+  rig.hearNetworks(60, 30);
+  rig.advance(2000);
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 4s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 90 (learning)\nattacks now: 0 | alerts: 0");
+
+  rig.advanceHearing(120000, 0, 90);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 2m 04s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 90\nattacks now: 0 | alerts: 0");
+}
+
+TEST(GuardFlood, AFewNewNetworksAreNormalLife) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.hearNetworks(100, 10);
+  rig.advance(4000);
+  rig.hearNetworks(110, 9);   // nineteen within ten seconds: one short of the limit
+  rig.advance(60000);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  EXPECT_EQ(rig.run("guard list"), "No attacks now");
+}
+
+TEST(GuardFlood, NetworksArrivingOneByOneForAnHourAreNoAttack) {
+  Rig rig;
+  rig.startAndLearn(30);
+  for (int n = 0; n < 1200; n++) {   // on the move, say: one every three seconds
+    rig.hearNetworks(100 + n, 1);
+    rig.advance(3000);
+  }
+  EXPECT_TRUE(rig.sink.alerts().empty());
+}
+
+TEST(GuardFlood, ManyNewNetworksWithinSecondsRaiseAnAlert) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.hearNetworks(100, 12, 11, -52);
+  rig.advance(2000);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  rig.hearNetworks(112, 13, 11, -48);
+  rig.advance(300);
+
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: network flood, 25 new networks in 2 s, mostly ch 11, rssi -48, e.g. \"Net-124\"");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 33s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 55\nattacks now: 1 | alerts: 1");
+  EXPECT_EQ(rig.run("guard list"), "1. network flood, 2s, 25 networks, mostly ch 11, strongest rssi -48");
+}
+
+TEST(GuardFlood, AFloodOfEverNewAddressesIsFollowedUntilItStops) {
+  Rig rig;
+  rig.startAndLearn(30);
+  int next = 100;
+  for (int second = 0; second < 400; second++) {   // forty new addresses a second, heard once each
+    rig.hearNetworks(next, 40, 6, -45);
+    next += 40;
+    rig.advance(1000);
+  }
+  std::vector<std::string> alerts = rig.sink.alerts();
+  ASSERT_EQ(alerts.size(), 2u);   // the beginning, and one reminder after five minutes
+  EXPECT_EQ(alerts[0], "WIFI ATTACK: network flood, 40 new networks in 1 s, mostly ch 6, rssi -45, e.g. \"Net-139\"");
+  EXPECT_EQ(alerts[1], "WIFI ATTACK goes on: network flood, 5m 00s, 12040 networks, mostly ch 6, strongest rssi -45");
+
+  rig.advanceHearing(40000, 0, 30);   // only the real networks are left
+  alerts = rig.sink.alerts();
+  ASSERT_EQ(alerts.size(), 3u);
+  EXPECT_EQ(alerts[2], "WIFI ATTACK over: network flood, lasted 6m 39s, 16000 networks, mostly ch 6, strongest rssi -45");
+  EXPECT_EQ(rig.run("guard list"), "No attacks now");
+}
+
+TEST(GuardFlood, AFloodFromAFixedListGoesOnWhileItsNetworksAreOnTheAir) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.hearNetworks(100, 60, 1, -55);   // sixty fake networks appear at once ...
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: network flood, 60 new networks in 1 s, mostly ch 1, rssi -55, e.g. \"Net-159\"");
+
+  rig.advanceHearing(180000, 100, 60);   // ... and keep announcing themselves: no new ones, but not over
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.run("guard list"), "1. network flood, 3m 00s, 60 networks, mostly ch 1, strongest rssi -55");
+
+  rig.advanceHearing(45000, 0, 30);   // the fake ones are gone, the real ones go on
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  // (its end is known to within four seconds: that is how often a network heard again is counted)
+  EXPECT_EQ(rig.sink.alerts()[1], "WIFI ATTACK over: network flood, lasted 2m 57s, 60 networks, mostly ch 1, strongest rssi -55");
+}
+
+TEST(GuardFlood, TheNetworksThatWereThereBeforeDoNotKeepItGoing) {
+  Rig rig;
+  rig.run("guard on");
+  rig.hearNetworks(0, 40);   // these came "in a crowd" too: at the start, all at once
+  rig.advanceHearing(guard::NETWORK_LEARNING_MILLIS + 5000, 0, 40);
+
+  rig.hearNetworks(100, 25);   // a short flood, each fake network heard once
+  rig.advanceHearing(45000, 0, 40);
+  std::vector<std::string> alerts = rig.sink.alerts();
+  ASSERT_EQ(alerts.size(), 2u);
+  EXPECT_EQ(alerts[1], "WIFI ATTACK over: network flood, lasted 0s, 25 networks, mostly ch 6, strongest rssi -60");
+}
+
+TEST(GuardFlood, TheSameFakeNetworksSwitchedOnAgainAreANewFlood) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.advanceHearing(20000, 100, 40);   // forty fake networks for twenty seconds
+  rig.advanceHearing(60000, 0, 30);     // off for a minute: reported as over
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+
+  rig.advanceHearing(20000, 100, 40);   // the same list again, long before a network is forgotten by itself
+  std::vector<std::string> alerts = rig.sink.alerts();
+  ASSERT_EQ(alerts.size(), 3u);
+  EXPECT_EQ(alerts[2], "WIFI ATTACK: network flood, 40 new networks in 1 s, mostly ch 6, rssi -60, e.g. \"Net-139\"");
+
+  rig.advanceHearing(60000, 0, 30);
+  ASSERT_EQ(rig.sink.alerts().size(), 4u);
+}
+
+TEST(GuardFlood, AFewNewNetworksThatCameTogetherAreNotForgottenLikeAFlood) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.hearNetworks(100, 15);   // fifteen at once: below the limit
+  rig.advance(30000);
+  rig.hearNetworks(100, 15);   // the same ones, and five more
+  rig.hearNetworks(200, 5);
+  rig.advance(30000);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  EXPECT_EQ(rig.guard_module.networksHeard(), 50u);   // 30 around, 15, 5: none counted twice
+}
+
+TEST(GuardFlood, NetworksSpreadOverTheChannelsAreSaidToBe) {
+  Rig rig;
+  rig.startAndLearn(30);
+  for (int channel = 1; channel <= 13; channel++) {
+    rig.hearNetworks(100 + channel * 10, 3, (uint8_t)channel, (int8_t)(-80 + channel));
+  }
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: network flood, 39 new networks in 1 s, on several channels, rssi -67, e.g. \"Net-232\"");
+}
+
+TEST(GuardFlood, AFloodDescribesWhatCameWithItNotWhatTrickledInBefore) {
+  Rig rig;
+  rig.startAndLearn(30);
+  for (int n = 0; n < 40; n++) {   // two minutes of one new network every three seconds, on channel 1
+    rig.hearNetworks(100 + n, 1, 1, -30);
+    rig.advance(3000);
+  }
+  rig.hearNetworks(500, 30, 11, -70);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  // (the few that trickled in within the last seconds are part of the count)
+  EXPECT_EQ(rig.sink.alerts()[0].substr(0, 27), "WIFI ATTACK: network flood,");
+  EXPECT_NE(rig.sink.alerts()[0].find("mostly ch 11"), std::string::npos) << rig.sink.alerts()[0];
+}
+
+TEST(GuardFlood, SwitchingOffForgetsTheFloodAndTheNetworks) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.hearNetworks(100, 30);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  rig.run("guard off");
+  rig.advance(60000);
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);   // no summary: we stopped listening ourselves
+
+  rig.run("guard on");
+  rig.hearNetworks(100, 30);   // the same networks: around at the start, so taken in
+  rig.advance(60000);
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);
+  // (the counters run on from before: 30 around, 30 of the flood, and the same 30 again)
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 1m 00s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 90\nattacks now: 0 | alerts: 1");
+}
+
+TEST(GuardFlood, WhatWasHeardWhileTheMainLoopStoodStillAtTheStartIsStillTheStart) {
+  Rig rig;
+  rig.run("guard on");
+  rig.advance(guard::NETWORK_LEARNING_MILLIS - 2000);
+  rig.hearNetworks(0, 50);
+  rig.now += 6000;   // the firmware rewrites its contact file: no pass of the main loop for six seconds
+  rig.advance(60000);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+}
+
+TEST(GuardFlood, WorksAcrossTheWrapAroundOfTheMillisecondCounter) {
+  Rig rig(0xFFFFFFFFu - 40000);
+  rig.startAndLearn(30);   // the counter wraps while the surroundings are taken in
+  rig.hearNetworks(100, 25);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  rig.advanceHearing(45000, 0, 30);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(rig.sink.alerts()[1], "WIFI ATTACK over: network flood, lasted 0s, 25 networks, mostly ch 6, strongest rssi -60");
+}
+
+TEST(GuardFlood, EveryTextFitsOneMessage) {
+  guard::NetworkFlood flood;
+  memset(&flood, 0, sizeof(flood));
+  flood.networks = 0xFFFFFFFFu;
+  flood.strongest_rssi = -128;
+  flood.first_frame_at = 0;
+  flood.last_frame_at = 0xFFFFFFFFu;
+  flood.recent_new.in_this_half = 0xFFFFFFFFu;
+  flood.recent_new.half_started = 0xFFFFFFF0u;
+  memset(flood.example, 'W', sizeof(flood.example) - 1);
+
+  char text[cmdch::MAX_MESSAGE_LEN];
+  for (int spread = 0; spread < 2; spread++) {
+    flood.per_channel[12] = 5;
+    flood.per_channel[0] = spread == 1 ? 3 : 0;
+    flood.per_channel[5] = spread == 1 ? 3 : 0;
+    guard::describeFlood(flood, 0xFFFFFFFFu, text, sizeof(text));
+    EXPECT_LE(strlen(text), 154u) << text;
+    guard::describeFloodGoingOn(flood, 0xFFFFFFFFu, text, sizeof(text));
+    EXPECT_LE(strlen(text), 154u) << text;
+    guard::describeFloodOver(flood, text, sizeof(text));
     EXPECT_LE(strlen(text), 154u) << text;
   }
 }

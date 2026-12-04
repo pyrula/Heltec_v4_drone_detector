@@ -4,6 +4,7 @@
 #include "../cmd_channel/CommandChannel.h"
 #include "../detector/ScanBackend.h"
 #include "GuardFrames.h"
+#include "GuardNetworks.h"
 #include "GuardStore.h"
 
 // The "guard" commands of the command channel: watching for attacks on WiFi networks.
@@ -13,8 +14,10 @@
 //   guard autostart on | off whether watching starts by itself after a reboot (stored)
 //   guard list               the attacks going on now
 //
-// Recognised so far: floods of frames that disconnect devices from a network
-// (deauthentication, disassociation), per network and spread over many networks.
+// Recognised so far:
+//  - floods of frames that disconnect devices from a network (deauthentication,
+//    disassociation), per network and spread over many networks;
+//  - floods of fake networks: many networks that were not there before, within seconds.
 //
 // The module only listens. It shares the radio with the drone detector: the radio
 // runs while either of them is switched on.
@@ -41,6 +44,19 @@ const uint32_t FLOOD_FRAMES = 10;                 // about one network
 const uint32_t FLOOD_FRAMES_TO_EVERYONE = 4;      // ... addressed to all its devices at once: rare in normal operation
 const uint32_t FLOOD_FRAMES_MANY_NETWORKS = 30;   // about networks that each stay below their own limit
 
+// Fake networks. After a start the guard first takes in the networks that are there;
+// from then on a network counts as new when it has not been heard for ten minutes. In a
+// place that stands still few new ones come: a phone sharing its connection, a car
+// passing, a far network that gets through now and then. A flood tool brings dozens to
+// thousands. (On the move through a town new networks come all the time: there this
+// limit can be reached without an attack.)
+const uint32_t NETWORK_LEARNING_MILLIS = 30000;   // after a start: the surroundings are taken in, not judged
+const uint32_t FLOOD_NEW_NETWORKS = 20;           // new networks within the last 5 to 10 seconds
+// A flood from a fixed list brings no new networks once all of its list was heard, but
+// its networks stay on the air. It goes on while this much is heard within the last 5 to
+// 10 seconds: new networks, plus networks that appeared in the crowd, each at most once in 4 s.
+const uint32_t FLOOD_STILL_THERE = 10;
+
 const uint32_t ATTACK_OVER_MILLIS = 30000;        // silence after which an attack counts as over
 const uint32_t REMINDER_MILLIS = 300000;          // an attack that goes on is mentioned again this often
 const int INCIDENT_CAPACITY = 8;                  // networks followed at the same time
@@ -63,17 +79,28 @@ enum IncidentState : uint8_t {
   INCIDENT_OVER,         // gone quiet; the summary has not gone out yet
 };
 
-struct Incident {
-  uint8_t state;
-  bool announced;           // the alert about its beginning has gone out
+// What every attack has, whatever its kind: how far we are with telling the user.
+struct AttackLife {
+  uint8_t state;             // IncidentState
+  bool announced;            // the alert about its beginning has gone out
+  uint32_t first_frame_at;   // millis
+  uint32_t last_frame_at;
+  uint32_t last_alert_at;
+};
+
+enum AttackKind : uint8_t {
+  ATTACK_ON_NETWORK,         // disconnect frames about one network (an Incident)
+  ATTACK_ON_MANY_NETWORKS,   // disconnect frames spread over many networks (an Incident)
+  ATTACK_NETWORK_FLOOD,      // fake networks (a NetworkFlood)
+};
+
+// Disconnect frames about one network, or about many taken together.
+struct Incident : AttackLife {
   uint8_t network[6];
   uint8_t channel;           // where it was heard loudest
   int8_t strongest_rssi;
   RecentCount recent_frames;
   RecentCount recent_to_everyone;
-  uint32_t first_frame_at;   // millis
-  uint32_t last_frame_at;
-  uint32_t last_alert_at;
   uint32_t frames;           // without repetitions: what the limits are measured against
   uint32_t to_everyone;
   uint32_t deauth;
@@ -81,6 +108,16 @@ struct Incident {
   uint32_t repeats;          // repetitions of frames already counted
   uint16_t reason;           // the reason code given; 0 = none readable
   bool reasons_differ;
+};
+
+// Networks that were not there before, appearing in numbers.
+struct NetworkFlood : AttackLife {
+  RecentCount recent_new;     // new networks
+  RecentCount recent_crowd;   // networks of the flood heard again
+  uint32_t networks;          // new networks counted since it began
+  uint32_t per_channel[NETWORK_CHANNEL_COUNT];   // where they were heard
+  int8_t strongest_rssi;
+  char example[NETWORK_NAME_SIZE];   // the name of one of them; "" when none showed a name
 };
 
 class GuardModule : public cmdch::Module {
@@ -102,6 +139,7 @@ public:
   int attacksNow() const;
   uint32_t alertsSent() const { return _alerts_sent; }
   uint32_t framesCounted() const { return _frames_total; }
+  uint32_t networksHeard() const { return _networks_total; }
 
 private:
   bool start();
@@ -113,7 +151,8 @@ private:
   void count(Incident& incident, const DisconnectBucket& heard);
   Incident* findIncident(const uint8_t* network);
   Incident* incidentFor(const uint8_t* network);
-  void drive(Incident& incident, bool many_networks, cmdch::CommandChannel& channel);
+  void absorbNetworks(const NetworkReport& report);
+  void drive(AttackLife& attack, AttackKind kind, cmdch::CommandChannel& channel);
   bool allowAlert();
 
   det::ScanBackend& _backend;
@@ -126,10 +165,13 @@ private:
   uint32_t _now;          // time of the latest loop() pass
   uint32_t _started_at;
   uint32_t _taken_at;
+  bool _learning;         // just started: the networks around are taken in, not judged
 
   Incident _incidents[INCIDENT_CAPACITY];
   Incident _many;         // frames about networks that are not under attack themselves, taken together
+  NetworkFlood _flood;
 
+  uint32_t _networks_total;
   uint32_t _frames_total;
   uint32_t _to_everyone_total;
   uint32_t _repeats_total;
@@ -142,5 +184,8 @@ private:
 void describeAttack(const Incident& incident, bool many_networks, uint32_t now, char* dest, size_t dest_size);
 void describeAttackGoingOn(const Incident& incident, bool many_networks, uint32_t now, char* dest, size_t dest_size);
 void describeAttackOver(const Incident& incident, bool many_networks, char* dest, size_t dest_size);
+void describeFlood(const NetworkFlood& flood, uint32_t now, char* dest, size_t dest_size);
+void describeFloodGoingOn(const NetworkFlood& flood, uint32_t now, char* dest, size_t dest_size);
+void describeFloodOver(const NetworkFlood& flood, char* dest, size_t dest_size);
 
 }  // namespace guard

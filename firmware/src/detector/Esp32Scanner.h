@@ -18,7 +18,9 @@
 // the main loop, which fetches them with pollFrame().
 //
 // For the WiFi guard the frames that disconnect devices are only counted, per network,
-// right in the WiFi task: a flood of them must not fill the queue of drone frames.
+// right in the WiFi task: a flood of them must not fill the queue of drone frames. In the
+// same place every network announcing itself is looked up in a table, to notice networks
+// that were not there before.
 //
 // The main loop of the firmware pauses for several seconds at a time (it rewrites its
 // contact file there). Nothing here depends on it running: the WiFi channel is changed
@@ -39,6 +41,8 @@ public:
   void setFrameQueue(bool on) override;
   void setGuardListening(bool on) override;
   bool takeDisconnects(guard::DisconnectReport& dest) override;
+  bool takeNetworks(guard::NetworkReport& dest) override;
+  void newNetworkCrowd(bool was_a_flood) override;
 
 private:
   static void onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type);
@@ -87,11 +91,14 @@ private:
   volatile uint16_t _queue_head;   // next frame to read
   volatile uint16_t _queue_count;
   volatile uint16_t _queue_peak;
-  mutable portMUX_TYPE _queue_lock;   // guards the queue, the lost-frame counter, the Bluetooth error text
-                                      // and the disconnect counts
+  mutable portMUX_TYPE _queue_lock;   // guards the queue, the lost-frame counter, the Bluetooth error text,
+                                      // the disconnect counts and the table of networks
 
   volatile bool _guard_listening;
   guard::DisconnectCollector _disconnects;
+  guard::NetworkCollector _networks;
+  guard::KnownNetwork* _network_table;   // allocated when the guard first listens, then kept
+  int _network_capacity;
 };
 
 #endif
