@@ -430,7 +430,7 @@ name: one or two of them cause nothing.
 |---|---|---|---|---|
 | G-40 | The module only receives, also when detecting attacks | M | Done | |
 | G-41 | A flood of frames does not worsen drone detection | M | Done | Trial: 300 frames/s on channel 6 together with the test drone – both alerts, the queue of drone frames at most 5 of 256 |
-| G-42 | Tables in external memory; free internal memory in the Bluetooth version does not fall below 40 kB | M | Done | The table of 1024 networks takes 16 kB of external memory |
+| G-42 | Tables in external memory; free internal memory in the Bluetooth version does not fall below 40 kB | M | Done | The table of 1024 networks takes 16 kB of external memory. Version 0.4.0 fell to 35 kB (Bluetooth version, both detections on, app connected): every function had added objects in internal memory, 14.7 kB above MeshCore alone. Since 0.4.1 the modules and the guard's counters live in external memory, 2.3 kB above MeshCore alone. Reading of 0.4.1, Bluetooth version with the app connected: 53 kB free, 47 kB at the lowest |
 | G-43 | Logic independent of the hardware, with PC tests, including a test with random data | M | In progress | Grows with each further kind of attack. The random test also scans, watches, learns and feeds announcements of watched names from known and unknown transmitters |
 | G-44 | False-alarm trial: a night of work in ordinary surroundings without alerts, or with alerts that can be explained | M | Planned | |
 

@@ -99,11 +99,17 @@ private:
   mutable portMUX_TYPE _queue_lock;   // guards the queue, the lost-frame counter, the Bluetooth error text,
                                       // the disconnect counts and the table of networks
 
-  volatile bool _guard_listening;
-  guard::DisconnectCollector _disconnects;
-  guard::NetworkCollector _networks;
-  guard::ToolCollector _tools;
-  guard::WatchCollector _watch;
+  // What the guard's part of the radio task keeps between the visits of the main loop:
+  // several kilobytes, so in external RAM when the board has it (the internal heap is the
+  // scarce one). The lock above, which guards it, stays in internal RAM with the scanner.
+  struct GuardCounting {
+    guard::DisconnectCollector disconnects;
+    guard::NetworkCollector networks;
+    guard::ToolCollector tools;
+    guard::WatchCollector watch;
+  };
+  GuardCounting* _guard;          // NULL: no memory for it, the guard cannot listen
+  volatile bool _guard_listening;   // only ever true with _guard in place
   guard::ScanEntry* _scan_table;         // allocated when the guard first listens, then kept
   guard::KnownNetwork* _network_table;   // allocated when the guard first listens, then kept
   int _network_capacity;

@@ -8,6 +8,7 @@
 
 #include <SPIFFS.h>
 #include <esp_heap_caps.h>
+#include <new>
 #include <target.h>   // sensors: where MeshCore keeps this node's position
 
 #include "../guard/GuardModule.h"
@@ -120,6 +121,14 @@ static void* allocateTable(size_t size) {
   return memory != NULL ? memory : malloc(size);
 }
 
+// An object that lives as long as the firmware runs, in external RAM too: the modules are
+// used by the main loop only and take a few kilobytes each. NULL when there is no memory.
+template <typename T, typename... Args>
+static T* createForGood(Args&... args) {
+  void* memory = allocateTable(sizeof(T));
+  return memory != NULL ? new (memory) T(args...) : NULL;
+}
+
 static SpiffsFiles& storedFiles() {
   static SpiffsFiles files;
   return files;
@@ -154,11 +163,15 @@ cmdch::Module* setupDetectorModule() {
   static NodePosition node_position;
   static NodeClock node_clock;
   static det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
-  static det::DetectorModule detector_module(radio, settings_store, tracker, node_position, node_clock);
+  static det::DetectorModule* detector_module =
+      createForGood<det::DetectorModule>(radio, settings_store, tracker, node_position, node_clock);
+  if (detector_module == NULL) {
+    return NULL;
+  }
 
-  detector_module.shareAlertBudget(alertBudget());
-  detector_module.begin();
-  return &detector_module;
+  detector_module->shareAlertBudget(alertBudget());
+  detector_module->begin();
+  return detector_module;
 }
 
 cmdch::Module* setupGuardModule() {
@@ -168,11 +181,14 @@ cmdch::Module* setupGuardModule() {
   }
   static det::RadioUser radio(radioShare(), RADIO_USER_GUARD, false);   // counts in the radio task, fetches no frames
   static guard::SealedGuardStore guard_store(storedFiles(), store_work, guard::GUARD_STORE_WORK_SIZE);
-  static guard::GuardModule guard_module(radio, guard_store);
+  static guard::GuardModule* guard_module = createForGood<guard::GuardModule>(radio, guard_store);
+  if (guard_module == NULL) {
+    return NULL;
+  }
 
-  guard_module.shareAlertBudget(alertBudget());
-  guard_module.begin();
-  return &guard_module;
+  guard_module->shareAlertBudget(alertBudget());
+  guard_module->begin();
+  return guard_module;
 }
 
 #else

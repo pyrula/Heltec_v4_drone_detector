@@ -5,6 +5,26 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [0.4.1] - 2026-12-04
+
+### Fixed
+
+- Internal memory. In the Bluetooth version of 0.4.0 the free internal memory fell to 35 kB, below
+  the 40 kB the requirements ask for. Each function had added objects to the memory taken before
+  the firmware starts: 14.7 kB above MeshCore alone, 3.5 kB of it from the watched networks. The
+  detector, the guard and the guard's counters in the radio task now live in external memory; what
+  stays in internal memory is 2.3 kB above MeshCore alone. Measured: the Bluetooth version with
+  the app connected has 53 kB free and 47 kB at the lowest (0.4.0: 41 and 35); the USB version
+  13 kB more free internal memory; 12 kB less free external memory (of 2 MB).
+- `scripts\setup.cmd`: going back to an earlier version of the module left the later patch in
+  MeshCore (the earlier patch is a part of it, so it counted as applied) and the build failed. The
+  patch now counts as applied only when MeshCore's files differ from the original by exactly it.
+
+### Added
+
+- `tools/analysis/static_ram_by_version.ps1`: builds the firmware from the module's sources at
+  given commits, and MeshCore alone, and prints the internal memory each takes before it starts.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added
@@ -113,6 +133,7 @@ The first numbered version. Built with MeshCore `companion-v1.19.0` for the Helt
 - The public documentation is in English; `docs/wymagania.md` became `docs/requirements.md` and
   `docs/integracja_meshcore.md` became `docs/meshcore_integration.md`.
 
+[0.4.1]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.4.1
 [0.4.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.4.0
 [0.3.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.3.0
 [0.2.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.2.0

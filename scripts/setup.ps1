@@ -82,14 +82,32 @@ Write-Host "MeshCore $($pinned.tag) ($($head.Substring(0, 8))) in $meshcore"
 
 # --- 2. the hooks -------------------------------------------------------------------
 
+# Is this very patch in place? "It can be taken out again" is not enough: the patch of an
+# earlier version of this project is part of a later one and can be taken out of it too.
+# In place means: what the files differ by from MeshCore's is this patch and nothing else
+# (compared by git's patch id, which does not depend on line numbers or white space). The
+# files are not touched by the check, so nothing is compiled anew because of it.
+function Test-PatchInPlace {
+    if (-not (Test-Succeeds { & $git -C $meshcore apply --reverse --check $patch })) {
+        return $false
+    }
+    $files = $hookedFiles -join " "
+    $inPlace = cmd /c "`"$git`" -C `"$meshcore`" diff -- $files | `"$git`" patch-id --stable" 2>$null
+    $expected = cmd /c "`"$git`" patch-id --stable < `"$patch`"" 2>$null
+    if (-not $inPlace -or -not $expected) {
+        return $false
+    }
+    return ("$inPlace".Split(" ")[0] -eq "$expected".Split(" ")[0])
+}
+
 if (Test-Succeeds { & $git -C $meshcore apply --check $patch }) {
     Invoke-Checked "git apply" { & $git -C $meshcore apply $patch }
     Write-Host "Patch applied: $($hookedFiles -join ', ')"
-} elseif (Test-Succeeds { & $git -C $meshcore apply --reverse --check $patch }) {
+} elseif (Test-PatchInPlace) {
     Write-Host "Patch already applied"
 } elseif ((Test-Succeeds { & $git -C $meshcore checkout -- $hookedFiles }) -and
           (Test-Succeeds { & $git -C $meshcore apply --check $patch })) {
-    # The patch of an earlier version of this project was in place: those files are only ever
+    # The patch of another version of this project was in place: those files are only ever
     # changed by this script, so they were put back as MeshCore has them and are patched anew.
     Invoke-Checked "git apply" { & $git -C $meshcore apply $patch }
     Write-Host "Patch renewed: $($hookedFiles -join ', ')"

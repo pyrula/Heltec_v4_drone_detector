@@ -6,6 +6,7 @@
 #include <WiFi.h>
 #include <esp_event.h>
 #include <esp_heap_caps.h>
+#include <new>
 
 #include "DronePatterns.h"
 #include "RemoteId.h"
@@ -65,9 +66,16 @@ Esp32Scanner* Esp32Scanner::_instance = NULL;
 Esp32Scanner::Esp32Scanner()
     : _wifi_running(false), _wifi_error(""), _hop_index(0), _hop_timer(NULL), _ble_wanted(false),
       _wifi_frames(0), _wifi_beacons(0), _ble_adverts(0), _dropped_frames(0), _queue(NULL), _queue_capacity(0),
-      _queue_enabled(false), _queue_head(0), _queue_count(0), _queue_peak(0), _guard_listening(false),
+      _queue_enabled(false), _queue_head(0), _queue_count(0), _queue_peak(0), _guard(NULL), _guard_listening(false),
       _network_table(NULL), _network_capacity(0), _scan_table(NULL) {
   portMUX_INITIALIZE(&_queue_lock);
+  void* guard_memory = heap_caps_malloc(sizeof(GuardCounting), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (guard_memory == NULL) {
+    guard_memory = malloc(sizeof(GuardCounting));
+  }
+  if (guard_memory != NULL) {
+    _guard = new (guard_memory) GuardCounting();   // lives as long as the firmware runs
+  }
   memset(_recent_networks, 0, sizeof(_recent_networks));
   memset(_ble_error, 0, sizeof(_ble_error));
   memset(_ble_error_shown, 0, sizeof(_ble_error_shown));
@@ -147,6 +155,9 @@ void Esp32Scanner::setFrameQueue(bool on) {
 }
 
 void Esp32Scanner::setGuardListening(bool on) {
+  if (_guard == NULL) {
+    return;
+  }
   if (on && !_guard_listening) {
     if (_network_table == NULL) {
       _network_capacity = NETWORK_TABLE_SIZE_EXTERNAL;
@@ -174,64 +185,89 @@ void Esp32Scanner::setGuardListening(bool on) {
       }
     }
     portENTER_CRITICAL(&_queue_lock);
-    _networks.setTable(_network_table, _network_capacity);
-    _tools.clear();
-    _watch.setScanTable(_scan_table, _scan_table != NULL ? SCAN_TABLE_SIZE : 0);
-    _watch.clear();   // (the list of watched networks stays)
+    _guard->networks.setTable(_network_table, _network_capacity);
+    _guard->tools.clear();
+    _guard->watch.setScanTable(_scan_table, _scan_table != NULL ? SCAN_TABLE_SIZE : 0);
+    _guard->watch.clear();   // (the list of watched networks stays)
     portEXIT_CRITICAL(&_queue_lock);
   }
   _guard_listening = on;
 }
 
 bool Esp32Scanner::takeNetworks(guard::NetworkReport& dest, uint32_t now_millis) {
+  if (_guard == NULL) {
+    return false;
+  }
   portENTER_CRITICAL(&_queue_lock);
-  _networks.take(dest, now_millis);
+  _guard->networks.take(dest, now_millis);
   portEXIT_CRITICAL(&_queue_lock);
   return _network_table != NULL;
 }
 
 bool Esp32Scanner::takeTools(guard::ToolReport& dest, uint32_t now_millis) {
+  if (_guard == NULL) {
+    return false;
+  }
   portENTER_CRITICAL(&_queue_lock);
-  _tools.take(dest, now_millis);
+  _guard->tools.take(dest, now_millis);
   portEXIT_CRITICAL(&_queue_lock);
   return true;
 }
 
 void Esp32Scanner::setWatchList(const guard::WatchList& list) {
+  if (_guard == NULL) {
+    return;
+  }
   portENTER_CRITICAL(&_queue_lock);
-  _watch.setWatchList(list);
+  _guard->watch.setWatchList(list);
   portEXIT_CRITICAL(&_queue_lock);
 }
 
 bool Esp32Scanner::startNetworkScan() {
+  if (_guard == NULL) {
+    return false;
+  }
   portENTER_CRITICAL(&_queue_lock);
-  _watch.startScan();
+  _guard->watch.startScan();
   portEXIT_CRITICAL(&_queue_lock);
   return _scan_table != NULL;
 }
 
 void Esp32Scanner::finishNetworkScan(guard::ScanList& dest) {
+  if (_guard == NULL) {
+    dest.count = 0;
+    return;
+  }
   portENTER_CRITICAL(&_queue_lock);
-  _watch.finishScan(dest);
+  _guard->watch.finishScan(dest);
   portEXIT_CRITICAL(&_queue_lock);
 }
 
 bool Esp32Scanner::takeWatch(guard::WatchReport& dest) {
+  if (_guard == NULL) {
+    return false;
+  }
   portENTER_CRITICAL(&_queue_lock);
-  _watch.take(dest);
+  _guard->watch.take(dest);
   portEXIT_CRITICAL(&_queue_lock);
   return true;
 }
 
 void Esp32Scanner::newNetworkCrowd(bool was_a_flood) {
+  if (_guard == NULL) {
+    return;
+  }
   portENTER_CRITICAL(&_queue_lock);
-  _networks.newCrowd(was_a_flood);
+  _guard->networks.newCrowd(was_a_flood);
   portEXIT_CRITICAL(&_queue_lock);
 }
 
 bool Esp32Scanner::takeDisconnects(guard::DisconnectReport& dest) {
+  if (_guard == NULL) {
+    return false;
+  }
   portENTER_CRITICAL(&_queue_lock);
-  _disconnects.take(dest);
+  _guard->disconnects.take(dest);
   portEXIT_CRITICAL(&_queue_lock);
   return true;
 }
@@ -265,7 +301,7 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
     guard::Disconnect disconnect;
     if (guard::readDisconnect(packet->payload, len, disconnect)) {
       portENTER_CRITICAL(&self->_queue_lock);
-      self->_disconnects.add(disconnect, (int8_t)packet->rx_ctrl.rssi, channel);
+      self->_guard->disconnects.add(disconnect, (int8_t)packet->rx_ctrl.rssi, channel);
       portEXIT_CRITICAL(&self->_queue_lock);
       return;   // counted; such a frame carries nothing else of interest
     }
@@ -283,9 +319,10 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
       uint32_t now = millis();
       portENTER_CRITICAL(&self->_queue_lock);
       // rx_ctrl.timestamp: the radio's own microsecond count at the arrival of the frame
-      self->_networks.add(beacon, (int8_t)packet->rx_ctrl.rssi, channel, now, (uint32_t)packet->rx_ctrl.timestamp);
-      self->_tools.add(announcement, (int8_t)packet->rx_ctrl.rssi, channel, now);
-      self->_watch.add(sighting, (int8_t)packet->rx_ctrl.rssi, channel, now);
+      self->_guard->networks.add(beacon, (int8_t)packet->rx_ctrl.rssi, channel, now,
+                                 (uint32_t)packet->rx_ctrl.timestamp);
+      self->_guard->tools.add(announcement, (int8_t)packet->rx_ctrl.rssi, channel, now);
+      self->_guard->watch.add(sighting, (int8_t)packet->rx_ctrl.rssi, channel, now);
       portEXIT_CRITICAL(&self->_queue_lock);
       // no return: such a frame can also carry Remote ID or be a drone's own network
     }

@@ -90,6 +90,7 @@ tools\.venv\Scripts\python tools\ble_scan.py
 | `rid_vectors\` | Remote ID test vectors produced with the reference implementation (`make_vectors.sh`, in WSL) |
 | `analysis\strict_warnings.sh` | compilation with a strict set of warnings |
 | `analysis\stack_and_sizes.sh` | stack use of functions and sizes of structures |
+| `analysis\static_ram_by_version.ps1` | internal memory the firmware takes before it starts, for the module's sources at given commits and for MeshCore alone (builds each; PowerShell) |
 | `analysis\fuzz\run_fuzz.sh` | a long random test of the whole module |
 | `analysis\fuzz\run_coverage.sh` | test coverage of the code |
 | `analysis\check_tools.sh` | which analysis tools this WSL has |
