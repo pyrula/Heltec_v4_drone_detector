@@ -45,6 +45,20 @@ Bytes disconnectFrame(uint8_t subtype, const Address& receiver, const Address& s
   return frame;
 }
 
+// A disconnect as the radio side hands it on, sent in the name of the network itself.
+guard::Disconnect heardDisconnect(const Address& network, uint8_t kind = guard::DISCONNECT_DEAUTH,
+                                  bool to_everyone = false, uint16_t reason = 7) {
+  guard::Disconnect disconnect;
+  memset(&disconnect, 0, sizeof(disconnect));
+  disconnect.kind = kind;
+  disconnect.to_everyone = to_everyone;
+  disconnect.from_network = true;
+  memcpy(disconnect.network, network.bytes, 6);
+  memcpy(disconnect.sender, network.bytes, 6);
+  disconnect.reason = reason;
+  return disconnect;
+}
+
 struct Message {
   std::string text;
   bool is_alert;
@@ -227,12 +241,9 @@ TEST(GuardFrames, ShortAndEncryptedFramesAreHandled) {
 
 TEST(GuardCollector, CountsPerNetworkAndStartsAfresh) {
   guard::DisconnectCollector collector;
-  guard::Disconnect to_phone = { guard::DISCONNECT_DEAUTH, false, { 0 }, 7 };
-  memcpy(to_phone.network, HOME.bytes, 6);
-  guard::Disconnect to_all = to_phone;
-  to_all.to_everyone = true;
-  guard::Disconnect office = { guard::DISCONNECT_DISASSOC, false, { 0 }, 8 };
-  memcpy(office.network, OFFICE.bytes, 6);
+  guard::Disconnect to_phone = heardDisconnect(HOME);
+  guard::Disconnect to_all = heardDisconnect(HOME, guard::DISCONNECT_DEAUTH, true);
+  guard::Disconnect office = heardDisconnect(OFFICE, guard::DISCONNECT_DISASSOC, false, 8);
 
   collector.add(to_phone, -60, 1);
   collector.add(to_phone, -40, 1);
@@ -261,8 +272,7 @@ TEST(GuardCollector, CountsPerNetworkAndStartsAfresh) {
 TEST(GuardCollector, MoreNetworksThanPlacesAreCountedTogether) {
   guard::DisconnectCollector collector;
   for (int n = 0; n < guard::DISCONNECT_BUCKETS + 5; n++) {
-    guard::Disconnect frame = { guard::DISCONNECT_DEAUTH, false, { 0 }, 7 };
-    memcpy(frame.network, numbered(n).bytes, 6);
+    guard::Disconnect frame = heardDisconnect(numbered(n));
     collector.add(frame, (int8_t)(-90 + n), 6);
     collector.add(frame, (int8_t)(-90 + n), 6);
   }
@@ -275,8 +285,7 @@ TEST(GuardCollector, MoreNetworksThanPlacesAreCountedTogether) {
 
 TEST(GuardCollector, CountersStopAtTheirLimitInsteadOfWrapping) {
   guard::DisconnectCollector collector;
-  guard::Disconnect frame = { guard::DISCONNECT_DEAUTH, true, { 0 }, 7 };
-  memcpy(frame.network, HOME.bytes, 6);
+  guard::Disconnect frame = heardDisconnect(HOME, guard::DISCONNECT_DEAUTH, true);
   for (int i = 0; i < 70000; i++) {
     collector.add(frame, -50, 6);
   }
@@ -380,7 +389,7 @@ TEST(Guard, IsOffUntilSwitchedOn) {
   EXPECT_EQ(rig.run("guard on"), "Guard is already ON");
 
   rig.advance(65000);
-  EXPECT_EQ(rig.run("guard"), "guard ON, running 1m 05s\ndisconnect frames: 0 (0 to all devices)\nattacks now: 0 | alerts: 0");
+  EXPECT_EQ(rig.run("guard"), "guard ON, running 1m 05s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nattacks now: 0 | alerts: 0");
 
   EXPECT_EQ(rig.run("Guard OFF"), "Guard OFF");
   EXPECT_FALSE(rig.radio.wifi_on);
@@ -414,7 +423,7 @@ TEST(Guard, AFewDisconnectsAreNormalLife) {
   rig.radio.hear(HOME, 3);   // nine within ten seconds: one short of the limit
   rig.advance(60000);
   EXPECT_TRUE(rig.sink.alerts().empty());
-  EXPECT_EQ(rig.run("guard"), "guard ON, running 1m 08s\ndisconnect frames: 9 (0 to all devices)\nattacks now: 0 | alerts: 0");
+  EXPECT_EQ(rig.run("guard"), "guard ON, running 1m 08s\ndisconnect frames: 9 (0 to all devices), repeats: 0\nattacks now: 0 | alerts: 0");
   EXPECT_EQ(rig.run("guard list"), "No attacks now");
 }
 
@@ -428,8 +437,8 @@ TEST(Guard, AFloodOnOneNetworkRaisesAnAlert) {
   rig.advance(300);
 
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
-  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 11, 14 frames in 2 s, rssi -48");
-  EXPECT_EQ(rig.run("guard"), "guard ON, running 2s\ndisconnect frames: 14 (0 to all devices)\nattacks now: 1 | alerts: 1");
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 11, 14 frames in 2 s, from the network, reason 7, rssi -48");
+  EXPECT_EQ(rig.run("guard"), "guard ON, running 2s\ndisconnect frames: 14 (0 to all devices), repeats: 0\nattacks now: 1 | alerts: 1");
 }
 
 TEST(Guard, TheChannelReportedIsWhereTheFramesAreLoudest) {
@@ -443,7 +452,7 @@ TEST(Guard, TheChannelReportedIsWhereTheFramesAreLoudest) {
   rig.radio.hear(HOME, 4, false, 12, -70, 12);
   rig.advance(300);
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
-  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 11, 12 frames in 1 s, rssi -40");
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 11, 12 frames in 1 s, from the network, reason 7, rssi -40");
   rig.radio.hear(HOME, 30, false, 12, -72, 12);
   rig.advance(300);
   EXPECT_NE(rig.run("guard list").find(" ch 11, "), std::string::npos);
@@ -459,7 +468,7 @@ TEST(Guard, FramesToAllDevicesAreReportedSooner) {
   rig.advance(300);
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
   EXPECT_EQ(rig.sink.alerts()[0],
-            "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 4 frames in 1 s (to all devices), rssi -50");
+            "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 4 frames in 1 s (to all devices), from the network, reason 7, rssi -50");
 }
 
 TEST(Guard, DisassociationsAreNamedAsSuch) {
@@ -469,7 +478,7 @@ TEST(Guard, DisassociationsAreNamedAsSuch) {
   rig.advance(300);
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
   EXPECT_EQ(rig.sink.alerts()[0],
-            "WIFI ATTACK: disassociation flood on 02:47:55:41:52:44 ch 6, 12 frames in 1 s, rssi -50");
+            "WIFI ATTACK: disassociation flood on 02:47:55:41:52:44 ch 6, 12 frames in 1 s, from the network, reason 7, rssi -50");
 }
 
 TEST(Guard, AnAttackThatGoesOnIsNotRepeatedButRemindedOf) {
@@ -481,10 +490,10 @@ TEST(Guard, AnAttackThatGoesOnIsNotRepeatedButRemindedOf) {
   }
   std::vector<std::string> alerts = rig.sink.alerts();
   ASSERT_EQ(alerts.size(), 2u);
-  EXPECT_EQ(alerts[0], "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 20 frames in 1 s, rssi -55");
+  EXPECT_EQ(alerts[0], "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 20 frames in 1 s, from the network, reason 7, rssi -55");
   EXPECT_EQ(alerts[1],
-            "WIFI ATTACK goes on: deauth flood on 02:47:55:41:52:44 ch 6, 5m 00s, 6020 frames, strongest rssi -41");
-  EXPECT_EQ(rig.run("guard list"), "1. deauth flood on 02:47:55:41:52:44 ch 6, 5m 09s, 6200 frames, strongest rssi -41");
+            "WIFI ATTACK goes on: deauth flood on 02:47:55:41:52:44 ch 6, 5m 00s, 6020 frames, from the network, reason 7, strongest rssi -41");
+  EXPECT_EQ(rig.run("guard list"), "1. deauth flood on 02:47:55:41:52:44 ch 6, 5m 09s, 6200 frames, from the network, reason 7, strongest rssi -41");
 }
 
 TEST(Guard, TheEndOfAnAttackIsReportedWithASummary) {
@@ -501,7 +510,7 @@ TEST(Guard, TheEndOfAnAttackIsReportedWithASummary) {
   rig.advance(2000);
   ASSERT_EQ(rig.sink.alerts().size(), 2u);
   EXPECT_EQ(rig.sink.alerts()[1],
-            "WIFI ATTACK over: deauth flood on 02:47:55:41:52:44 ch 6, lasted 1m 19s, 400 frames, strongest rssi -39");
+            "WIFI ATTACK over: deauth flood on 02:47:55:41:52:44 ch 6, lasted 1m 19s, 400 frames, from the network, reason 7, strongest rssi -39");
   EXPECT_EQ(rig.run("guard list"), "No attacks now");
 
   // the same network attacked again later is a new attack
@@ -534,8 +543,8 @@ TEST(Guard, TwoNetworksAreFollowedSeparately) {
   EXPECT_NE(alerts[0].find("02:47:55:41:52:44 ch 1,"), std::string::npos);
   EXPECT_NE(alerts[1].find("02:47:55:41:52:45 ch 11,"), std::string::npos);
   EXPECT_EQ(rig.run("guard list"),
-            "1. deauth flood on 02:47:55:41:52:44 ch 1, 0s, 12 frames, strongest rssi -50\n"
-            "2. deauth flood on 02:47:55:41:52:45 ch 11, 0s, 12 frames, strongest rssi -70");
+            "1. deauth flood on 02:47:55:41:52:44 ch 1, 0s, 12 frames, from the network, reason 7, strongest rssi -50\n"
+            "2. deauth flood on 02:47:55:41:52:45 ch 11, 0s, 12 frames, from the network, reason 7, strongest rssi -70");
 }
 
 TEST(Guard, FramesSpreadThinlyOverManyNetworksAreAnAttackToo) {
@@ -601,7 +610,240 @@ TEST(Guard, WorksAcrossTheWrapAroundOfTheMillisecondCounter) {
   rig.advance(guard::ATTACK_OVER_MILLIS + 1000);
   ASSERT_EQ(rig.sink.alerts().size(), 2u);
   EXPECT_EQ(rig.sink.alerts()[1],
-            "WIFI ATTACK over: deauth flood on 02:47:55:41:52:44 ch 6, lasted 39s, 200 frames, strongest rssi -50");
+            "WIFI ATTACK over: deauth flood on 02:47:55:41:52:44 ch 6, lasted 39s, 200 frames, from the network, reason 7, strongest rssi -50");
+}
+
+/* ------------------------- repetitions, directions, reasons ------------------------- */
+
+TEST(GuardFrames, ReadsSenderDirectionRepeatMarkAndRunningNumber) {
+  guard::Disconnect disconnect;
+  Bytes from_network = disconnectFrame(12, PHONE, HOME, HOME, 7);
+  from_network[22] = 0x34;
+  from_network[23] = 0x12;
+  ASSERT_TRUE(guard::readDisconnect(from_network.data(), from_network.size(), disconnect));
+  EXPECT_TRUE(disconnect.from_network);
+  EXPECT_FALSE(disconnect.marked_repeat);
+  EXPECT_EQ(disconnect.sequence, 0x1234);
+  EXPECT_EQ(memcmp(disconnect.sender, HOME.bytes, 6), 0);
+
+  Bytes from_device = disconnectFrame(12, HOME, PHONE, HOME, 3);
+  from_device[1] |= 0x08;   // marked as a repetition
+  ASSERT_TRUE(guard::readDisconnect(from_device.data(), from_device.size(), disconnect));
+  EXPECT_FALSE(disconnect.from_network);
+  EXPECT_TRUE(disconnect.marked_repeat);
+  EXPECT_EQ(memcmp(disconnect.sender, PHONE.bytes, 6), 0);
+}
+
+TEST(GuardCollector, ARepeatedFrameIsCountedApart) {
+  guard::DisconnectCollector collector;
+  guard::Disconnect frame = heardDisconnect(HOME);
+  frame.sequence = 100;
+  collector.add(frame, -50, 6);          // the frame itself
+  frame.marked_repeat = true;
+  for (int i = 0; i < 7; i++) {
+    collector.add(frame, -50, 6);        // sent again and again: nobody answered
+  }
+  guard::DisconnectReport report;
+  collector.take(report);
+  ASSERT_EQ(report.count, 1);
+  EXPECT_EQ(report.buckets[0].frames, 1);
+  EXPECT_EQ(report.buckets[0].repeats, 7);
+
+  // more repetitions after the main loop has fetched the counts are still repetitions
+  collector.add(frame, -50, 6);
+  collector.take(report);
+  ASSERT_EQ(report.count, 1);
+  EXPECT_EQ(report.buckets[0].frames, 0);
+  EXPECT_EQ(report.buckets[0].repeats, 1);
+}
+
+TEST(GuardCollector, ARepetitionWhoseOriginalWasMissedCountsOnce) {
+  // the radio was on another channel when the frame went out first
+  guard::DisconnectCollector collector;
+  guard::Disconnect frame = heardDisconnect(HOME);
+  frame.sequence = 100;
+  frame.marked_repeat = true;
+  for (int i = 0; i < 5; i++) {
+    collector.add(frame, -50, 6);
+  }
+  guard::DisconnectReport report;
+  collector.take(report);
+  ASSERT_EQ(report.count, 1);
+  EXPECT_EQ(report.buckets[0].frames, 1);
+  EXPECT_EQ(report.buckets[0].repeats, 4);
+}
+
+TEST(GuardCollector, MarkingFreshFramesAsRepetitionsDoesNotHideThem) {
+  // an attacker sets the mark on every frame; devices still act on each one,
+  // because the running numbers differ
+  guard::DisconnectCollector collector;
+  guard::Disconnect frame = heardDisconnect(HOME);
+  frame.marked_repeat = true;
+  for (int i = 0; i < 20; i++) {
+    frame.sequence = (uint16_t)(i * 16);
+    collector.add(frame, -50, 6);
+  }
+  guard::DisconnectReport report;
+  collector.take(report);
+  ASSERT_EQ(report.count, 1);
+  EXPECT_EQ(report.buckets[0].frames, 20);
+  EXPECT_EQ(report.buckets[0].repeats, 0);
+}
+
+TEST(GuardCollector, UnmarkedFramesWithOneRunningNumberAllCount) {
+  // simple attack tools never change the number, and do not mark anything
+  guard::DisconnectCollector collector;
+  guard::Disconnect frame = heardDisconnect(HOME);
+  frame.sequence = 0;
+  for (int i = 0; i < 20; i++) {
+    collector.add(frame, -50, 6);
+  }
+  guard::DisconnectReport report;
+  collector.take(report);
+  EXPECT_EQ(report.buckets[0].frames, 20);
+  EXPECT_EQ(report.buckets[0].repeats, 0);
+}
+
+TEST(GuardCollector, RepetitionsAreToldApartPerSender) {
+  // frames in the name of the access point and of the device, interleaved, as tools send them
+  guard::DisconnectCollector collector;
+  guard::Disconnect from_network = heardDisconnect(HOME);
+  from_network.sequence = 100;
+  guard::Disconnect from_device = heardDisconnect(HOME);
+  memcpy(from_device.sender, PHONE.bytes, 6);
+  from_device.from_network = false;
+  from_device.sequence = 100;   // by coincidence the same number
+  from_device.reason = 3;
+
+  collector.add(from_network, -50, 6);
+  collector.add(from_device, -50, 6);
+  from_network.marked_repeat = true;
+  from_device.marked_repeat = true;
+  collector.add(from_network, -50, 6);
+  collector.add(from_device, -50, 6);
+
+  guard::DisconnectReport report;
+  collector.take(report);
+  ASSERT_EQ(report.count, 1);
+  EXPECT_EQ(report.buckets[0].frames, 2);
+  EXPECT_EQ(report.buckets[0].repeats, 2);
+  EXPECT_EQ(report.buckets[0].from_network, 1);
+  EXPECT_TRUE(report.buckets[0].reasons_differ);
+}
+
+TEST(GuardCollector, ManySendersDoNotConfuseTheRepetitionCheck) {
+  guard::DisconnectCollector collector;
+  guard::DisconnectReport report;
+  // far more senders than it remembers: each new frame must still count once
+  for (int n = 0; n < 200; n++) {
+    guard::Disconnect frame = heardDisconnect(HOME);
+    memcpy(frame.sender, numbered(n).bytes, 6);
+    frame.from_network = false;
+    frame.sequence = 7;
+    frame.marked_repeat = true;
+    collector.add(frame, -50, 6);
+    collector.add(frame, -50, 6);
+  }
+  collector.take(report);
+  ASSERT_EQ(report.count, 1);
+  EXPECT_EQ(report.buckets[0].frames, 200);
+  EXPECT_EQ(report.buckets[0].repeats, 200);
+}
+
+namespace {
+
+// What a router does when a device does not answer: 'count' disconnects, each sent once
+// and then repeated 'repeats' times with the same running number.
+void hearRouterGivingUp(FakeRadio& radio, const Address& network, int count, int repeats, uint16_t first_number) {
+  for (int i = 0; i < count; i++) {
+    guard::Disconnect frame = heardDisconnect(network);
+    frame.sequence = (uint16_t)(first_number + i * 16);
+    radio.collector.add(frame, -59, 11);
+    frame.marked_repeat = true;
+    for (int r = 0; r < repeats; r++) {
+      radio.collector.add(frame, -59, 11);
+    }
+  }
+}
+
+}  // namespace
+
+TEST(Guard, ARouterRepeatingAFewDisconnectsIsNotAnAttack) {
+  // the night of 2026-12-03: twelve frames within a tenth of a second, then nothing
+  Rig rig;
+  rig.run("guard on");
+  hearRouterGivingUp(rig.radio, HOME, 2, 5, 1600);   // 2 disconnects, 12 frames on the air
+  rig.advance(60000);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  EXPECT_NE(rig.run("guard").find("disconnect frames: 2 (0 to all devices), repeats: 10"), std::string::npos);
+}
+
+TEST(Guard, TwelveDifferentFramesInOneBurstStillAreAnAttack) {
+  // the other reading of that night: a slice of a tool's one-second burst
+  Rig rig;
+  rig.run("guard on");
+  hearRouterGivingUp(rig.radio, HOME, 12, 0, 1600);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0],
+            "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 11, 12 frames in 1 s, from the network, reason 7, rssi -59");
+}
+
+TEST(Guard, RepetitionsAreShownButDoNotCountTowardsTheLimit) {
+  Rig rig;
+  rig.run("guard on");
+  hearRouterGivingUp(rig.radio, HOME, 9, 7, 1600);   // 72 frames on the air, 9 disconnects
+  rig.advance(300);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  hearRouterGivingUp(rig.radio, HOME, 3, 7, 3200);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  rig.advance(guard::ATTACK_OVER_MILLIS + 1000);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(rig.sink.alerts()[1],
+            "WIFI ATTACK over: deauth flood on 02:47:55:41:52:44 ch 11, lasted 0s, 12 frames (+84 repeats), "
+            "from the network, reason 7, strongest rssi -59");
+}
+
+TEST(Guard, FramesInBothDirectionsAndDifferentReasonsAreSaid) {
+  Rig rig;
+  rig.run("guard on");
+  for (int i = 0; i < 8; i++) {
+    guard::Disconnect from_network = heardDisconnect(HOME);
+    from_network.sequence = (uint16_t)(i * 16);
+    rig.radio.collector.add(from_network, -45, 6);
+    guard::Disconnect from_device = heardDisconnect(HOME);
+    memcpy(from_device.sender, PHONE.bytes, 6);
+    from_device.from_network = false;
+    from_device.sequence = (uint16_t)(i * 16);
+    rig.radio.collector.add(from_device, -45, 6);
+  }
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0],
+            "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 16 frames in 1 s, both ways, reason 7, rssi -45");
+
+  guard::Disconnect other_reason = heardDisconnect(HOME, guard::DISCONNECT_DEAUTH, false, 1);
+  other_reason.sequence = 999;
+  rig.radio.collector.add(other_reason, -45, 6);
+  rig.advance(300);
+  EXPECT_NE(rig.run("guard list").find("17 frames, both ways, reasons vary, strongest rssi -45"), std::string::npos);
+}
+
+TEST(Guard, FramesInTheNameOfDevicesOnlyAreSaid) {
+  Rig rig;
+  rig.run("guard on");
+  for (int i = 0; i < 12; i++) {
+    guard::Disconnect from_device = heardDisconnect(HOME, guard::DISCONNECT_DEAUTH, false, 0);
+    memcpy(from_device.sender, PHONE.bytes, 6);
+    from_device.from_network = false;
+    from_device.sequence = (uint16_t)(i * 16);
+    rig.radio.collector.add(from_device, -45, 6);
+  }
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  // no readable reason (encrypted frames): none is named
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 12 frames in 1 s, from devices, rssi -45");
 }
 
 /* ---------------------------------- the alert limit ---------------------------------- */
@@ -617,7 +859,7 @@ TEST(Guard, AlertsBeyondTheSharedLimitWaitInsteadOfGettingLost) {
   rig.radio.hear(HOME, 20);
   rig.advance(5000);
   EXPECT_TRUE(rig.sink.alerts().empty());
-  EXPECT_EQ(rig.run("guard list"), "1. deauth flood on 02:47:55:41:52:44 ch 6, 4s, 20 frames, strongest rssi -50");
+  EXPECT_EQ(rig.run("guard list"), "1. deauth flood on 02:47:55:41:52:44 ch 6, 4s, 20 frames, from the network, reason 7, strongest rssi -50");
 
   rig.advance(cmdch::ALERT_WINDOW_MILLIS);
   // by now the attack is over: one message tells it all
@@ -636,6 +878,9 @@ TEST(Guard, EveryTextFitsOneMessage) {
   incident.first_frame_at = 0;
   incident.last_frame_at = 0xFFFFFFFFu;
   incident.recent_frames.in_this_half = 0xFFFFFFFFu;
+  incident.repeats = 0xFFFFFFFFu;
+  incident.from_network = 1;
+  incident.reason = 65535;
   incident.recent_frames.half_started = 0xFFFFFFF0u;
 
   char text[cmdch::MAX_MESSAGE_LEN];

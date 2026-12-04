@@ -25,7 +25,11 @@ enum DisconnectKind : uint8_t {
 struct Disconnect {
   uint8_t kind;          // DisconnectKind
   bool to_everyone;      // addressed to all devices of the network at once
+  bool from_network;     // sent in the name of the access point (else: in the name of a device)
+  bool marked_repeat;    // the sender marked it as a repetition of a frame that got no answer
   uint8_t network[6];    // the network (its access point's address) the frame is about
+  uint8_t sender[6];
+  uint16_t sequence;     // the sender's running number of the frame (with its fragment number)
   uint16_t reason;       // reason code; 0 when the frame carries none that can be read
 };
 
@@ -39,9 +43,13 @@ struct DisconnectBucket {
   uint8_t network[6];
   uint8_t channel;        // where it was heard loudest: frames are also heard, weaker, on the channels next to their own
   int8_t strongest_rssi;  // dBm
-  uint16_t frames;        // all of them; stops at 65535
+  uint16_t frames;        // without repetitions (see DisconnectCollector); stops at 65535
   uint16_t to_everyone;   // of those: addressed to all devices
   uint16_t deauth;        // of those: deauthentications (the rest are disassociations)
+  uint16_t from_network;  // of those: sent in the name of the access point
+  uint16_t repeats;       // repetitions, not included in 'frames'
+  uint16_t reason;        // the reason code given; 0 = none readable
+  bool reasons_differ;    // more than one reason code was given
 };
 
 // What was heard since the main loop last asked.
@@ -54,6 +62,15 @@ struct DisconnectReport {
 
 // Counts between two visits of the main loop. add() runs in the radio task and take()
 // in the main loop: the owner must not let them run at the same time.
+//
+// Repetitions. A sender that gets no acknowledgement sends the same frame again, several
+// times within milliseconds; a router telling one sleeping phone to disconnect then looks
+// like a burst of frames. Such a repetition is counted apart. It is recognised the way a
+// receiving device recognises it: marked as a repetition AND carrying the same running
+// number as the previous frame of that sender. Every frame a device would act on is
+// therefore still counted, whatever an attacker writes into it: marking fresh frames as
+// repetitions does not hide them (their numbers differ), and repeating one number makes
+// the devices ignore the frames just as we do.
 class DisconnectCollector {
 public:
   DisconnectCollector();
@@ -62,7 +79,20 @@ public:
   void take(DisconnectReport& dest);   // hands over what was counted and starts afresh
 
 private:
+  bool isRepetition(const Disconnect& frame);
+
   DisconnectReport _counted;
+
+  // the latest frame of each recent sender; kept across take()
+  static const int RECENT_SENDERS = 16;
+  struct RecentSender {
+    bool used;
+    uint8_t sender[6];
+    uint16_t sequence;
+    uint32_t last_used;
+  };
+  RecentSender _senders[RECENT_SENDERS];
+  uint32_t _use_counter;
 };
 
 }  // namespace guard

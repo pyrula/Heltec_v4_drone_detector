@@ -653,11 +653,17 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
           int count = 1 + (int)randomBelow(chance(10) ? 3000 : 12);
           for (int i = 0; i < count; i++) {
             guard::Disconnect disconnect;
+            memset(&disconnect, 0, sizeof(disconnect));
             disconnect.kind = (uint8_t)randomBelow(2);
             disconnect.to_everyone = chance(3);
-            disconnect.reason = (uint16_t)rng();
+            disconnect.from_network = chance(2);
+            disconnect.marked_repeat = chance(3);
+            disconnect.sequence = (uint16_t)randomBelow(chance(2) ? 4 : 65536);
+            disconnect.reason = (uint16_t)randomBelow(chance(2) ? 3 : 65536);
             memset(disconnect.network, 0x02, 6);
             disconnect.network[5] = (uint8_t)randomBelow(chance(5) ? 200 : 3);
+            memset(disconnect.sender, 0x02, 6);
+            disconnect.sender[5] = (uint8_t)randomBelow(chance(5) ? 200 : 4);
             backend.collector.add(disconnect, (int8_t)(rng() & 0xFF), (uint8_t)randomBelow(16));
           }
         }

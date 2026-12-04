@@ -30,7 +30,9 @@ const uint32_t TAKE_INTERVAL_MILLIS = 200;        // how often the counts are fe
 // and hears any one of them only part of the time (channel 6 a third, the others about
 // 6 %), so these are frames HEARD, a fraction of what is on the air. An attack tool
 // sends tens to hundreds of frames a second; a network on its own sends a handful when
-// a device leaves or the access point restarts.
+// a device leaves or the access point restarts. Repetitions of a frame that got no answer are
+// not counted (see DisconnectCollector): one disconnect sent to a sleeping phone can be
+// repeated a dozen times within a tenth of a second.
 const uint32_t WINDOW_HALF_MILLIS = 5000;
 const uint32_t FLOOD_FRAMES = 10;                 // about one network
 const uint32_t FLOOD_FRAMES_TO_EVERYONE = 4;      // ... addressed to all its devices at once: rare in normal operation
@@ -69,9 +71,13 @@ struct Incident {
   uint32_t first_frame_at;   // millis
   uint32_t last_frame_at;
   uint32_t last_alert_at;
-  uint32_t frames;
+  uint32_t frames;           // without repetitions: what the limits are measured against
   uint32_t to_everyone;
   uint32_t deauth;
+  uint32_t from_network;     // sent in the name of the access point; the rest in the name of devices
+  uint32_t repeats;          // repetitions of frames already counted
+  uint16_t reason;           // the reason code given; 0 = none readable
+  bool reasons_differ;
 };
 
 class GuardModule : public cmdch::Module {
@@ -98,7 +104,8 @@ private:
   void showList(cmdch::Reply& reply);
 
   void absorb(const DisconnectReport& report);
-  void count(Incident& incident, uint32_t frames, uint32_t to_everyone, uint32_t deauth, int8_t rssi);
+  void count(Incident& incident, const DisconnectBucket& heard);
+  Incident* findIncident(const uint8_t* network);
   Incident* incidentFor(const uint8_t* network);
   void drive(Incident& incident, bool many_networks, cmdch::CommandChannel& channel);
   bool allowAlert();
@@ -114,6 +121,7 @@ private:
 
   uint32_t _frames_total;
   uint32_t _to_everyone_total;
+  uint32_t _repeats_total;
   uint32_t _alerts_sent;
   cmdch::AlertBudget _own_budget;   // used unless a shared one is set
   cmdch::AlertBudget* _budget;
