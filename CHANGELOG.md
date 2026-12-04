@@ -5,6 +5,33 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [0.4.0] - 2026-12-04
+
+### Added
+
+- Watched networks and the recognition of somebody pretending to be one of them, an "evil twin"
+  (`guard`):
+  - `guard scan` lists the networks heard now (after 10 s: name, channel, signal strength,
+    protection, number of transmitters); `guard watch <n>` takes one of them onto the watch list
+    with its transmitters and its protection, `guard watch` shows the list, `guard unwatch <n>`
+    removes one, `guard learn <n>` takes a watched network in anew. Up to 4 networks with up to 8
+    transmitters each; the list survives a restart and a loss of power.
+  - `WIFI ATTACK: evil twin of "…"` when a watched name comes from an unknown transmitter, when a
+    known transmitter announces the network with weaker protection than remembered, or when a known
+    transmitter is heard with two clocks in turns (a copy of its address next to the original).
+    Each of the three is reported, reminded of and ended by itself.
+  - `guard` shows the number of watched networks.
+- Test transmitter: `set netsec`, `set twin`, `set twinsec`, `set twinaddr`.
+- Tools: `tools/watch_masked.ps1` (listening with the names and addresses of other people's
+  networks hidden); `tools/alert_watch.py` no longer stops when the module does not answer for a
+  moment.
+
+### Changed
+
+- The stored record of `guard` grew by the watch list. A record written by 0.3.0 is read as before,
+  with an empty list. Going back to 0.3.0 afterwards was not tried: the older firmware may not
+  read the larger record and would then start `guard` with its default settings.
+
 ## [0.3.0] - 2026-12-04
 
 ### Added
@@ -86,6 +113,7 @@ The first numbered version. Built with MeshCore `companion-v1.19.0` for the Helt
 - The public documentation is in English; `docs/wymagania.md` became `docs/requirements.md` and
   `docs/integracja_meshcore.md` became `docs/meshcore_integration.md`.
 
+[0.4.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.4.0
 [0.3.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.3.0
 [0.2.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.2.0
 [0.1.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.1.0

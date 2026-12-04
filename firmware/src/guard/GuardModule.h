@@ -7,6 +7,7 @@
 #include "GuardNetworks.h"
 #include "GuardStore.h"
 #include "GuardTools.h"
+#include "GuardWatch.h"
 
 // The "guard" commands of the command channel: watching for attacks on WiFi networks.
 //
@@ -14,6 +15,11 @@
 //   guard on | off           start / stop watching (not kept across a reboot)
 //   guard autostart on | off whether watching starts by itself after a reboot (stored)
 //   guard list               the attacks going on now, and the attack tools nearby
+//   guard scan               the networks on the air now (the list comes after 10 s)
+//   guard watch              the watched networks
+//   guard watch <n>          watch network <n> of the last scan (stored)
+//   guard unwatch <n>        stop watching network <n> of the watched ones
+//   guard learn <n>          take watched network <n> in anew, as it is on the air now
 //
 // Recognised so far:
 //  - floods of frames that disconnect devices from a network (deauthentication,
@@ -24,7 +30,9 @@
 //    "that is me" to whatever network a device asks for);
 //  - known attack tools, by what they leave in their frames (ToolPatterns): a Pwnagotchi
 //    or a tool's own network nearby, fake networks too few for a flood, and a hint in
-//    the alerts above when the frames look like those of a known tool.
+//    the alerts above when the frames look like those of a known tool;
+//  - somebody pretending to be a watched network ("evil twin"): its name from a transmitter
+//    that is not remembered, with weaker protection, or from a copy of a transmitter's address.
 //
 // The module only listens. It shares the radio with the drone detector: the radio
 // runs while either of them is switched on.
@@ -92,6 +100,9 @@ const uint32_t TOOL_GONE_MILLIS = 180000;
 const uint32_t TOOL_REMINDER_MILLIS = 1800000;
 const int TOOL_CAPACITY = 4;                      // tools nearby followed at the same time
 
+// A scan listens long enough for the radio to come by every channel several times.
+const uint32_t SCAN_MILLIS = 10000;
+
 const uint32_t ATTACK_OVER_MILLIS = 30000;        // silence after which an attack counts as over
 const uint32_t REMINDER_MILLIS = 300000;          // an attack that goes on is mentioned again this often
 const int INCIDENT_CAPACITY = 8;                  // networks followed at the same time
@@ -129,6 +140,7 @@ enum AttackKind : uint8_t {
   ATTACK_NETWORK_FLOOD,      // fake networks (a NetworkFlood)
   ATTACK_MANY_NAMES,         // one address under many network names (a ManyNames)
   ATTACK_FAKE_NETWORKS,      // a few fake networks that give themselves away (a FakeNetworks)
+  ATTACK_EVIL_TWIN,          // somebody pretending to be a watched network (an EvilTwin)
   TOOL_NEARBY,               // a tool that shows itself (a ToolNearby)
 };
 
@@ -204,6 +216,27 @@ struct ToolNearby : AttackLife {
   uint8_t channel;
 };
 
+// What gave a twin away. Each sign is followed and told by itself: one twin may show
+// several, and one sign may stop while another goes on.
+enum TwinSign : uint8_t {
+  TWIN_STRANGER = 0,   // the name from a transmitter that is not remembered
+  TWIN_WEAKER,         // a remembered transmitter with weaker protection
+  TWIN_COPIED,         // a remembered transmitter heard with two clocks: its address is copied
+  TWIN_SIGN_COUNT,
+};
+
+// Somebody pretending to be a watched network.
+struct EvilTwin : AttackLife {
+  char name[NETWORK_NAME_SIZE];   // of the watched network
+  uint8_t sign;                   // TwinSign
+  uint8_t address[6];             // the transmitter that gave it away
+  uint8_t security;               // as that one announces the network
+  uint8_t expected_security;      // as the network is remembered
+  int8_t strongest_rssi;
+  uint8_t channel;
+  uint32_t frames;
+};
+
 class GuardModule : public cmdch::Module {
 public:
   GuardModule(det::ScanBackend& backend, GuardStore& store);
@@ -222,6 +255,7 @@ public:
   const GuardSettings& settings() const { return _settings; }
   int attacksNow() const;
   int toolsNearby() const;
+  const WatchList& watched() const { return _watched; }
   uint32_t alertsSent() const { return _alerts_sent; }
   uint32_t framesCounted() const { return _frames_total; }
   uint32_t networksHeard() const { return _networks_total; }
@@ -229,6 +263,8 @@ public:
 private:
   bool start();
   void stop();
+  void dropWhatTheRadioCounted();
+  void takeFromRadio();
   void showStatus(cmdch::Reply& reply);
   void showList(cmdch::Reply& reply);
 
@@ -240,6 +276,13 @@ private:
   void absorbOneClock(const NetworkReport& report);
   void absorbNames(const NetworkReport& report);
   void absorbTools(const ToolReport& report);
+  void absorbWatch(const WatchReport& report);
+  void startScan(cmdch::Reply& reply, int learn_index);
+  void finishScan(cmdch::CommandChannel& channel);
+  void showWatched(cmdch::Reply& reply);
+  void watchFromScan(const char* value, cmdch::Reply& reply);
+  void unwatch(const char* value, cmdch::Reply& reply);
+  bool storeWatched();   // stores the list and hands it to the radio side
   void noteToolNearby(uint8_t tool, bool own_network, const uint8_t* address, const char* name, int8_t rssi,
                       uint8_t channel);
   void drive(AttackLife& attack, AttackKind kind, cmdch::CommandChannel& channel);
@@ -264,6 +307,14 @@ private:
   FakeNetworks _fakes;
   ToolNearby _tools[TOOL_CAPACITY];
 
+  WatchList _watched;
+  EvilTwin _twins[WATCH_CAPACITY * TWIN_SIGN_COUNT];   // for each watched network, one for each sign
+  ScanList _scan;                    // the last scan, for "guard watch <n>"
+  bool _scan_valid;
+  bool _scanning;
+  uint32_t _scan_started;
+  int _learn_index;                  // the watched network a running scan is for; -1: a plain scan
+
   uint32_t _networks_total;
   uint16_t _one_clock_now;   // the most networks with one clock, as of the latest look
   uint32_t _frames_total;
@@ -287,6 +338,9 @@ void describeNamesOver(const ManyNames& names, char* dest, size_t dest_size);
 void describeFakes(const FakeNetworks& fakes, char* dest, size_t dest_size);
 void describeFakesGoingOn(const FakeNetworks& fakes, uint32_t now, char* dest, size_t dest_size);
 void describeFakesOver(const FakeNetworks& fakes, char* dest, size_t dest_size);
+void describeTwin(const EvilTwin& twin, char* dest, size_t dest_size);
+void describeTwinGoingOn(const EvilTwin& twin, uint32_t now, char* dest, size_t dest_size);
+void describeTwinOver(const EvilTwin& twin, char* dest, size_t dest_size);
 void describeTool(const ToolNearby& tool, char* dest, size_t dest_size);
 void describeToolStillHere(const ToolNearby& tool, uint32_t now, char* dest, size_t dest_size);
 void describeToolGone(const ToolNearby& tool, char* dest, size_t dest_size);

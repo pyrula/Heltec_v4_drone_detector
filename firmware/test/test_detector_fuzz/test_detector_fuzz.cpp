@@ -62,6 +62,7 @@ static bool chance(uint32_t one_in) {
 
 typedef std::vector<uint8_t> Bytes;
 
+static long watch_lists_read = 0;   // damaged records of watched networks that still read as a list
 static long pwnagotchis_read = 0;   // frames of the decoder test that were read as a Pwnagotchi's
 
 /* ------------------------------------ seed frames ------------------------------------ */
@@ -270,6 +271,9 @@ static void fuzzDecoders(const std::vector<Seed>& seeds, long iterations, long c
       CHECK(disconnect.kind <= guard::DISCONNECT_DISASSOC, "kind %u", disconnect.kind);
     }
 
+    uint8_t security = guard::readSecurity(copy.block, copy.len);
+    CHECK(security <= guard::SECURITY_WPA3, "security %u", security);
+
     guard::Beacon beacon;
     memset(&beacon, 0xEE, sizeof(beacon));
     if (guard::readBeacon(copy.block, copy.len, beacon)) {
@@ -379,6 +383,48 @@ static void fuzzBlobs(long iterations, long accepted[3]) {
         CHECK(tracker.logEntry(count) == NULL, "log entry beyond the end");
       }
     }
+    // watched networks
+    guard::WatchList watched;
+    memset(&watched, 0, sizeof(watched));
+    watched.count = (uint8_t)randomBelow(guard::WATCH_CAPACITY + 1);
+    for (int k = 0; k < watched.count; k++) {
+      guard::WatchedNetwork& network = watched.networks[k];
+      size_t name_len = 1 + randomBelow(sizeof(network.name) - 1);
+      for (size_t c = 0; c < name_len; c++) {
+        network.name[c] = (char)(0x20 + randomBelow(0x5F));
+      }
+      network.security = (uint8_t)randomBelow(guard::SECURITY_WPA3 + 1);
+      network.transmitter_count = (uint8_t)(1 + randomBelow(guard::WATCH_TRANSMITTERS));
+      for (int t = 0; t < network.transmitter_count; t++) {
+        for (int b = 0; b < 6; b++) {
+          network.transmitters[t][b] = (uint8_t)rng();
+        }
+      }
+    }
+    static uint8_t watch_blob[guard::WATCH_BLOB_SIZE];
+    guard::encodeWatchList(watched, watch_blob);
+    guard::WatchList watched_back;
+    CHECK(guard::decodeWatchList(watch_blob, sizeof(watch_blob), watched_back), "own watch list rejected");
+    CHECK(memcmp(&watched_back, &watched, sizeof(watched)) == 0, "watch list changed in a round trip");
+
+    blob = chance(4) ? randomBytes(guard::WATCH_BLOB_SIZE + 20) : mutate(Bytes(watch_blob, watch_blob + sizeof(watch_blob)));
+    {
+      ExactCopy copy(blob);
+      guard::WatchList loaded;
+      if (guard::decodeWatchList(copy.block, copy.len, loaded)) {
+        watch_lists_read++;
+        CHECK(loaded.count <= guard::WATCH_CAPACITY, "watch count %u", loaded.count);
+        for (int k = 0; k < loaded.count; k++) {
+          checkText(loaded.networks[k].name, sizeof(loaded.networks[k].name), "watched name");
+          CHECK(loaded.networks[k].name[0] != 0, "watched network without a name");
+          CHECK(loaded.networks[k].security <= guard::SECURITY_WPA3, "watched security %u", loaded.networks[k].security);
+          CHECK(loaded.networks[k].transmitter_count >= 1 &&
+                    loaded.networks[k].transmitter_count <= guard::WATCH_TRANSMITTERS,
+                "watched transmitters %u", loaded.networks[k].transmitter_count);
+        }
+      }
+    }
+
     // keep some real entries in the log so the next export has content
     if (chance(3)) {
       det::Frame frame;
@@ -411,7 +457,7 @@ class CheckingSink : public cmdch::Sink {
 public:
   explicit CheckingSink(size_t max_len)
       : _max_len(max_len), messages(0), alerts(0), flood_alerts(0), karma_alerts(0), tool_alerts(0),
-        fake_alerts(0), longest(0) { }
+        fake_alerts(0), twin_alerts(0), longest(0) { }
 
   void deliver(const char* text, bool is_alert) override {
     size_t len = strlen(text);
@@ -441,6 +487,9 @@ public:
       if (strstr(text, "fake networks") != NULL) {
         fake_alerts++;
       }
+      if (strstr(text, "evil twin") != NULL) {
+        twin_alerts++;
+      }
     }
     if (len > longest) {
       longest = len;
@@ -454,12 +503,13 @@ public:
   long karma_alerts;
   long tool_alerts;
   long fake_alerts;
+  long twin_alerts;
   size_t longest;
 };
 
 class FuzzBackend : public det::ScanBackend {
 public:
-  FuzzBackend() : fail_wifi(false), fail_ble(false) { }
+  FuzzBackend() : fail_wifi(false), fail_ble(false) { watch.setScanTable(scan_table, SCAN_PLACES); }
   bool startWifi() override { return !fail_wifi; }
   void stopWifi() override { }
   bool startBle() override { return !fail_ble; }
@@ -486,8 +536,23 @@ public:
       networks.setTable(network_table, NETWORK_PLACES);
       networks.clear();
       tools.clear();
+      watch.clear();
     }
   }
+  // ... and the networks it watches, with a scan table too small for what is on the air
+  void setWatchList(const guard::WatchList& list) override { watch.setWatchList(list); }
+  bool startNetworkScan() override {
+    watch.startScan();
+    return true;
+  }
+  void finishNetworkScan(guard::ScanList& dest) override { watch.finishScan(dest); }
+  bool takeWatch(guard::WatchReport& dest) override {
+    watch.take(dest);
+    return true;
+  }
+  static const int SCAN_PLACES = 12;
+  guard::ScanEntry scan_table[SCAN_PLACES];
+  guard::WatchCollector watch;
   // ... and its look-out for the traces of attack tools
   bool takeTools(guard::ToolReport& dest, uint32_t now_millis) override {
     tools.take(dest, now_millis);
@@ -648,6 +713,9 @@ static std::string makeCommand() {
     "det ch", "det selftest", "DET LIST", "/det", "!det list 1", "det  list   3 ", "det list -1",
     "guard", "guard on", "guard off", "guard list", "guard bogus", "GUARD LIST",
     "guard autostart on", "guard autostart off", "guard autostart", "guard autostart x y z",
+    "guard scan", "guard scan", "guard watch", "guard watch 1", "guard watch 2", "guard watch 3", "guard watch 16",
+    "guard watch 0", "guard watch 99999999999999999999", "guard unwatch 1", "guard unwatch 4", "guard unwatch 9",
+    "guard unwatch", "guard learn 1", "guard learn 2", "guard learn", "guard learn x",
     "det list 99999999999999999999", "det update 99999999999999999999", "det ignore 0", "det bogus",
   };
   if (!chance(6)) {
@@ -671,6 +739,7 @@ struct SystemTotals {
   long karma_alerts;
   long tool_alerts;
   long fake_alerts;
+  long twin_alerts;
   size_t longest;
   uint32_t decoded;
   uint32_t rejected;
@@ -797,6 +866,29 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
             backend.tools.add(announcement, (int8_t)(rng() & 0xFF), (uint8_t)randomBelow(16), heard_at);
           }
         }
+        if (chance(3)) {   // a few names from a few transmitters: the real ones, strangers, copies
+          static const char* const WATCH_NAMES[] = { "Home", "Cafe", "Office", "Guest", "Lab", "x" };
+          int count = 1 + (int)randomBelow(chance(10) ? 2000 : 30);
+          uint32_t transmitters = chance(4) ? 60 : 4;
+          uint32_t clocks = chance(2) ? 1 : 3;   // one clock each, or copies with clocks of their own
+          for (int i = 0; i < count; i++) {
+            guard::Sighting sighting;
+            memset(&sighting, 0, sizeof(sighting));
+            memset(sighting.network, 0x02, 6);
+            sighting.network[5] = (uint8_t)randomBelow(transmitters);
+            snprintf(sighting.name, sizeof(sighting.name), "%s",
+                     WATCH_NAMES[randomBelow(sizeof(WATCH_NAMES) / sizeof(WATCH_NAMES[0]))]);
+            // protection: mostly one kind, now and then another, rarely nothing the radio would say
+            sighting.security = chance(50) ? (uint8_t)rng()
+                                           : chance(5) ? (uint8_t)randomBelow(guard::SECURITY_WPA3 + 1)
+                                                       : (uint8_t)guard::SECURITY_WPA2;
+            uint32_t heard_at = now + randomBelow(8000);
+            sighting.received_micros = heard_at * 1000 + randomBelow(50);
+            sighting.clock = chance(30) ? ((uint64_t)rng() << 32) | rng()
+                                        : (uint64_t)randomBelow(clocks) * 7919000 + sighting.received_micros;
+            backend.watch.add(sighting, (int8_t)(rng() & 0xFF), (uint8_t)randomBelow(16), heard_at);
+          }
+        }
       } else if (kind < 85) {
         std::string command = makeCommand();
         channel.submit(command.data(), command.size());
@@ -820,7 +912,7 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
       CHECK(visible >= 0 && visible <= det::TRACK_CAPACITY, "visible %d", visible);
       CHECK(tracker.logCount() <= det::LOG_CAPACITY, "log count %d", tracker.logCount());
       int attacks = guard_module.attacksNow();
-      CHECK(attacks >= 0 && attacks <= guard::INCIDENT_CAPACITY + 4, "attacks %d", attacks);
+      CHECK(attacks >= 0 && attacks <= guard::INCIDENT_CAPACITY + 4 + guard::WATCH_CAPACITY * guard::TWIN_SIGN_COUNT, "attacks %d", attacks);
       int tools_nearby = guard_module.toolsNearby();
       CHECK(tools_nearby >= 0 && tools_nearby <= guard::TOOL_CAPACITY, "tools nearby %d", tools_nearby);
       for (int i = 0; i < tracker.capacity(); i++) {
@@ -857,6 +949,7 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
   totals.karma_alerts += sink.karma_alerts;
   totals.tool_alerts += sink.tool_alerts;
   totals.fake_alerts += sink.fake_alerts;
+  totals.twin_alerts += sink.twin_alerts;
   if (sink.longest > totals.longest) {
     totals.longest = sink.longest;
   }
@@ -884,11 +977,12 @@ void runAll(uint32_t seed, long iterations, int sessions) {
   }
   printf("system: %d sessions, %ld frames (%u decoded, %u rejected), %ld commands, %ld power cuts during a save -> "
          "%ld messages (%ld alerts, %ld of them about network floods, %ld about karma, %ld about tools nearby, "
-         "%ld about fake networks), longest %zu bytes\n",
+         "%ld about fake networks, %ld about evil twins), longest %zu bytes\n",
          sessions, totals.frames, (unsigned)totals.decoded, (unsigned)totals.rejected, totals.commands, files.cuts,
          totals.messages, totals.alerts, totals.flood_alerts, totals.karma_alerts, totals.tool_alerts,
-         totals.fake_alerts, totals.longest);
+         totals.fake_alerts, totals.twin_alerts, totals.longest);
   printf("tools: %ld damaged frames read as a Pwnagotchi's announcement\n", pwnagotchis_read);
+  printf("watch: %ld damaged records read as a list of watched networks\n", watch_lists_read);
   printf("OK seed %u\n", (unsigned)seed);
 }
 

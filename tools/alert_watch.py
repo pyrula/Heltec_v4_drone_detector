@@ -57,8 +57,14 @@ try:
     started = time.time()
     while time.time() - started < seconds:
         device.wait_for_push(PUSH_MSG_WAITING, 0.5)
-        for text in session.waiting_messages():
-            print(f"[{time.time() - started:5.1f} s] " + text.replace("\n", "\n          "))
+        try:
+            for text in session.waiting_messages():
+                print(f"[{time.time() - started:5.1f} s] " + text.replace("\n", "\n          "))
+        except RuntimeError as error:
+            # The module does not answer over USB while MeshCore writes its contact file
+            # (seconds): the message stays in its queue and is fetched at the next try.
+            print(f"[{time.time() - started:5.1f} s] (no answer for a moment: {error})")
+            time.sleep(2.0)
 except RuntimeError as error:
     print(f"NO ANSWER: {error}")
     sys.exit(2)

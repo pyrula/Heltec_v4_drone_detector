@@ -43,6 +43,10 @@ public:
   bool takeDisconnects(guard::DisconnectReport& dest) override;
   bool takeNetworks(guard::NetworkReport& dest, uint32_t now_millis) override;
   bool takeTools(guard::ToolReport& dest, uint32_t now_millis) override;
+  void setWatchList(const guard::WatchList& list) override;
+  bool startNetworkScan() override;
+  void finishNetworkScan(guard::ScanList& dest) override;
+  bool takeWatch(guard::WatchReport& dest) override;
   void newNetworkCrowd(bool was_a_flood) override;
 
 private:
@@ -99,6 +103,8 @@ private:
   guard::DisconnectCollector _disconnects;
   guard::NetworkCollector _networks;
   guard::ToolCollector _tools;
+  guard::WatchCollector _watch;
+  guard::ScanEntry* _scan_table;         // allocated when the guard first listens, then kept
   guard::KnownNetwork* _network_table;   // allocated when the guard first listens, then kept
   int _network_capacity;
 };

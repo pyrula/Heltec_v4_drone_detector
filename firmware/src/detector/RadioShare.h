@@ -90,6 +90,10 @@ public:
   bool takeTools(guard::ToolReport& dest, uint32_t now_millis) override {
     return _share._radio.takeTools(dest, now_millis);
   }
+  void setWatchList(const guard::WatchList& list) override { _share._radio.setWatchList(list); }
+  bool startNetworkScan() override { return _share._radio.startNetworkScan(); }
+  void finishNetworkScan(guard::ScanList& dest) override { _share._radio.finishNetworkScan(dest); }
+  bool takeWatch(guard::WatchReport& dest) override { return _share._radio.takeWatch(dest); }
 
 private:
   void updateFrameQueue() {

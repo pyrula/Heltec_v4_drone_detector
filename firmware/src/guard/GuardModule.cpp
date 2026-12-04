@@ -422,6 +422,69 @@ void describeFakesOver(const FakeNetworks& fakes, char* dest, size_t dest_size) 
            lasted, (unsigned)fakes.networks, where, (int)fakes.strongest_rssi);
 }
 
+/* ------------------------------------ an evil twin ------------------------------------ */
+
+static void formatTwinChannel(const EvilTwin& twin, char* dest, size_t dest_size) {
+  dest[0] = 0;
+  if (twin.channel >= 1 && twin.channel <= NETWORK_CHANNEL_COUNT) {
+    snprintf(dest, dest_size, " ch %u", (unsigned)twin.channel);
+  }
+}
+
+void describeTwin(const EvilTwin& twin, char* dest, size_t dest_size) {
+  char address[18];
+  char where[12];
+  formatAddress(twin.address, address, sizeof(address));
+  formatTwinChannel(twin, where, sizeof(where));
+  size_t used = det::appendText(dest, dest_size, 0, "WIFI ATTACK: evil twin of \"%s\": ", twin.name);
+  if (twin.sign == TWIN_STRANGER) {
+    used = det::appendText(dest, dest_size, used, "unknown transmitter %s%s, rssi %d", address, where,
+                           (int)twin.strongest_rssi);
+    if (twin.security == twin.expected_security) {
+      det::appendText(dest, dest_size, used, ", %s like yours", securityName(twin.security));
+    } else {
+      det::appendText(dest, dest_size, used, ", %s (yours: %s)", securityName(twin.security),
+                      securityName(twin.expected_security));
+    }
+  } else if (twin.sign == TWIN_WEAKER) {
+    det::appendText(dest, dest_size, used, "its transmitter %s%s, rssi %d, is now %s instead of %s", address, where,
+                    (int)twin.strongest_rssi, securityName(twin.security), securityName(twin.expected_security));
+  } else {
+    det::appendText(dest, dest_size, used, "copy of its transmitter %s%s (two clocks), rssi %d", address, where,
+                    (int)twin.strongest_rssi);
+  }
+}
+
+// 'unknown transmitter AA:BB:CC:DD:EE:FF ch 6'
+static void formatTwinWho(const EvilTwin& twin, char* dest, size_t dest_size) {
+  char address[18];
+  char where[12];
+  formatAddress(twin.address, address, sizeof(address));
+  formatTwinChannel(twin, where, sizeof(where));
+  const char* what = twin.sign == TWIN_STRANGER ? "unknown transmitter"
+                     : twin.sign == TWIN_WEAKER ? "weaker protection from"
+                                                : "copy of transmitter";
+  snprintf(dest, dest_size, "%s %s%s", what, address, where);
+}
+
+void describeTwinGoingOn(const EvilTwin& twin, uint32_t now, char* dest, size_t dest_size) {
+  char who[64];
+  char going_for[16];
+  formatTwinWho(twin, who, sizeof(who));
+  det::formatDuration((now - twin.first_frame_at) / 1000, going_for, sizeof(going_for));
+  snprintf(dest, dest_size, "WIFI ATTACK goes on: evil twin of \"%s\", %s, %s, strongest rssi %d", twin.name, going_for,
+           who, (int)twin.strongest_rssi);
+}
+
+void describeTwinOver(const EvilTwin& twin, char* dest, size_t dest_size) {
+  char who[64];
+  char lasted[16];
+  formatTwinWho(twin, who, sizeof(who));
+  det::formatDuration((twin.last_frame_at - twin.first_frame_at) / 1000, lasted, sizeof(lasted));
+  snprintf(dest, dest_size, "WIFI ATTACK over: evil twin of \"%s\", lasted %s, %s, strongest rssi %d", twin.name, lasted,
+           who, (int)twin.strongest_rssi);
+}
+
 /* ---------------------------------- a tool nearby ---------------------------------- */
 
 static void formatToolChannel(const ToolNearby& tool, char* dest, size_t dest_size) {
@@ -488,6 +551,17 @@ enum AttackText : uint8_t {
 // The text for an attack of any kind. 'attack' is the Incident, NetworkFlood or ManyNames that 'kind' says.
 static void describe(const AttackLife& attack, AttackKind kind, AttackText which, uint32_t now, char* dest,
                      size_t dest_size) {
+  if (kind == ATTACK_EVIL_TWIN) {
+    const EvilTwin& twin = static_cast<const EvilTwin&>(attack);
+    if (which == TEXT_BEGINS) {
+      describeTwin(twin, dest, dest_size);
+    } else if (which == TEXT_GOES_ON) {
+      describeTwinGoingOn(twin, now, dest, dest_size);
+    } else {
+      describeTwinOver(twin, dest, dest_size);
+    }
+    return;
+  }
   if (kind == TOOL_NEARBY) {
     const ToolNearby& tool = static_cast<const ToolNearby&>(attack);
     if (which == TEXT_BEGINS) {
@@ -553,8 +627,12 @@ static const char STORAGE_DAMAGED_NOTE[] = "storage: a damaged file was ignored"
 
 GuardModule::GuardModule(det::ScanBackend& backend, GuardStore& store)
     : _backend(backend), _store(store), _running(false), _first_loop_done(false), _autostart_pending(false),
-      _autostart_at(0), _now(0), _started_at(0), _taken_at(0), _learning(false), _networks_total(0), _one_clock_now(0),
-      _frames_total(0), _to_everyone_total(0), _repeats_total(0), _alerts_sent(0), _budget(&_own_budget) {
+      _autostart_at(0), _now(0), _started_at(0), _taken_at(0), _learning(false), _scan_valid(false), _scanning(false),
+      _scan_started(0), _learn_index(-1), _networks_total(0), _one_clock_now(0), _frames_total(0),
+      _to_everyone_total(0), _repeats_total(0), _alerts_sent(0), _budget(&_own_budget) {
+  memset(&_watched, 0, sizeof(_watched));
+  memset(_twins, 0, sizeof(_twins));
+  memset(&_scan, 0, sizeof(_scan));
   memset(_incidents, 0, sizeof(_incidents));
   memset(&_many, 0, sizeof(_many));
   memset(&_flood, 0, sizeof(_flood));
@@ -565,6 +643,7 @@ GuardModule::GuardModule(det::ScanBackend& backend, GuardStore& store)
 
 void GuardModule::begin() {
   _store.load(_settings);   // defaults stay when nothing valid is stored
+  _store.loadWatchList(_watched);   // empty when nothing valid is stored
   _autostart_pending = _settings.autostart;
 }
 
@@ -572,6 +651,64 @@ void GuardModule::help(cmdch::Reply& reply) {
   reply.line("guard - WiFi attack watch; guard on|off");
   reply.line("guard list - attacks going on now, attack tools nearby");
   reply.line("guard autostart on|off");
+  reply.line("guard scan - networks on the air; guard watch [n] | unwatch n | learn n - watched networks");
+}
+
+// The reports of the radio side are large (together about 1 kB). They live in functions of
+// their own, which the compiler must not merge into their callers: start() goes on into the
+// start of the WiFi driver and loop() into the sending of alerts, both deep in the stack.
+#if defined(__GNUC__)
+#define GUARD_OWN_STACK_FRAME __attribute__((noinline))
+#else
+#define GUARD_OWN_STACK_FRAME
+#endif
+
+// Nothing counted before this moment is ours.
+GUARD_OWN_STACK_FRAME void GuardModule::dropWhatTheRadioCounted() {
+  {
+    DisconnectReport stale;
+    _backend.takeDisconnects(stale);
+  }
+  {
+    NetworkReport stale_networks;
+    _backend.takeNetworks(stale_networks, _now);
+  }
+  {
+    ToolReport stale_tools;
+    _backend.takeTools(stale_tools, _now);
+  }
+  {
+    WatchReport stale_watch;
+    _backend.takeWatch(stale_watch);
+  }
+}
+
+// What the radio side counted since the last visit goes into the attacks followed here.
+GUARD_OWN_STACK_FRAME void GuardModule::takeFromRadio() {
+  {
+    DisconnectReport report;
+    if (_backend.takeDisconnects(report)) {
+      absorb(report);
+    }
+  }
+  {
+    NetworkReport networks;
+    if (_backend.takeNetworks(networks, _now)) {
+      absorbNetworks(networks);
+    }
+  }
+  {
+    ToolReport tools;   // after the networks: a flood found there takes the fake networks found here
+    if (_backend.takeTools(tools, _now)) {
+      absorbTools(tools);
+    }
+  }
+  {
+    WatchReport watch;
+    if (_watched.count > 0 && _backend.takeWatch(watch)) {
+      absorbWatch(watch);
+    }
+  }
 }
 
 bool GuardModule::start() {
@@ -579,12 +716,8 @@ bool GuardModule::start() {
     return false;
   }
   _backend.setGuardListening(true);
-  DisconnectReport stale;
-  _backend.takeDisconnects(stale);   // nothing counted before this moment is ours
-  NetworkReport stale_networks;
-  _backend.takeNetworks(stale_networks, _now);
-  ToolReport stale_tools;
-  _backend.takeTools(stale_tools, _now);
+  _backend.setWatchList(_watched);
+  dropWhatTheRadioCounted();
   _one_clock_now = 0;
   _learning = true;
   _running = true;
@@ -603,6 +736,10 @@ void GuardModule::stop() {
   memset(&_names, 0, sizeof(_names));
   memset(&_fakes, 0, sizeof(_fakes));
   memset(_tools, 0, sizeof(_tools));
+  memset(_twins, 0, sizeof(_twins));
+  _scanning = false;   // a scan that was running gives no list
+  _scan_valid = false;
+  _learn_index = -1;
   _one_clock_now = 0;
 }
 
@@ -624,6 +761,11 @@ int GuardModule::attacksNow() const {
   }
   if (isAttack(_fakes)) {
     count++;
+  }
+  for (int i = 0; i < WATCH_CAPACITY * TWIN_SIGN_COUNT; i++) {
+    if (isAttack(_twins[i])) {
+      count++;
+    }
   }
   return count;
 }
@@ -664,6 +806,9 @@ void GuardModule::showStatus(cmdch::Reply& reply) {
   } else {
     reply.printf("attacks now: %d | alerts: %u", attacksNow(), (unsigned)_alerts_sent);
   }
+  if (_watched.count > 0) {
+    reply.printf("watched networks: %u", (unsigned)_watched.count);
+  }
   if (_store.damagedDataFound()) {
     reply.line(STORAGE_DAMAGED_NOTE);
   }
@@ -672,7 +817,7 @@ void GuardModule::showStatus(cmdch::Reply& reply) {
 void GuardModule::showList(cmdch::Reply& reply) {
   int shown = 0;
   char text[cmdch::MAX_MESSAGE_LEN];
-  for (int i = 0; i < INCIDENT_CAPACITY + 4 + TOOL_CAPACITY; i++) {
+  for (int i = 0; i < INCIDENT_CAPACITY + 4 + TOOL_CAPACITY + WATCH_CAPACITY * TWIN_SIGN_COUNT; i++) {
     AttackKind kind;
     const AttackLife* entry;
     if (i < INCIDENT_CAPACITY) {
@@ -690,9 +835,12 @@ void GuardModule::showList(cmdch::Reply& reply) {
     } else if (i == INCIDENT_CAPACITY + 3) {
       kind = ATTACK_FAKE_NETWORKS;
       entry = &_fakes;
-    } else {
+    } else if (i < INCIDENT_CAPACITY + 4 + TOOL_CAPACITY) {
       kind = TOOL_NEARBY;
       entry = &_tools[i - INCIDENT_CAPACITY - 4];
+    } else {
+      kind = ATTACK_EVIL_TWIN;
+      entry = &_twins[i - INCIDENT_CAPACITY - 4 - TOOL_CAPACITY];
     }
     const AttackLife& attack = *entry;
     if (!isAttack(attack)) {
@@ -707,6 +855,8 @@ void GuardModule::showList(cmdch::Reply& reply) {
     reply.line(_running ? "No attacks now" : "No attacks: guard is OFF");
   }
 }
+
+static unsigned chosenNumber(const char* value, unsigned count);
 
 // Copies the next word of 'text' in lower case and returns what follows it.
 static const char* nextWord(const char* text, char* dest, size_t dest_size) {
@@ -755,6 +905,23 @@ bool GuardModule::handleCommand(const char* command, const char* args, cmdch::Re
     }
   } else if (strcmp(sub, "list") == 0) {
     showList(reply);
+  } else if (strcmp(sub, "scan") == 0) {
+    startScan(reply, -1);
+  } else if (strcmp(sub, "watch") == 0) {
+    if (value[0] == 0) {
+      showWatched(reply);
+    } else {
+      watchFromScan(value, reply);
+    }
+  } else if (strcmp(sub, "unwatch") == 0) {
+    unwatch(value, reply);
+  } else if (strcmp(sub, "learn") == 0) {
+    unsigned number = chosenNumber(value, _watched.count);
+    if (number == 0) {
+      reply.line("Usage: guard learn <number of the watched network>");
+    } else {
+      startScan(reply, (int)number - 1);
+    }
   } else if (strcmp(sub, "autostart") == 0) {
     bool on = strcmp(value, "on") == 0;
     if (!on && strcmp(value, "off") != 0) {
@@ -765,7 +932,8 @@ bool GuardModule::handleCommand(const char* command, const char* args, cmdch::Re
                    _store.save(_settings) ? "" : " (NOT saved: storage error)");
     }
   } else {
-    reply.line("Usage: guard [on|off|list] | guard autostart on|off");
+    reply.line("Usage: guard [on|off|list|scan] | guard watch [n] | guard unwatch n | guard learn n | "
+               "guard autostart on|off");
   }
   return true;
 }
@@ -1059,6 +1227,222 @@ void GuardModule::absorbNetworks(const NetworkReport& report) {
   }
 }
 
+/* --------------------------------- watched networks --------------------------------- */
+
+// "WPA2, 2 transmitters"
+static void formatProtection(uint8_t security, unsigned transmitters, char* dest, size_t dest_size) {
+  snprintf(dest, dest_size, "%s, %u transmitter%s", securityName(security), transmitters, transmitters == 1 ? "" : "s");
+}
+
+bool GuardModule::storeWatched() {
+  memset(_twins, 0, sizeof(_twins));   // they were counted against the list as it was
+  bool stored = _store.saveWatchList(_watched);
+  if (_running) {
+    _backend.setWatchList(_watched);
+  }
+  return stored;
+}
+
+void GuardModule::showWatched(cmdch::Reply& reply) {
+  if (_watched.count == 0) {
+    reply.line("No watched networks: guard scan, then guard watch <number>");
+    return;
+  }
+  for (uint8_t i = 0; i < _watched.count; i++) {
+    char protection[40];
+    formatProtection(_watched.networks[i].security, _watched.networks[i].transmitter_count, protection,
+                     sizeof(protection));
+    reply.printf("%u. \"%s\" %s", (unsigned)(i + 1), _watched.networks[i].name, protection);
+  }
+  if (!_running) {
+    reply.line("(guard is OFF: nothing is watched now)");
+  }
+}
+
+// A number from 1 to 'count' as the user typed it; 0 when it is not one.
+static unsigned chosenNumber(const char* value, unsigned count) {
+  if (value[0] == 0) {
+    return 0;
+  }
+  unsigned number = 0;
+  for (const char* c = value; *c != 0; c++) {
+    if (*c < '0' || *c > '9' || number > 1000) {
+      return 0;
+    }
+    number = number * 10 + (unsigned)(*c - '0');
+  }
+  return number >= 1 && number <= count ? number : 0;
+}
+
+void GuardModule::startScan(cmdch::Reply& reply, int learn_index) {
+  if (!_running) {
+    reply.line("Guard is OFF: guard on first");
+    return;
+  }
+  if (_scanning) {
+    reply.line("A scan is running: its result comes in a moment");
+    return;
+  }
+  if (!_backend.startNetworkScan()) {
+    reply.line("Scan not available: no memory for it");
+    return;
+  }
+  _scanning = true;
+  _scan_started = _now;
+  _scan_valid = false;
+  _learn_index = learn_index;
+  if (learn_index >= 0) {
+    reply.printf("Learning \"%s\" anew: listening for %u s", _watched.networks[learn_index].name,
+                 (unsigned)(SCAN_MILLIS / 1000));
+  } else {
+    reply.printf("Scanning for %u s: the list follows", (unsigned)(SCAN_MILLIS / 1000));
+  }
+}
+
+// The scan is over: its list goes out, or the watched network it was for is taken in anew.
+void GuardModule::finishScan(cmdch::CommandChannel& channel) {
+  _scanning = false;
+  _backend.finishNetworkScan(_scan);
+  cmdch::Reply out(channel.sink(), channel.maxMessageLen());   // an answer, late: not an alert
+
+  if (_learn_index >= 0) {
+    int index = _learn_index;
+    _learn_index = -1;
+    if (index >= _watched.count) {
+      return;   // (removed from the list while the scan ran)
+    }
+    WatchedNetwork& watched = _watched.networks[index];
+    const ScanNetwork* heard = NULL;
+    for (uint8_t i = 0; i < _scan.count; i++) {
+      if (strcmp(_scan.networks[i].name, watched.name) == 0) {
+        heard = &_scan.networks[i];
+        break;
+      }
+    }
+    if (heard == NULL) {
+      out.printf("\"%s\" was not heard: left as it was", watched.name);
+      return;
+    }
+    watched.security = heard->security;
+    watched.transmitter_count = heard->transmitter_count <= WATCH_TRANSMITTERS ? heard->transmitter_count
+                                                                               : (uint8_t)WATCH_TRANSMITTERS;
+    memcpy(watched.transmitters, heard->transmitters, sizeof(watched.transmitters));
+    char protection[40];
+    formatProtection(watched.security, watched.transmitter_count, protection, sizeof(protection));
+    out.printf("Learned \"%s\": %s%s", watched.name, protection, storeWatched() ? "" : " (NOT saved: storage error)");
+    return;
+  }
+
+  _scan_valid = true;
+  if (_scan.count == 0) {
+    out.line("Scan: no network heard");
+    return;
+  }
+  for (uint8_t i = 0; i < _scan.count; i++) {
+    const ScanNetwork& network = _scan.networks[i];
+    if (network.transmitter_count > 1) {
+      out.printf("%u. \"%s\" ch %u, %d, %s, %u transmitters", (unsigned)(i + 1), network.name,
+                 (unsigned)network.channel, (int)network.rssi, securityName(network.security),
+                 (unsigned)network.transmitter_count);
+    } else {
+      out.printf("%u. \"%s\" ch %u, %d, %s", (unsigned)(i + 1), network.name, (unsigned)network.channel,
+                 (int)network.rssi, securityName(network.security));
+    }
+  }
+  out.line("guard watch <number> to watch one");
+}
+
+void GuardModule::watchFromScan(const char* value, cmdch::Reply& reply) {
+  unsigned number = _scan_valid ? chosenNumber(value, _scan.count) : 0;
+  if (number == 0) {
+    reply.line(_scan_valid ? "No such number in the last scan" : "No scan to choose from: guard scan first");
+    return;
+  }
+  const ScanNetwork& chosen = _scan.networks[number - 1];
+  WatchedNetwork* place = NULL;
+  for (uint8_t i = 0; i < _watched.count; i++) {
+    if (strcmp(_watched.networks[i].name, chosen.name) == 0) {
+      place = &_watched.networks[i];   // watched already: taken in anew
+    }
+  }
+  if (place == NULL) {
+    if (_watched.count >= WATCH_CAPACITY) {
+      reply.printf("The watch list is full (%d): guard unwatch <number> first", WATCH_CAPACITY);
+      return;
+    }
+    place = &_watched.networks[_watched.count++];
+  }
+  memset(place, 0, sizeof(*place));
+  memcpy(place->name, chosen.name, sizeof(place->name));
+  place->name[sizeof(place->name) - 1] = 0;
+  place->security = chosen.security;
+  place->transmitter_count = chosen.transmitter_count <= WATCH_TRANSMITTERS ? chosen.transmitter_count
+                                                                           : (uint8_t)WATCH_TRANSMITTERS;
+  memcpy(place->transmitters, chosen.transmitters, sizeof(place->transmitters));
+
+  char protection[40];
+  formatProtection(place->security, place->transmitter_count, protection, sizeof(protection));
+  reply.printf("Watching \"%s\": %s%s", place->name, protection, storeWatched() ? "" : " (NOT saved: storage error)");
+  if (chosen.transmitter_count > WATCH_TRANSMITTERS) {
+    reply.printf("It has %u transmitters: the %d loudest are remembered, the others will raise alerts",
+                 (unsigned)chosen.transmitter_count, WATCH_TRANSMITTERS);
+  }
+}
+
+void GuardModule::unwatch(const char* value, cmdch::Reply& reply) {
+  unsigned number = chosenNumber(value, _watched.count);
+  if (number == 0) {
+    reply.line("Usage: guard unwatch <number of the watched network>");
+    return;
+  }
+  char name[NETWORK_NAME_SIZE];
+  memcpy(name, _watched.networks[number - 1].name, sizeof(name));
+  for (unsigned i = number; i < _watched.count; i++) {
+    _watched.networks[i - 1] = _watched.networks[i];
+  }
+  _watched.count--;
+  memset(&_watched.networks[_watched.count], 0, sizeof(WatchedNetwork));
+  reply.printf("No longer watching \"%s\"%s", name, storeWatched() ? "" : " (NOT saved: storage error)");
+}
+
+// Somebody pretending to be a watched network.
+void GuardModule::absorbWatch(const WatchReport& report) {
+  for (uint8_t i = 0; i < _watched.count; i++) {
+    const WatchFinding* const findings[TWIN_SIGN_COUNT] = { &report.stranger[i], &report.weaker[i], &report.copied[i] };
+    for (uint8_t sign = 0; sign < TWIN_SIGN_COUNT; sign++) {
+      const WatchFinding& finding = *findings[sign];
+      if (finding.heard == 0) {
+        continue;
+      }
+      EvilTwin& twin = _twins[i * TWIN_SIGN_COUNT + sign];
+      if (twin.state == INCIDENT_FREE) {
+        memset(&twin, 0, sizeof(twin));
+        twin.state = INCIDENT_ATTACK_NEW;   // told from the first frame on
+        twin.first_frame_at = _now;
+        twin.sign = sign;
+        memcpy(twin.name, _watched.networks[i].name, sizeof(twin.name));
+        twin.expected_security = _watched.networks[i].security;
+        memcpy(twin.address, finding.address, 6);
+        twin.strongest_rssi = -128;
+      }
+      twin.last_frame_at = _now;
+      twin.frames += finding.heard;
+      if (memcmp(twin.address, finding.address, 6) != 0) {   // another transmitter now: the latest is told
+        memcpy(twin.address, finding.address, 6);
+        twin.strongest_rssi = -128;
+      }
+      twin.security = finding.security;
+      if (finding.rssi >= twin.strongest_rssi) {
+        twin.strongest_rssi = finding.rssi;
+        twin.channel = finding.channel;
+      }
+      if (twin.state == INCIDENT_OVER) {   // it is back before we said it was over
+        twin.state = twin.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
+      }
+    }
+  }
+}
+
 // A tool that shows itself: a new one is told at once.
 void GuardModule::noteToolNearby(uint8_t tool, bool own_network, const uint8_t* address, const char* name,
                                  int8_t rssi, uint8_t channel) {
@@ -1265,17 +1649,9 @@ void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
   }
   if (now_millis - _taken_at >= TAKE_INTERVAL_MILLIS) {
     _taken_at = now_millis;
-    DisconnectReport report;
-    if (_backend.takeDisconnects(report)) {
-      absorb(report);
-    }
-    NetworkReport networks;
-    if (_backend.takeNetworks(networks, now_millis)) {
-      absorbNetworks(networks);
-    }
-    ToolReport tools;   // after the networks: a flood found there takes the fake networks found here
-    if (_backend.takeTools(tools, now_millis)) {
-      absorbTools(tools);
+    takeFromRadio();
+    if (_scanning && now_millis - _scan_started >= SCAN_MILLIS) {
+      finishScan(channel);
     }
     // After the networks counted so far: what the radio collected while the main loop
     // stood still still belongs to the time before.
@@ -1291,6 +1667,9 @@ void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
 
   drive(_names, ATTACK_MANY_NAMES, channel);
   drive(_fakes, ATTACK_FAKE_NETWORKS, channel);
+  for (int i = 0; i < WATCH_CAPACITY * TWIN_SIGN_COUNT; i++) {
+    drive(_twins[i], ATTACK_EVIL_TWIN, channel);
+  }
   for (int i = 0; i < TOOL_CAPACITY; i++) {
     drive(_tools[i], TOOL_NEARBY, channel);
   }

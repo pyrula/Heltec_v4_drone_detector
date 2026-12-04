@@ -57,13 +57,16 @@ static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 6, 3, 4, 6, 5, 7, 6, 8, 9, 6, 1
 #define NETWORK_TABLE_SIZE_EXTERNAL 1024
 #define NETWORK_TABLE_SIZE_INTERNAL 128
 
+// Transmitters a scan ("guard scan") can hold, 44 bytes each.
+#define SCAN_TABLE_SIZE 48
+
 Esp32Scanner* Esp32Scanner::_instance = NULL;
 
 Esp32Scanner::Esp32Scanner()
     : _wifi_running(false), _wifi_error(""), _hop_index(0), _hop_timer(NULL), _ble_wanted(false),
       _wifi_frames(0), _wifi_beacons(0), _ble_adverts(0), _dropped_frames(0), _queue(NULL), _queue_capacity(0),
       _queue_enabled(false), _queue_head(0), _queue_count(0), _queue_peak(0), _guard_listening(false),
-      _network_table(NULL), _network_capacity(0) {
+      _network_table(NULL), _network_capacity(0), _scan_table(NULL) {
   portMUX_INITIALIZE(&_queue_lock);
   memset(_recent_networks, 0, sizeof(_recent_networks));
   memset(_ble_error, 0, sizeof(_ble_error));
@@ -163,9 +166,18 @@ void Esp32Scanner::setGuardListening(bool on) {
     if (_network_table != NULL) {
       memset(_network_table, 0, _network_capacity * sizeof(guard::KnownNetwork));
     }
+    if (_scan_table == NULL) {
+      _scan_table = (guard::ScanEntry*)heap_caps_malloc(SCAN_TABLE_SIZE * sizeof(guard::ScanEntry),
+                                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (_scan_table == NULL) {
+        _scan_table = (guard::ScanEntry*)malloc(SCAN_TABLE_SIZE * sizeof(guard::ScanEntry));
+      }
+    }
     portENTER_CRITICAL(&_queue_lock);
     _networks.setTable(_network_table, _network_capacity);
     _tools.clear();
+    _watch.setScanTable(_scan_table, _scan_table != NULL ? SCAN_TABLE_SIZE : 0);
+    _watch.clear();   // (the list of watched networks stays)
     portEXIT_CRITICAL(&_queue_lock);
   }
   _guard_listening = on;
@@ -181,6 +193,32 @@ bool Esp32Scanner::takeNetworks(guard::NetworkReport& dest, uint32_t now_millis)
 bool Esp32Scanner::takeTools(guard::ToolReport& dest, uint32_t now_millis) {
   portENTER_CRITICAL(&_queue_lock);
   _tools.take(dest, now_millis);
+  portEXIT_CRITICAL(&_queue_lock);
+  return true;
+}
+
+void Esp32Scanner::setWatchList(const guard::WatchList& list) {
+  portENTER_CRITICAL(&_queue_lock);
+  _watch.setWatchList(list);
+  portEXIT_CRITICAL(&_queue_lock);
+}
+
+bool Esp32Scanner::startNetworkScan() {
+  portENTER_CRITICAL(&_queue_lock);
+  _watch.startScan();
+  portEXIT_CRITICAL(&_queue_lock);
+  return _scan_table != NULL;
+}
+
+void Esp32Scanner::finishNetworkScan(guard::ScanList& dest) {
+  portENTER_CRITICAL(&_queue_lock);
+  _watch.finishScan(dest);
+  portEXIT_CRITICAL(&_queue_lock);
+}
+
+bool Esp32Scanner::takeWatch(guard::WatchReport& dest) {
+  portENTER_CRITICAL(&_queue_lock);
+  _watch.take(dest);
   portEXIT_CRITICAL(&_queue_lock);
   return true;
 }
@@ -236,11 +274,18 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
         guard::readBeacon(packet->payload, len, beacon)) {
       guard::Announcement announcement;   // the same frame, for the traces of attack tools
       guard::readAnnouncement(packet->payload, len, beacon, announcement);
+      guard::Sighting sighting;           // ... and for the watched networks
+      memcpy(sighting.network, beacon.network, 6);
+      memcpy(sighting.name, beacon.name, sizeof(sighting.name));
+      sighting.security = guard::readSecurity(packet->payload, len);
+      sighting.clock = beacon.clock;
+      sighting.received_micros = (uint32_t)packet->rx_ctrl.timestamp;
       uint32_t now = millis();
       portENTER_CRITICAL(&self->_queue_lock);
       // rx_ctrl.timestamp: the radio's own microsecond count at the arrival of the frame
       self->_networks.add(beacon, (int8_t)packet->rx_ctrl.rssi, channel, now, (uint32_t)packet->rx_ctrl.timestamp);
       self->_tools.add(announcement, (int8_t)packet->rx_ctrl.rssi, channel, now);
+      self->_watch.add(sighting, (int8_t)packet->rx_ctrl.rssi, channel, now);
       portEXIT_CRITICAL(&self->_queue_lock);
       // no return: such a frame can also carry Remote ID or be a drone's own network
     }

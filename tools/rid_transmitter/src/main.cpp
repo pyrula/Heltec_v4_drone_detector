@@ -26,6 +26,15 @@
 //   set hidden on|off      send the beacons with an empty name
 //   set oui <XX:XX:XX>|own first three bytes of the network's address: a maker's prefix,
 //                          or this board's own address (then the same as the Remote ID beacons)
+//   set netsec open|wpa2   how the network says it is protected (default open); no device can
+//                          connect either way, the beacons only say so
+//
+// For testing the watch of networks it can play an "evil twin": a second network under the same
+// name ('set ssid'), announced next to the first or instead of it.
+//   set twin on|off        beacons of the twin (default off)
+//   set twinsec open|wpa2  how the twin says it is protected (default open)
+//   set twinaddr made-up|<XX:XX:XX:XX:XX:XX>  the twin's address: 02:47:55:45:00:01 (default), or
+//                          a given one - the copy of a real access point's address
 //
 // For testing the WiFi guard it can send the frames an attacker uses to throw devices off a
 // network (deauthentication). They always name a made-up network, 02:47:55:41:xx:xx, that no
@@ -122,6 +131,11 @@ struct Config {
   bool ssid_hidden = false;
   bool own_address = true;                       // false: 'oui' replaces the first three bytes
   uint8_t oui[3] = { 0, 0, 0 };
+  bool net_wpa2 = false;                         // its beacons say "protected with WPA2"
+
+  bool twin = false;                             // a second network under the same name
+  bool twin_wpa2 = false;
+  uint8_t twin_address[6] = { 0x02, 0x47, 0x55, 0x45, 0x00, 0x01 };   // locally administered: 02 'G' 'U' 'E'
 
   bool deauth = false;                           // disconnect frames about a made-up network
   uint32_t deauth_rate = 25;                     // per second
@@ -159,6 +173,7 @@ static uint32_t next_net_at = 0;
 static uint32_t next_deauth_at = 0;
 static uint32_t next_karma_at = 0;
 static uint32_t next_pwnagotchi_at = 0;
+static uint32_t next_twin_at = 0;
 static uint32_t flood_started_at = 0;
 static uint32_t flood_due = 0;   // beacons that should have gone out since the start
 
@@ -178,6 +193,7 @@ static uint32_t deauth_sent = 0;
 static uint32_t flood_sent = 0;
 static uint32_t karma_sent = 0;
 static uint32_t pwnagotchi_sent = 0;
+static uint32_t twin_sent = 0;
 static uint32_t tx_errors = 0;
 
 static char line[96];
@@ -300,7 +316,7 @@ static void networkAddress(uint8_t dest[6]) {
 // With 'answer_to' it is the answer to a device that searched for networks instead: the
 // same frame, addressed to that device.
 static size_t buildBeacon(const uint8_t address[6], const char* name, size_t name_len,
-                          const uint8_t* answer_to = NULL) {
+                          const uint8_t* answer_to = NULL, bool wpa2 = false) {
   size_t n = 0;
   frame_buffer[n++] = answer_to != NULL ? 0x50 : 0x80;   // answer to a search ("probe response") : beacon
   frame_buffer[n++] = 0x00;
@@ -323,7 +339,7 @@ static size_t buildBeacon(const uint8_t address[6], const char* name, size_t nam
   n += 8;
   frame_buffer[n++] = 0x64;   // interval: 100 time units
   frame_buffer[n++] = 0x00;
-  frame_buffer[n++] = 0x01;   // capabilities: access point, short slot time
+  frame_buffer[n++] = wpa2 ? 0x11 : 0x01;   // capabilities: access point (and "encrypted"), short slot time
   frame_buffer[n++] = 0x04;
   frame_buffer[n++] = 0x00;   // element: network name
   frame_buffer[n++] = (uint8_t)name_len;
@@ -333,6 +349,13 @@ static size_t buildBeacon(const uint8_t address[6], const char* name, size_t nam
   memcpy(&frame_buffer[n], RATES_AND_CHANNEL, sizeof(RATES_AND_CHANNEL));
   n += sizeof(RATES_AND_CHANNEL);
   frame_buffer[n++] = config.channel;
+  if (wpa2) {
+    // how a WPA2 network with a password says what it accepts (RSN element: CCMP, PSK)
+    static const uint8_t RSN[] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0x01, 0x00, 0x00,
+                                   0x0F, 0xAC, 0x04, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x02, 0x00, 0x00 };
+    memcpy(&frame_buffer[n], RSN, sizeof(RSN));
+    n += sizeof(RSN);
+  }
   return n;
 }
 
@@ -341,7 +364,13 @@ static void sendNetworkBeacon() {
   uint8_t address[6];
   networkAddress(address);
   size_t name_len = config.ssid_hidden ? 0 : strlen(config.ssid);
-  sendRaw(config.channel, (int)buildBeacon(address, config.ssid, name_len), net_sent);
+  sendRaw(config.channel, (int)buildBeacon(address, config.ssid, name_len, NULL, config.net_wpa2), net_sent);
+}
+
+// The same name from another address: somebody pretending to be that network.
+static void sendTwinBeacon() {
+  size_t len = buildBeacon(config.twin_address, config.ssid, strlen(config.ssid), NULL, config.twin_wpa2);
+  sendRaw(config.channel, (int)len, twin_sent);
 }
 
 // The beacon of the next made-up network: one of the list in turn, or one never used before.
@@ -608,13 +637,14 @@ static void startTransmitting(uint32_t seconds) {
     stopTransmitting("restart");
   }
   if ((config.wifi_beacon || config.wifi_nan || config.net || config.deauth || config.flood || config.karma ||
-       config.pwnagotchi) &&
+       config.pwnagotchi || config.twin) &&
       !startWifi()) {
     Serial.println("ERROR: WiFi did not start");
     return;
   }
   beacons_sent = nan_sent = ble_updates = net_sent = deauth_sent = flood_sent = karma_sent = tx_errors = 0;
   pwnagotchi_sent = 0;
+  twin_sent = 0;
   fillStaticData();
   started_at = millis();
   stop_at = started_at + seconds * 1000UL;
@@ -624,6 +654,7 @@ static void startTransmitting(uint32_t seconds) {
   next_deauth_at = started_at;
   next_karma_at = started_at;
   next_pwnagotchi_at = started_at;
+  next_twin_at = started_at + NET_BEACON_MILLIS / 2;   // between the first network's beacons
   flood_started_at = started_at;
   flood_due = 0;
   ble_message_index = 0;
@@ -669,9 +700,12 @@ static void printStatus() {
                 ble_mac[3], ble_mac[4], ble_mac[5]);
   uint8_t net_mac[6];
   networkAddress(net_mac);
-  Serial.printf("NETWORK %s, name \"%s\"%s, address %02X:%02X:%02X:%02X:%02X:%02X\n", config.net ? "on" : "off",
+  Serial.printf("NETWORK %s, name \"%s\"%s, address %02X:%02X:%02X:%02X:%02X:%02X, %s\n", config.net ? "on" : "off",
                 config.ssid, config.ssid_hidden ? " (hidden)" : "", net_mac[0], net_mac[1], net_mac[2], net_mac[3],
-                net_mac[4], net_mac[5]);
+                net_mac[4], net_mac[5], config.net_wpa2 ? "WPA2" : "open");
+  Serial.printf("TWIN %s, the same name from %02X:%02X:%02X:%02X:%02X:%02X, %s\n", config.twin ? "on" : "off",
+                config.twin_address[0], config.twin_address[1], config.twin_address[2], config.twin_address[3],
+                config.twin_address[4], config.twin_address[5], config.twin_wpa2 ? "WPA2" : "open");
   Serial.printf("DISCONNECTS %s, %u per second, to %s, about %s, %u repetitions each, %s\n",
                 config.deauth ? "on" : "off", (unsigned)config.deauth_rate,
                 config.deauth_all ? "all devices" : "one made-up device",
@@ -820,6 +854,26 @@ static void handleSet(char* name, char* value) {
     ok = parseOnOff(value, config.deauth_pair);
   } else if (strcmp(name, "pwn") == 0) {
     ok = parseOnOff(value, config.pwnagotchi);
+  } else if (strcmp(name, "netsec") == 0 || strcmp(name, "twinsec") == 0) {
+    ok = strcmp(value, "open") == 0 || strcmp(value, "wpa2") == 0;
+    if (ok) {
+      (name[0] == 'n' ? config.net_wpa2 : config.twin_wpa2) = strcmp(value, "wpa2") == 0;
+    }
+  } else if (strcmp(name, "twin") == 0) {
+    ok = parseOnOff(value, config.twin);
+  } else if (strcmp(name, "twinaddr") == 0) {
+    unsigned b[6];
+    if (strcmp(value, "made-up") == 0) {
+      static const uint8_t MADE_UP[6] = { 0x02, 0x47, 0x55, 0x45, 0x00, 0x01 };
+      memcpy(config.twin_address, MADE_UP, 6);
+      ok = true;
+    } else if (strlen(value) == 17 &&
+               sscanf(value, "%2x:%2x:%2x:%2x:%2x:%2x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+      for (int i = 0; i < 6; i++) {
+        config.twin_address[i] = (uint8_t)b[i];
+      }
+      ok = true;
+    }
   } else if (strcmp(name, "floodcount") == 0) {
     long count = atol(value);
     ok = count >= 1 && count <= 200;
@@ -950,6 +1004,11 @@ void loop() {
   if (config.karma && (int32_t)(now - next_karma_at) >= 0) {
     next_karma_at = now + 1000 / config.karma_rate;
     sendKarma();
+  }
+
+  if (config.twin && (int32_t)(now - next_twin_at) >= 0) {
+    next_twin_at = now + NET_BEACON_MILLIS;
+    sendTwinBeacon();
   }
 
   if (config.pwnagotchi && (int32_t)(now - next_pwnagotchi_at) >= 0) {

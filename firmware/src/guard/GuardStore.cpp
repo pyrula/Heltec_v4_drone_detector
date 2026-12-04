@@ -38,7 +38,10 @@ bool decodeGuardSettings(const uint8_t* src, size_t len, GuardSettings& dest) {
 static const size_t OFFSET_PARTS = 0;                     // which parts hold something
 static const size_t OFFSET_SETTINGS = OFFSET_PARTS + 2;   // one spare byte after the flags
 
+static const size_t OFFSET_WATCH_LIST = OFFSET_SETTINGS + GUARD_SETTINGS_BLOB_SIZE;
+
 static const uint8_t PART_SETTINGS = 0x01;
+static const uint8_t PART_WATCH_LIST = 0x02;
 
 const char* const SealedGuardStore::SLOT_PATHS[2] = { "/guard.a", "/guard.b" };
 
@@ -80,6 +83,28 @@ bool SealedGuardStore::save(const GuardSettings& src) {
   uint8_t* content = _record.content();
   encodeGuardSettings(src, &content[OFFSET_SETTINGS]);
   content[OFFSET_PARTS] |= PART_SETTINGS;
+  return _record.commit();
+}
+
+bool SealedGuardStore::loadWatchList(WatchList& dest) {
+  memset(&dest, 0, sizeof(dest));
+  if (!ensureLoaded() || (_record.content()[OFFSET_PARTS] & PART_WATCH_LIST) == 0) {
+    return false;
+  }
+  if (!decodeWatchList(&_record.content()[OFFSET_WATCH_LIST], WATCH_BLOB_SIZE, dest)) {
+    _damaged_found = true;   // the checksum was right and the content is not ours
+    return false;
+  }
+  return true;
+}
+
+bool SealedGuardStore::saveWatchList(const WatchList& src) {
+  if (!ensureLoaded()) {
+    return false;
+  }
+  uint8_t* content = _record.content();
+  encodeWatchList(src, &content[OFFSET_WATCH_LIST]);
+  content[OFFSET_PARTS] |= PART_WATCH_LIST;
   return _record.commit();
 }
 

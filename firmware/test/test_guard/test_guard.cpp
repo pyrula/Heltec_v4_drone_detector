@@ -108,9 +108,14 @@ public:
   std::vector<guard::KnownNetwork> network_table;
   guard::NetworkCollector networks;
   guard::ToolCollector tools;
+  guard::WatchCollector watch;
+  std::vector<guard::ScanEntry> scan_table;
   int crowds_started = 0;
 
-  FakeRadio() : network_table(1024) { networks.setTable(network_table.data(), (int)network_table.size()); }
+  FakeRadio() : network_table(1024), scan_table(48) {
+    networks.setTable(network_table.data(), (int)network_table.size());
+    watch.setScanTable(scan_table.data(), (int)scan_table.size());
+  }
 
   bool startWifi() override {
     if (!wifi_can_start) {
@@ -146,6 +151,7 @@ public:
     if (on) {
       networks.clear();
       tools.clear();
+      watch.clear();
     }
     guard_listening = on;
   }
@@ -164,6 +170,33 @@ public:
   bool takeTools(guard::ToolReport& dest, uint32_t now_millis) override {
     tools.take(dest, now_millis);
     return true;
+  }
+  void setWatchList(const guard::WatchList& list) override { watch.setWatchList(list); }
+  bool startNetworkScan() override {
+    watch.startScan();
+    return true;
+  }
+  void finishNetworkScan(guard::ScanList& dest) override { watch.finishScan(dest); }
+  bool takeWatch(guard::WatchReport& dest) override {
+    watch.take(dest);
+    return true;
+  }
+
+  // A transmitter announces a network once, for the watch of networks. 'clock_offset':
+  // its clock minus our time of reception, which is what tells one transmitter from another.
+  void hearSighting(uint32_t now, const Address& transmitter, const char* name, uint8_t security,
+                    uint64_t clock_offset, uint8_t channel = 6, int8_t rssi = -60) {
+    if (!wifi_on || !guard_listening) {
+      return;
+    }
+    guard::Sighting sighting;
+    memset(&sighting, 0, sizeof(sighting));
+    memcpy(sighting.network, transmitter.bytes, 6);
+    snprintf(sighting.name, sizeof(sighting.name), "%s", name);
+    sighting.security = security;
+    sighting.received_micros = now * 1000;
+    sighting.clock = clock_offset + (uint64_t)now * 1000;
+    watch.add(sighting, rssi, channel, now);
   }
 
   // One network announces itself once, with the given running number; both the table of
@@ -280,6 +313,27 @@ public:
     stored = src;
     has_data = true;
     saves++;
+    return true;
+  }
+  bool has_watch_list = false;
+  int watch_saves = 0;
+  guard::WatchList stored_watch_list;
+
+  bool loadWatchList(guard::WatchList& dest) override {
+    memset(&dest, 0, sizeof(dest));
+    if (!has_watch_list) {
+      return false;
+    }
+    dest = stored_watch_list;
+    return true;
+  }
+  bool saveWatchList(const guard::WatchList& src) override {
+    if (!can_save) {
+      return false;
+    }
+    stored_watch_list = src;
+    has_watch_list = true;
+    watch_saves++;
     return true;
   }
   bool damagedDataFound() const override { return damaged; }
@@ -617,7 +671,8 @@ TEST(Guard, SaysWhyItCannotStart) {
 
 TEST(Guard, UnknownSubcommandShowsUsageAndOtherCommandsAreNotTaken) {
   Rig rig;
-  EXPECT_EQ(rig.run("guard bogus"), "Usage: guard [on|off|list] | guard autostart on|off");
+  EXPECT_EQ(rig.run("guard bogus"), "Usage: guard [on|off|list|scan] | guard watch [n] | guard unwatch n | guard learn n | "
+                                    "guard autostart on|off");
   EXPECT_EQ(rig.run("guardian"), "Unknown command 'guardian'. Send 'help'.");
   EXPECT_NE(rig.run("help").find("guard - WiFi attack watch; guard on|off"), std::string::npos);
 }
@@ -3437,4 +3492,915 @@ TEST(GuardTools, TheGuardHearsOfToolsThroughTheSharedRadioToo) {
   EXPECT_EQ(alerts[0], "WIFI TOOL: Pwnagotchi nearby, name \"pwny\", ch 6, rssi -60");
   EXPECT_EQ(alerts[1].find("WIFI ATTACK: fake networks, like ESP32 Marauder (\"rick roll\" list), 4 networks"), 0u)
       << alerts[1];
+}
+
+
+/* ---------------------------------- watched networks ---------------------------------- */
+
+namespace {
+
+const Address REPEATER = { { 0x02, 0x47, 0x55, 0x41, 0x52, 0x46 } };
+const Address STRANGER = { { 0x02, 0xBA, 0xD0, 0x00, 0x00, 0x01 } };
+const uint64_t HOME_CLOCK = 7000000000ull;       // the clock of the router of "Home", minus our time
+const uint64_t REPEATER_CLOCK = 1234567890ull;
+const uint64_t OTHER_CLOCK = 42000000ull;        // somebody else's clock
+
+// The element that says how a WPA2/WPA3 network lets devices in: 'ways' are the kinds of
+// key management it lists (2: a password, 8: WPA3's SAE, 18: "enhanced open", ...).
+Bytes rsnElement(const std::vector<uint8_t>& ways) {
+  Bytes content = { 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04 };
+  content.push_back((uint8_t)ways.size());
+  content.push_back(0x00);
+  for (uint8_t way : ways) {
+    content.push_back(0x00);
+    content.push_back(0x0F);
+    content.push_back(0xAC);
+    content.push_back(way);
+  }
+  content.push_back(0x00);   // capabilities
+  content.push_back(0x00);
+  Bytes all = { 48, (uint8_t)content.size() };
+  all.insert(all.end(), content.begin(), content.end());
+  return all;
+}
+
+Bytes wpaElement() {
+  return Bytes{ 221, 22, 0x00, 0x50, 0xF2, 0x01, 0x01, 0x00, 0x00, 0x50, 0xF2, 0x02, 0x01, 0x00,
+                0x00, 0x50, 0xF2, 0x02, 0x01, 0x00, 0x00, 0x50, 0xF2, 0x02 };
+}
+
+// A beacon of "Net" with the given elements after its name; 'encrypted': its capabilities say so.
+Bytes securityFrame(const Bytes& elements, bool encrypted) {
+  Bytes frame = beaconFrame(HOME, joined(nameElement("Net"), elements));
+  if (encrypted) {
+    frame[34] |= 0x10;
+  }
+  return frame;
+}
+
+uint8_t securityOf(const Bytes& frame) {
+  Bytes exact(frame);   // its own block: reading beyond it is caught
+  return guard::readSecurity(exact.data(), exact.size());
+}
+
+guard::Sighting sighting(const Address& transmitter, const char* name, uint8_t security, uint64_t clock_offset,
+                         uint32_t now) {
+  guard::Sighting heard;
+  memset(&heard, 0, sizeof(heard));
+  memcpy(heard.network, transmitter.bytes, 6);
+  snprintf(heard.name, sizeof(heard.name), "%s", name);
+  heard.security = security;
+  heard.received_micros = now * 1000;
+  heard.clock = clock_offset + (uint64_t)now * 1000;
+  return heard;
+}
+
+// "Home": a router and a repeater, WPA2.
+guard::WatchList homeList() {
+  guard::WatchList list;
+  memset(&list, 0, sizeof(list));
+  list.count = 1;
+  snprintf(list.networks[0].name, sizeof(list.networks[0].name), "Home");
+  list.networks[0].security = guard::SECURITY_WPA2;
+  list.networks[0].transmitter_count = 2;
+  memcpy(list.networks[0].transmitters[0], HOME.bytes, 6);
+  memcpy(list.networks[0].transmitters[1], REPEATER.bytes, 6);
+  return list;
+}
+
+// A rig in which "Home" is on the air (router and repeater) and can be scanned and watched.
+struct WatchRig : Rig {
+  WatchRig() { run("guard on"); }
+
+  // the real network announces itself once
+  void hearHome(uint8_t router_security = guard::SECURITY_WPA2) {
+    radio.hearSighting(now, HOME, "Home", router_security, HOME_CLOCK, 6, -48);
+    radio.hearSighting(now, REPEATER, "Home", guard::SECURITY_WPA2, REPEATER_CLOCK, 11, -70);
+  }
+
+  // lets time pass with the real network on the air, announcing itself twice a second
+  void advanceWithHome(uint32_t millis) {
+    while (millis > 0) {
+      uint32_t step = millis < 500 ? millis : 500;
+      hearHome();
+      advance(step);
+      millis -= step;
+    }
+  }
+
+  // everything said since message number 'from' that is not an alert, one text
+  std::string saidSince(size_t from) {
+    std::string all;
+    for (size_t i = from; i < sink.messages.size(); i++) {
+      if (!sink.messages[i].is_alert) {
+        all += (all.empty() ? "" : "\n") + sink.messages[i].text;
+      }
+    }
+    return all;
+  }
+
+  // "guard scan", the ten seconds, and the list that follows
+  std::string scan() {
+    run("guard scan");
+    size_t before = sink.messages.size();
+    advanceWithHome(guard::SCAN_MILLIS + 500);
+    return saidSince(before);
+  }
+
+  void watchHome() {
+    scan();
+    run("guard watch 1");
+  }
+};
+
+}  // namespace
+
+TEST(GuardSecurity, ReadsHowANetworkIsProtected) {
+  EXPECT_EQ(guard::SECURITY_OPEN, securityOf(securityFrame(Bytes(), false)));
+  EXPECT_EQ(guard::SECURITY_WEP, securityOf(securityFrame(Bytes(), true)));
+  EXPECT_EQ(guard::SECURITY_WPA, securityOf(securityFrame(wpaElement(), true)));
+  EXPECT_EQ(guard::SECURITY_WPA2, securityOf(securityFrame(rsnElement({ 2 }), true)));
+  EXPECT_EQ(guard::SECURITY_WPA2, securityOf(securityFrame(joined(wpaElement(), rsnElement({ 2 })), true)));
+  EXPECT_EQ(guard::SECURITY_WPA2, securityOf(securityFrame(rsnElement({ 1 }), true)));   // a login per user
+  EXPECT_EQ(guard::SECURITY_WPA3, securityOf(securityFrame(rsnElement({ 8 }), true)));
+  EXPECT_EQ(guard::SECURITY_WPA3, securityOf(securityFrame(rsnElement({ 8, 9 }), true)));
+
+  EXPECT_STREQ("open", guard::securityName(guard::SECURITY_OPEN));
+  EXPECT_STREQ("WEP", guard::securityName(guard::SECURITY_WEP));
+  EXPECT_STREQ("WPA", guard::securityName(guard::SECURITY_WPA));
+  EXPECT_STREQ("WPA2", guard::securityName(guard::SECURITY_WPA2));
+  EXPECT_STREQ("WPA3", guard::securityName(guard::SECURITY_WPA3));
+  EXPECT_STREQ("?", guard::securityName(200));
+}
+
+TEST(GuardSecurity, ANetworkIsAsStrongAsItsWeakestWayIn) {
+  EXPECT_EQ(guard::SECURITY_WPA2, securityOf(securityFrame(rsnElement({ 2, 8 }), true)));   // WPA2 and WPA3 mixed
+  EXPECT_EQ(guard::SECURITY_WPA2, securityOf(securityFrame(rsnElement({ 8, 200 }), true)));   // a way in nobody knows
+  EXPECT_EQ(guard::SECURITY_OPEN, securityOf(securityFrame(rsnElement({ 18 }), true)));   // encrypted, but open to all
+  // a maker's own key management
+  Bytes own_way = rsnElement({ 8 });
+  own_way[own_way.size() - 4] = 0x50;   // the last byte of its three-byte prefix
+  EXPECT_EQ(guard::SECURITY_WPA2, securityOf(securityFrame(own_way, true)));
+}
+
+TEST(GuardSecurity, DamagedFramesAreReadAsFarAsTheyGo) {
+  // an RSN element that ends early: it is there, so the network is not open; how strong, nobody can tell
+  Bytes rsn = rsnElement({ 8 });
+  for (uint8_t content_len = 0; content_len < rsn[1]; content_len++) {
+    Bytes cut(rsn.begin(), rsn.begin() + 2 + content_len);
+    cut[1] = content_len;
+    // (from 18 bytes on the ways in are all there; only what follows them is missing)
+    uint8_t expected = content_len < 18 ? guard::SECURITY_WPA2 : guard::SECURITY_WPA3;
+    EXPECT_EQ(expected, securityOf(securityFrame(cut, true))) << (int)content_len;
+  }
+  // an element that claims more than the frame holds: what came before it counts
+  Bytes lying = { 48, 60, 0x01, 0x00 };
+  EXPECT_EQ(guard::SECURITY_WEP, securityOf(securityFrame(lying, true)));
+  EXPECT_EQ(guard::SECURITY_OPEN, securityOf(securityFrame(lying, false)));
+
+  // a frame too short, and one that is no management frame
+  Bytes frame = securityFrame(rsnElement({ 2 }), true);
+  for (size_t len = 0; len < 36; len++) {
+    Bytes cut(frame.begin(), frame.begin() + (long)len);
+    EXPECT_EQ(guard::SECURITY_OPEN, guard::readSecurity(cut.data(), cut.size())) << len;
+  }
+  frame[0] = 0x08;   // a data frame
+  EXPECT_EQ(guard::SECURITY_OPEN, securityOf(frame));
+
+  // absurd counts inside the element
+  Bytes many = { 48, 10, 0x01, 0x00, 0x00, 0x0F, 0xAC, 0x04, 0xFF, 0xFF, 0x00, 0x00 };
+  EXPECT_EQ(guard::SECURITY_WPA2, securityOf(securityFrame(many, true)));
+}
+
+TEST(WatchList, IsStoredAndReadBack) {
+  guard::WatchList list = homeList();
+  list.count = 2;
+  snprintf(list.networks[1].name, sizeof(list.networks[1].name), "%s", std::string(32, 'x').c_str());
+  list.networks[1].security = guard::SECURITY_OPEN;
+  list.networks[1].transmitter_count = guard::WATCH_TRANSMITTERS;
+  for (int t = 0; t < guard::WATCH_TRANSMITTERS; t++) {
+    memcpy(list.networks[1].transmitters[t], numbered(t).bytes, 6);
+  }
+
+  uint8_t blob[guard::WATCH_BLOB_SIZE];
+  guard::encodeWatchList(list, blob);
+  guard::WatchList back;
+  ASSERT_TRUE(guard::decodeWatchList(blob, sizeof(blob), back));
+  EXPECT_EQ(2, back.count);
+  EXPECT_STREQ("Home", back.networks[0].name);
+  EXPECT_EQ(guard::SECURITY_WPA2, back.networks[0].security);
+  EXPECT_EQ(2, back.networks[0].transmitter_count);
+  EXPECT_EQ(0, memcmp(back.networks[0].transmitters[1], REPEATER.bytes, 6));
+  EXPECT_EQ(std::string(32, 'x'), back.networks[1].name);
+  EXPECT_EQ(guard::WATCH_TRANSMITTERS, back.networks[1].transmitter_count);
+  EXPECT_EQ(0, memcmp(back.networks[1].transmitters[7], numbered(7).bytes, 6));
+
+  // an empty list is a list too
+  guard::WatchList empty;
+  memset(&empty, 0, sizeof(empty));
+  guard::encodeWatchList(empty, blob);
+  ASSERT_TRUE(guard::decodeWatchList(blob, sizeof(blob), back));
+  EXPECT_EQ(0, back.count);
+}
+
+TEST(WatchList, WhatIsNotAListIsRefused) {
+  uint8_t good[guard::WATCH_BLOB_SIZE];
+  guard::encodeWatchList(homeList(), good);
+  guard::WatchList back;
+
+  EXPECT_FALSE(guard::decodeWatchList(good, sizeof(good) - 1, back));
+  struct Damage {
+    size_t at;
+    uint8_t value;
+  };
+  const size_t entry = 4;
+  const Damage damages[] = {
+    { 0, 'X' },                                  // not this kind of record
+    { 2, 9 },                                    // a version this code does not know
+    { 3, guard::WATCH_CAPACITY + 1 },            // more networks than there is room for
+    { entry, 0 },                                // a network without a name
+    { entry + 1, 0x07 },                         // a name with a character that cannot be shown
+    { entry + guard::NETWORK_NAME_SIZE, 5 },     // a protection that does not exist
+    { entry + guard::NETWORK_NAME_SIZE + 1, 0 }, // no transmitter
+    { entry + guard::NETWORK_NAME_SIZE + 1, guard::WATCH_TRANSMITTERS + 1 },
+  };
+  for (const Damage& damage : damages) {
+    uint8_t blob[guard::WATCH_BLOB_SIZE];
+    memcpy(blob, good, sizeof(blob));
+    blob[damage.at] = damage.value;
+    memset(&back, 0xEE, sizeof(back));
+    EXPECT_FALSE(guard::decodeWatchList(blob, sizeof(blob), back)) << damage.at;
+    EXPECT_EQ(0, back.count) << damage.at;
+  }
+  // a name that fills its place without an end
+  uint8_t blob[guard::WATCH_BLOB_SIZE];
+  memcpy(blob, good, sizeof(blob));
+  memset(&blob[entry], 'n', guard::NETWORK_NAME_SIZE);
+  EXPECT_FALSE(guard::decodeWatchList(blob, sizeof(blob), back));
+}
+
+TEST(WatchCollector, AScanHandsOverTheNetworksLoudestFirst) {
+  std::vector<guard::ScanEntry> table(48);
+  guard::WatchCollector collector;
+  collector.setScanTable(table.data(), (int)table.size());
+  guard::ScanList list;
+
+  // nothing is noted before a scan is started
+  collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, HOME_CLOCK, 1000), -48, 6, 1000);
+  collector.finishScan(list);
+  EXPECT_EQ(0, list.count);
+
+  collector.startScan();
+  collector.add(sighting(numbered(1), "Cafe", guard::SECURITY_OPEN, 1, 1000), -80, 1, 1000);
+  collector.add(sighting(REPEATER, "Home", guard::SECURITY_WPA2, REPEATER_CLOCK, 1000), -70, 11, 1000);
+  collector.add(sighting(HOME, "Home", guard::SECURITY_WPA3, HOME_CLOCK, 1000), -60, 5, 1000);   // heard next to its channel
+  collector.add(sighting(HOME, "Home", guard::SECURITY_WPA3, HOME_CLOCK, 1100), -48, 6, 1100);
+  collector.add(sighting(HOME, "Home", guard::SECURITY_WPA3, HOME_CLOCK, 1200), -55, 7, 1200);
+  collector.add(sighting(numbered(2), "", guard::SECURITY_WPA2, 2, 1000), -30, 3, 1000);   // hides its name
+  collector.finishScan(list);
+
+  ASSERT_EQ(2, list.count);
+  EXPECT_STREQ("Home", list.networks[0].name);
+  EXPECT_EQ(-48, list.networks[0].rssi);
+  EXPECT_EQ(6, list.networks[0].channel);
+  EXPECT_EQ(guard::SECURITY_WPA2, list.networks[0].security);   // the weakest of its transmitters
+  ASSERT_EQ(2, list.networks[0].transmitter_count);
+  EXPECT_EQ(0, memcmp(list.networks[0].transmitters[0], HOME.bytes, 6));       // the loudest first
+  EXPECT_EQ(0, memcmp(list.networks[0].transmitters[1], REPEATER.bytes, 6));
+  EXPECT_STREQ("Cafe", list.networks[1].name);
+  EXPECT_EQ(guard::SECURITY_OPEN, list.networks[1].security);
+  EXPECT_EQ(1, list.networks[1].transmitter_count);
+
+  // the scan is over: nothing more is noted, and a new one starts from nothing
+  collector.add(sighting(numbered(3), "Late", guard::SECURITY_OPEN, 3, 2000), -40, 1, 2000);
+  collector.startScan();
+  collector.finishScan(list);
+  EXPECT_EQ(0, list.count);
+}
+
+TEST(WatchCollector, AScanKeepsTheStrongestWhenThereIsMoreThanItHolds) {
+  std::vector<guard::ScanEntry> table(48);
+  guard::WatchCollector collector;
+  collector.setScanTable(table.data(), (int)table.size());
+  collector.startScan();
+  for (int n = 0; n < 40; n++) {   // forty networks of one transmitter each, the later the louder
+    char name[16];
+    snprintf(name, sizeof(name), "Net-%02d", n);
+    collector.add(sighting(numbered(n), name, guard::SECURITY_WPA2, (uint64_t)n, 1000), (int8_t)(-90 + n), 1, 1000);
+  }
+  for (int t = 0; t < 12; t++) {   // and one with twelve transmitters; the table is full after eight of them
+    collector.add(sighting(numbered(100 + t), "Mesh", guard::SECURITY_WPA2, (uint64_t)t, 1000), (int8_t)(-40 + t), 6, 1000);
+  }
+  guard::ScanList list;
+  collector.finishScan(list);
+
+  ASSERT_EQ(guard::SCAN_NETWORKS, list.count);
+  EXPECT_STREQ("Mesh", list.networks[0].name);
+  EXPECT_EQ(8, list.networks[0].transmitter_count);
+  EXPECT_EQ(0, memcmp(list.networks[0].transmitters[0], numbered(107).bytes, 6));
+  EXPECT_STREQ("Net-39", list.networks[1].name);
+  EXPECT_STREQ("Net-25", list.networks[15].name);
+
+  // a network with more transmitters than are remembered says how many it has
+  collector.startScan();
+  for (int t = 0; t < 12; t++) {
+    collector.add(sighting(numbered(100 + t), "Mesh", guard::SECURITY_WPA2, (uint64_t)t, 1000), (int8_t)(-40 + t), 6, 1000);
+  }
+  collector.finishScan(list);
+  ASSERT_EQ(1, list.count);
+  EXPECT_EQ(12, list.networks[0].transmitter_count);
+  EXPECT_EQ(0, memcmp(list.networks[0].transmitters[7], numbered(104).bytes, 6));   // the eight loudest are kept
+}
+
+TEST(WatchCollector, WithoutATableAScanFindsNothing) {
+  guard::WatchCollector collector;
+  collector.startScan();
+  collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, HOME_CLOCK, 1000), -48, 6, 1000);
+  guard::ScanList list;
+  collector.finishScan(list);
+  EXPECT_EQ(0, list.count);
+}
+
+TEST(WatchCollector, AWatchedNameFromAnUnknownTransmitterIsNoticed) {
+  guard::WatchCollector collector;
+  collector.setWatchList(homeList());
+  guard::WatchReport report;
+
+  collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, HOME_CLOCK, 1000), -48, 6, 1000);
+  collector.add(sighting(REPEATER, "Home", guard::SECURITY_WPA2, REPEATER_CLOCK, 1000), -70, 11, 1000);
+  collector.add(sighting(STRANGER, "Homer", guard::SECURITY_OPEN, OTHER_CLOCK, 1000), -40, 6, 1000);   // another name
+  collector.add(sighting(STRANGER, "home", guard::SECURITY_OPEN, OTHER_CLOCK, 1000), -40, 6, 1000);
+  collector.add(sighting(STRANGER, "", guard::SECURITY_OPEN, OTHER_CLOCK, 1000), -40, 6, 1000);
+  collector.take(report);
+  EXPECT_EQ(0, report.stranger[0].heard);
+  EXPECT_EQ(0, report.weaker[0].heard);
+  EXPECT_EQ(0, report.copied[0].heard);
+
+  collector.add(sighting(STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, 2000), -45, 5, 2000);
+  collector.add(sighting(STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, 2100), -38, 6, 2100);
+  collector.take(report);
+  EXPECT_EQ(2, report.stranger[0].heard);
+  EXPECT_EQ(0, memcmp(report.stranger[0].address, STRANGER.bytes, 6));
+  EXPECT_EQ(guard::SECURITY_OPEN, report.stranger[0].security);
+  EXPECT_EQ(-38, report.stranger[0].rssi);
+  EXPECT_EQ(6, report.stranger[0].channel);
+
+  collector.take(report);   // handed over once
+  EXPECT_EQ(0, report.stranger[0].heard);
+}
+
+TEST(WatchCollector, AKnownTransmitterWithWeakerProtectionIsNoticed) {
+  guard::WatchCollector collector;
+  collector.setWatchList(homeList());
+  guard::WatchReport report;
+
+  collector.add(sighting(HOME, "Home", guard::SECURITY_WPA3, HOME_CLOCK, 1000), -48, 6, 1000);   // stronger: fine
+  collector.take(report);
+  EXPECT_EQ(0, report.weaker[0].heard);
+
+  collector.add(sighting(HOME, "Home", guard::SECURITY_OPEN, HOME_CLOCK, 2000), -48, 6, 2000);
+  collector.take(report);
+  EXPECT_EQ(1, report.weaker[0].heard);
+  EXPECT_EQ(0, memcmp(report.weaker[0].address, HOME.bytes, 6));
+  EXPECT_EQ(guard::SECURITY_OPEN, report.weaker[0].security);
+  EXPECT_EQ(0, report.stranger[0].heard);
+}
+
+TEST(WatchCollector, ARouterThatRestartsHasANewClockOnce) {
+  guard::WatchCollector collector;
+  collector.setWatchList(homeList());
+  guard::WatchReport report;
+  uint32_t now = 1000;
+  for (int i = 0; i < 50; i++, now += 500) {
+    collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, HOME_CLOCK, now), -48, 6, now);
+  }
+  for (int i = 0; i < 200; i++, now += 500) {   // it restarted: its clock began anew
+    collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, 3000000, now), -48, 6, now);
+  }
+  collector.take(report);
+  EXPECT_EQ(0, report.copied[0].heard);
+}
+
+TEST(WatchCollector, ATransmitterHeardWithTwoClocksInTurnsIsACopy) {
+  guard::WatchCollector collector;
+  collector.setWatchList(homeList());
+  guard::WatchReport report;
+  uint32_t now = 1000;
+  for (int i = 0; i < 20; i++, now += 500) {
+    collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, HOME_CLOCK, now), -48, 6, now);
+  }
+  // a copy of its address appears next to it: the two take turns
+  int heard_as_copy = 0;
+  for (int i = 0; i < 6; i++, now += 500) {
+    collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, OTHER_CLOCK, now), -35, 6, now);
+    collector.take(report);
+    heard_as_copy += report.copied[0].heard;
+    collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, HOME_CLOCK, now + 100), -48, 6, now + 100);
+    collector.take(report);
+    heard_as_copy += report.copied[0].heard;
+  }
+  EXPECT_EQ(10, heard_as_copy);   // from the third change of clock on
+  EXPECT_EQ(0, memcmp(report.copied[0].address, HOME.bytes, 6));
+  EXPECT_EQ(0, report.stranger[0].heard);
+
+  // the copy goes away: half a minute later that is over, and a restart of the router still is one change
+  for (int i = 0; i < 100; i++, now += 500) {
+    collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, HOME_CLOCK, now), -48, 6, now);
+  }
+  collector.take(report);
+  for (int i = 0; i < 100; i++, now += 500) {
+    collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, 3000000, now), -48, 6, now);
+  }
+  collector.take(report);
+  EXPECT_EQ(0, report.copied[0].heard);
+}
+
+TEST(WatchCollector, AClockThatRunsALittleFastOrIsLostForAWhileIsNoCopy) {
+  guard::WatchCollector collector;
+  collector.setWatchList(homeList());
+  guard::WatchReport report;
+  uint32_t now = 1000;
+  uint64_t clock = HOME_CLOCK;
+  for (int i = 0; i < 400; i++, now += 500) {   // 200 millionths fast: 0.1 ms more with every announcement
+    clock += 100;
+    collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, clock, now), -48, 6, now);
+  }
+  // not heard for ten minutes, three times over: each time its clock has run away by more than the tolerance
+  for (int gap = 0; gap < 3; gap++) {
+    now += 600000;
+    clock += 120000;
+    for (int i = 0; i < 10; i++, now += 500) {
+      collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, clock, now), -48, 6, now);
+    }
+  }
+  collector.take(report);
+  EXPECT_EQ(0, report.copied[0].heard);
+}
+
+TEST(WatchCollector, EachTransmitterHasItsOwnClockAndANewListStartsAfresh) {
+  guard::WatchCollector collector;
+  collector.setWatchList(homeList());
+  guard::WatchReport report;
+  uint32_t now = 1000;
+  for (int i = 0; i < 40; i++, now += 250) {   // router and repeater in turns: two transmitters, two clocks, no copy
+    collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, HOME_CLOCK, now), -48, 6, now);
+    collector.add(sighting(REPEATER, "Home", guard::SECURITY_WPA2, REPEATER_CLOCK, now), -70, 11, now);
+  }
+  collector.add(sighting(STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, now), -40, 6, now);
+  collector.setWatchList(homeList());   // the list was changed: what was noticed belonged to the old one
+  collector.take(report);
+  EXPECT_EQ(0, report.copied[0].heard);
+  EXPECT_EQ(0, report.stranger[0].heard);
+
+  // clear() forgets what was noticed, not the list
+  collector.add(sighting(STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, now), -40, 6, now);
+  collector.clear();
+  collector.take(report);
+  EXPECT_EQ(0, report.stranger[0].heard);
+  collector.add(sighting(STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, now), -40, 6, now);
+  collector.take(report);
+  EXPECT_EQ(1, report.stranger[0].heard);
+}
+
+TEST(GuardStore, TheWatchedNetworksSurviveARestart) {
+  MemoryFiles files;
+  {
+    StoreBoot boot(files);
+    guard::WatchList nothing;
+    EXPECT_FALSE(boot.store.loadWatchList(nothing));
+    EXPECT_EQ(0, nothing.count);
+    guard::GuardSettings settings;
+    settings.autostart = true;
+    ASSERT_TRUE(boot.store.save(settings));
+    ASSERT_TRUE(boot.store.saveWatchList(homeList()));
+  }
+  StoreBoot boot(files);
+  guard::WatchList back;
+  ASSERT_TRUE(boot.store.loadWatchList(back));
+  ASSERT_EQ(1, back.count);
+  EXPECT_STREQ("Home", back.networks[0].name);
+  EXPECT_EQ(2, back.networks[0].transmitter_count);
+  guard::GuardSettings settings;
+  ASSERT_TRUE(boot.store.load(settings));   // the settings next to it are untouched
+  EXPECT_TRUE(settings.autostart);
+  EXPECT_FALSE(boot.store.damagedDataFound());
+}
+
+TEST(GuardStore, ARecordOfEarlierFirmwareIsReadWithNoWatchedNetworks) {
+  // what version 0.3.0 wrote: the parts and the settings, nothing after them
+  MemoryFiles files;
+  const size_t old_content = 2 + guard::GUARD_SETTINGS_BLOB_SIZE;
+  {
+    std::vector<uint8_t> work(det::SealedRecord::workSize(old_content));
+    det::SealedRecord old_record(files, guard::SealedGuardStore::SLOT_PATHS[0], guard::SealedGuardStore::SLOT_PATHS[1],
+                                 work.data(), work.size(), old_content);
+    old_record.load();
+    guard::GuardSettings settings;
+    settings.autostart = true;
+    old_record.content()[0] = 0x01;   // the settings are there
+    guard::encodeGuardSettings(settings, &old_record.content()[2]);
+    ASSERT_TRUE(old_record.commit());
+  }
+  StoreBoot boot(files);
+  guard::GuardSettings settings;
+  ASSERT_TRUE(boot.store.load(settings));
+  EXPECT_TRUE(settings.autostart);
+  guard::WatchList list;
+  EXPECT_FALSE(boot.store.loadWatchList(list));
+  EXPECT_EQ(0, list.count);
+  EXPECT_FALSE(boot.store.damagedDataFound());
+
+  // and it takes a list from now on
+  ASSERT_TRUE(boot.store.saveWatchList(homeList()));
+  StoreBoot again(files);
+  ASSERT_TRUE(again.store.loadWatchList(list));
+  EXPECT_EQ(1, list.count);
+  ASSERT_TRUE(again.store.load(settings));
+  EXPECT_TRUE(settings.autostart);
+}
+
+/* --------------------------- the guard and its watched networks --------------------------- */
+
+TEST(GuardWatch, AScanListsTheNetworksAfterTenSeconds) {
+  WatchRig rig;
+  EXPECT_EQ(rig.run("guard scan"), "Scanning for 10 s: the list follows");
+  EXPECT_EQ(rig.run("guard scan"), "A scan is running: its result comes in a moment");
+  size_t before = rig.sink.messages.size();
+  rig.radio.hearSighting(rig.now, numbered(1), "Cafe", guard::SECURITY_OPEN, 1, 1, -80);
+  rig.advanceWithHome(guard::SCAN_MILLIS - 1000);
+  EXPECT_EQ(rig.saidSince(before), "");
+  rig.advanceWithHome(1500);
+  EXPECT_EQ(rig.saidSince(before), "1. \"Home\" ch 6, -48, WPA2, 2 transmitters\n"
+                                   "2. \"Cafe\" ch 1, -80, open\n"
+                                   "guard watch <number> to watch one");
+  EXPECT_TRUE(rig.sink.alerts().empty());   // an answer that comes late, not an alert
+}
+
+TEST(GuardWatch, AScanNeedsTheGuardSwitchedOnAndSaysWhenNothingIsHeard) {
+  Rig rig;
+  EXPECT_EQ(rig.run("guard scan"), "Guard is OFF: guard on first");
+  rig.run("guard on");
+  rig.run("guard scan");
+  size_t before = rig.sink.messages.size();
+  rig.advance(guard::SCAN_MILLIS + 500);
+  ASSERT_EQ(rig.sink.messages.size(), before + 1);
+  EXPECT_EQ(rig.sink.messages[before].text, "Scan: no network heard");
+}
+
+TEST(GuardWatch, ANetworkOfTheScanIsWatchedAndTheListIsStored) {
+  WatchRig rig;
+  EXPECT_EQ(rig.run("guard watch"), "No watched networks: guard scan, then guard watch <number>");
+  EXPECT_EQ(rig.run("guard watch 1"), "No scan to choose from: guard scan first");
+  rig.scan();
+  EXPECT_EQ(rig.run("guard watch 2"), "No such number in the last scan");
+  EXPECT_EQ(rig.run("guard watch 0"), "No such number in the last scan");
+  EXPECT_EQ(rig.run("guard watch x"), "No such number in the last scan");
+  EXPECT_EQ(rig.run("guard watch 1"), "Watching \"Home\": WPA2, 2 transmitters");
+  EXPECT_EQ(rig.run("guard watch"), "1. \"Home\" WPA2, 2 transmitters");
+  EXPECT_EQ(1, rig.store.watch_saves);
+  ASSERT_EQ(1, rig.store.stored_watch_list.count);
+  EXPECT_STREQ("Home", rig.store.stored_watch_list.networks[0].name);
+
+  // the real network goes on as before: nothing to report
+  rig.advanceWithHome(120000);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  EXPECT_EQ(0, rig.guard_module.attacksNow());
+}
+
+TEST(GuardWatch, WatchingTheSameNetworkAgainTakesItInAnewAndTheListHasALimit) {
+  WatchRig rig;
+  rig.watchHome();
+  rig.scan();
+  EXPECT_EQ(rig.run("guard watch 1"), "Watching \"Home\": WPA2, 2 transmitters");
+  EXPECT_EQ(1, rig.guard_module.watched().count);
+
+  // four is all it holds
+  for (int n = 0; n < 4; n++) {
+    rig.run("guard scan");
+    char name[16];
+    snprintf(name, sizeof(name), "Other-%d", n);
+    rig.radio.hearSighting(rig.now, numbered(n), name, guard::SECURITY_WPA2, (uint64_t)n, 1, -30);   // louder than Home
+    rig.advanceWithHome(guard::SCAN_MILLIS + 500);
+    std::string answer = rig.run("guard watch 1");
+    if (n < 3) {
+      EXPECT_EQ(answer, std::string("Watching \"") + name + "\": WPA2, 1 transmitter");
+    } else {
+      EXPECT_EQ(answer, "The watch list is full (4): guard unwatch <number> first");
+    }
+  }
+  EXPECT_EQ(rig.run("guard watch"), "1. \"Home\" WPA2, 2 transmitters\n2. \"Other-0\" WPA2, 1 transmitter\n"
+                                    "3. \"Other-1\" WPA2, 1 transmitter\n4. \"Other-2\" WPA2, 1 transmitter");
+
+  EXPECT_EQ(rig.run("guard unwatch 2"), "No longer watching \"Other-0\"");
+  EXPECT_EQ(rig.run("guard unwatch 4"), "Usage: guard unwatch <number of the watched network>");
+  EXPECT_EQ(rig.run("guard unwatch"), "Usage: guard unwatch <number of the watched network>");
+  EXPECT_EQ(rig.run("guard watch"), "1. \"Home\" WPA2, 2 transmitters\n2. \"Other-1\" WPA2, 1 transmitter\n"
+                                    "3. \"Other-2\" WPA2, 1 transmitter");
+  EXPECT_EQ(3, rig.store.stored_watch_list.count);
+}
+
+TEST(GuardWatch, AStorageErrorIsSaid) {
+  WatchRig rig;
+  rig.scan();
+  rig.store.can_save = false;
+  EXPECT_EQ(rig.run("guard watch 1"), "Watching \"Home\": WPA2, 2 transmitters (NOT saved: storage error)");
+  EXPECT_EQ(rig.run("guard unwatch 1"), "No longer watching \"Home\" (NOT saved: storage error)");
+}
+
+TEST(GuardWatch, TheNameFromAnUnknownTransmitterIsAnEvilTwin) {
+  WatchRig rig;
+  rig.watchHome();
+  rig.advanceWithHome(5000);
+  ASSERT_TRUE(rig.sink.alerts().empty());
+
+  rig.radio.hearSighting(rig.now, STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, 6, -40);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);   // from the first frame on
+  EXPECT_EQ(rig.sink.alerts()[0],
+            "WIFI ATTACK: evil twin of \"Home\": unknown transmitter 02:BA:D0:00:00:01 ch 6, rssi -40, open (yours: WPA2)");
+  EXPECT_EQ(1, rig.guard_module.attacksNow());
+
+  // it stays: no second alert, and it is on the list
+  for (int i = 0; i < 40; i++) {
+    rig.hearHome();
+    rig.radio.hearSighting(rig.now, STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, 6, -37);
+    rig.advance(500);
+  }
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);
+  std::string list = rig.run("guard list");
+  EXPECT_NE(list.find("1. evil twin of \"Home\", 20s, unknown transmitter 02:BA:D0:00:00:01 ch 6, strongest rssi -37"),
+            std::string::npos)
+      << list;
+
+  // it is gone
+  rig.advanceWithHome(guard::ATTACK_OVER_MILLIS + 2000);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(rig.sink.alerts()[1],
+            "WIFI ATTACK over: evil twin of \"Home\", lasted 19s, unknown transmitter 02:BA:D0:00:00:01 ch 6, strongest rssi -37");
+  EXPECT_EQ(0, rig.guard_module.attacksNow());
+}
+
+TEST(GuardWatch, ATwinWithTheSameProtectionIsToldAsSuch) {
+  WatchRig rig;
+  rig.watchHome();
+  rig.radio.hearSighting(rig.now, STRANGER, "Home", guard::SECURITY_WPA2, OTHER_CLOCK, 1, -52);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0],
+            "WIFI ATTACK: evil twin of \"Home\": unknown transmitter 02:BA:D0:00:00:01 ch 1, rssi -52, WPA2 like yours");
+}
+
+TEST(GuardWatch, AKnownTransmitterWithWeakerProtectionIsAnEvilTwin) {
+  WatchRig rig;
+  rig.watchHome();
+  rig.hearHome(guard::SECURITY_OPEN);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0],
+            "WIFI ATTACK: evil twin of \"Home\": its transmitter 02:47:55:41:52:44 ch 6, rssi -48, is now open instead of WPA2");
+}
+
+TEST(GuardWatch, ACopyOfATransmittersAddressIsFoundByItsSecondClock) {
+  WatchRig rig;
+  rig.watchHome();
+  rig.advanceWithHome(5000);
+  for (int i = 0; i < 6 && rig.sink.alerts().empty(); i++) {
+    rig.hearHome();
+    rig.advance(250);
+    rig.radio.hearSighting(rig.now, HOME, "Home", guard::SECURITY_WPA2, OTHER_CLOCK, 6, -33);
+    rig.advance(250);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0],
+            "WIFI ATTACK: evil twin of \"Home\": copy of its transmitter 02:47:55:41:52:44 ch 6 (two clocks), rssi -33");
+}
+
+TEST(GuardWatch, ACopyThatLeavesIsOverAfterTheUsualSilence) {
+  // Found on the air (2026-12-04): the transmitter went on counting as copied for 30 s
+  // after the copy had left, so the end came late and "lasted" said too much.
+  WatchRig rig;
+  rig.watchHome();
+  rig.advanceWithHome(5000);
+  for (int i = 0; i < 40; i++) {   // 20 s of the copy next to the original
+    rig.hearHome();
+    rig.advance(250);
+    rig.radio.hearSighting(rig.now, HOME, "Home", guard::SECURITY_WPA2, OTHER_CLOCK, 6, -33);
+    rig.advance(250);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  rig.advanceWithHome(guard::ATTACK_OVER_MILLIS + 2000);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(rig.sink.alerts()[1].find("WIFI ATTACK over: evil twin of \"Home\", lasted 1"), 0u) << rig.sink.alerts()[1];
+  EXPECT_NE(rig.sink.alerts()[1].find("copy of transmitter 02:47:55:41:52:44"), std::string::npos);
+  EXPECT_EQ(0, rig.guard_module.attacksNow());
+}
+
+TEST(GuardWatch, ARouterThatRestartsIsNoEvilTwin) {
+  WatchRig rig;
+  rig.watchHome();
+  rig.advanceWithHome(20000);
+  for (int i = 0; i < 240; i++) {   // the router came back with its clock at zero; the repeater went on
+    rig.radio.hearSighting(rig.now, HOME, "Home", guard::SECURITY_WPA2, 5000000, 6, -48);
+    rig.radio.hearSighting(rig.now, REPEATER, "Home", guard::SECURITY_WPA2, REPEATER_CLOCK, 11, -70);
+    rig.advance(500);
+  }
+  EXPECT_TRUE(rig.sink.alerts().empty());
+}
+
+TEST(GuardWatch, EverySignIsToldByItself) {
+  // Found on the air (2026-12-04): with one entry for all signs, a transmitter that turned
+  // up weaker while an unknown one was still counted gave no alert of its own, and kept
+  // the unknown one "going on" after it had left.
+  WatchRig rig;
+  rig.watchHome();
+  rig.radio.hearSighting(rig.now, STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, 3, -30);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_NE(rig.sink.alerts()[0].find("unknown transmitter 02:BA:D0:00:00:01"), std::string::npos);
+
+  // the unknown one leaves; a few seconds later the network's own transmitter turns up open
+  rig.advanceWithHome(5000);
+  rig.hearHome(guard::SECURITY_OPEN);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(rig.sink.alerts()[1],
+            "WIFI ATTACK: evil twin of \"Home\": its transmitter 02:47:55:41:52:44 ch 6, rssi -48, is now open instead of WPA2");
+  EXPECT_EQ(2, rig.guard_module.attacksNow());
+
+  // ... and stays so: the unknown one is over by its own time, the other goes on
+  for (int i = 0; i < 80; i++) {
+    rig.hearHome(guard::SECURITY_OPEN);
+    rig.advance(500);
+  }
+  ASSERT_EQ(rig.sink.alerts().size(), 3u);
+  EXPECT_EQ(rig.sink.alerts()[2],
+            "WIFI ATTACK over: evil twin of \"Home\", lasted 0s, unknown transmitter 02:BA:D0:00:00:01 ch 3, strongest rssi -30");
+  EXPECT_EQ(1, rig.guard_module.attacksNow());
+  std::string list = rig.run("guard list");
+  EXPECT_NE(list.find("weaker protection from 02:47:55:41:52:44 ch 6"), std::string::npos) << list;
+  EXPECT_EQ(list.find("unknown transmitter"), std::string::npos) << list;
+}
+
+TEST(GuardWatch, TheStatusSaysHowManyNetworksAreWatched) {
+  WatchRig rig;
+  EXPECT_EQ(rig.run("guard").find("watched networks"), std::string::npos);
+  rig.watchHome();
+  EXPECT_NE(rig.run("guard").find("\nwatched networks: 1"), std::string::npos);
+}
+
+TEST(GuardWatch, LearningTakesANetworkInAnew) {
+  WatchRig rig;
+  rig.watchHome();
+  EXPECT_EQ(rig.run("guard learn"), "Usage: guard learn <number of the watched network>");
+  EXPECT_EQ(rig.run("guard learn 2"), "Usage: guard learn <number of the watched network>");
+
+  // a new repeater was added: it raises an alert ...
+  rig.radio.hearSighting(rig.now, STRANGER, "Home", guard::SECURITY_WPA2, OTHER_CLOCK, 1, -55);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+
+  // ... until the network is learned again with it
+  EXPECT_EQ(rig.run("guard learn 1"), "Learning \"Home\" anew: listening for 10 s");
+  size_t before = rig.sink.messages.size();
+  for (uint32_t passed = 0; passed < guard::SCAN_MILLIS + 500; passed += 500) {
+    rig.hearHome();
+    rig.radio.hearSighting(rig.now, STRANGER, "Home", guard::SECURITY_WPA2, OTHER_CLOCK, 1, -55);
+    rig.advance(500);
+  }
+  EXPECT_NE(rig.saidSince(before).find("Learned \"Home\": WPA2, 3 transmitters"), std::string::npos) << rig.saidSince(before);
+  EXPECT_EQ(3, rig.store.stored_watch_list.networks[0].transmitter_count);
+  EXPECT_EQ(rig.run("guard watch 1"), "No scan to choose from: guard scan first");   // that was no scan to choose from
+
+  size_t alerts = rig.sink.alerts().size();
+  for (int i = 0; i < 20; i++) {
+    rig.hearHome();
+    rig.radio.hearSighting(rig.now, STRANGER, "Home", guard::SECURITY_WPA2, OTHER_CLOCK, 1, -55);
+    rig.advance(500);
+  }
+  EXPECT_EQ(rig.sink.alerts().size(), alerts);   // nothing new: it belongs to the network now
+}
+
+TEST(GuardWatch, LearningANetworkThatIsNotHeardLeavesItAsItWas) {
+  WatchRig rig;
+  rig.watchHome();
+  rig.run("guard learn 1");
+  size_t before = rig.sink.messages.size();
+  rig.advance(guard::SCAN_MILLIS + 500);   // silence
+  EXPECT_EQ(rig.saidSince(before), "\"Home\" was not heard: left as it was");
+  EXPECT_EQ(2, rig.guard_module.watched().networks[0].transmitter_count);
+}
+
+TEST(GuardWatch, TheListIsBackAfterARestartAndWatchedAtOnce) {
+  FakeGuardStore store;
+  {
+    Rig first(store);
+    first.run("guard on");
+    first.run("guard scan");
+    for (uint32_t passed = 0; passed < guard::SCAN_MILLIS + 500; passed += 500) {
+      first.radio.hearSighting(first.now, HOME, "Home", guard::SECURITY_WPA2, HOME_CLOCK, 6, -48);
+      first.advance(500);
+    }
+    ASSERT_EQ(first.run("guard watch 1"), "Watching \"Home\": WPA2, 1 transmitter");
+  }
+  Rig second(store);
+  EXPECT_EQ(second.run("guard watch"), "1. \"Home\" WPA2, 1 transmitter\n(guard is OFF: nothing is watched now)");
+  second.run("guard on");
+  second.radio.hearSighting(second.now, STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, 6, -40);
+  second.advance(300);
+  ASSERT_EQ(second.sink.alerts().size(), 1u);
+  EXPECT_NE(second.sink.alerts()[0].find("evil twin of \"Home\": unknown transmitter"), std::string::npos);
+}
+
+TEST(GuardWatch, SwitchingOffEndsScansAndTwinsWithoutASummary) {
+  WatchRig rig;
+  rig.watchHome();
+  rig.radio.hearSighting(rig.now, STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, 6, -40);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  rig.run("guard scan");
+  size_t before = rig.sink.messages.size();
+  rig.run("guard off");
+  rig.advance(guard::ATTACK_OVER_MILLIS + guard::SCAN_MILLIS);
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.messages.size(), before + 1);   // only the answer to "guard off": no list of a scan that was cut off
+  EXPECT_EQ(0, rig.guard_module.attacksNow());
+  rig.run("guard on");
+  EXPECT_EQ(rig.run("guard watch 1"), "No scan to choose from: guard scan first");
+  EXPECT_EQ(1, rig.guard_module.watched().count);   // the list itself stays
+}
+
+TEST(GuardWatch, UnwatchingEndsItsTwinWithoutASummary) {
+  WatchRig rig;
+  rig.watchHome();
+  rig.radio.hearSighting(rig.now, STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, 6, -40);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  rig.run("guard unwatch 1");
+  for (int i = 0; i < 100; i++) {
+    rig.radio.hearSighting(rig.now, STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, 6, -40);
+    rig.advance(500);
+  }
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(0, rig.guard_module.attacksNow());
+}
+
+TEST(GuardWatch, EveryTextAboutTwinsFitsOneMessage) {
+  char text[cmdch::MAX_MESSAGE_LEN];
+  for (int sign = guard::TWIN_STRANGER; sign <= guard::TWIN_COPIED; sign++) {
+    for (int security = guard::SECURITY_OPEN; security <= guard::SECURITY_WPA3; security++) {
+      guard::EvilTwin twin;
+      memset(&twin, 0, sizeof(twin));
+      snprintf(twin.name, sizeof(twin.name), "%s", std::string(32, 'W').c_str());
+      twin.sign = (uint8_t)sign;
+      memset(twin.address, 0xFF, 6);
+      twin.security = (uint8_t)security;
+      twin.expected_security = guard::SECURITY_WPA2;
+      twin.strongest_rssi = -128;
+      twin.channel = 13;
+      twin.last_frame_at = 0xFFFFFFFFu;
+      guard::describeTwin(twin, text, sizeof(text));
+      EXPECT_LE(strlen(text), 154u) << text;
+      guard::describeTwinGoingOn(twin, 0xFFFFFFFFu, text, sizeof(text));
+      EXPECT_LE(strlen(text), 154u) << text;
+      guard::describeTwinOver(twin, text, sizeof(text));
+      EXPECT_LE(strlen(text), 154u) << text;
+    }
+  }
+}
+
+// As for the tools: through the shared radio, as in the firmware.
+TEST(GuardWatch, ScanAndWatchWorkThroughTheSharedRadioToo) {
+  CaptureSink sink;
+  FakeRadio radio;
+  det::RadioShare share(radio);
+  det::RadioUser guard_user(share, 2, false);
+  FakeGuardStore store;
+  guard::GuardModule guard_module(guard_user, store);
+  cmdch::CommandChannel channel(sink, 154);
+  guard_module.begin();
+  channel.addModule(&guard_module);
+  uint32_t now = 1000;
+  auto run = [&](const char* command) {
+    channel.submit(command, strlen(command));
+    channel.loop(now);
+  };
+  auto pass = [&](uint32_t millis) {
+    for (uint32_t passed = 0; passed < millis; passed += 100) {
+      now += 100;
+      channel.loop(now);
+    }
+  };
+  channel.loop(now);
+  run("guard on");
+  run("guard scan");
+  for (int i = 0; i < 22; i++) {
+    radio.hearSighting(now, HOME, "Home", guard::SECURITY_WPA2, HOME_CLOCK, 6, -48);
+    pass(500);
+  }
+  run("guard watch 1");
+  ASSERT_EQ(1, guard_module.watched().count);
+  radio.hearSighting(now, STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, 6, -40);
+  pass(300);
+  ASSERT_EQ(sink.alerts().size(), 1u);
+  EXPECT_NE(sink.alerts()[0].find("evil twin of \"Home\": unknown transmitter 02:BA:D0:00:00:01"), std::string::npos);
 }

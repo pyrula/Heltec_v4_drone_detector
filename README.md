@@ -86,6 +86,9 @@ start).
 | `guard`, `guard on\|off` | state of WiFi attack detection; switching it on and off |
 | `guard list` | attacks going on now, attack tools nearby |
 | `guard autostart on\|off` | start after a restart |
+| `guard scan` | the WiFi networks heard now (the list comes after 10 s) |
+| `guard watch [n]`, `guard unwatch <n>` | watch network `n` of the last scan for somebody pretending to be it; the watched networks; stop watching one |
+| `guard learn <n>` | take watched network `n` in anew (after adding a repeater or replacing the router) |
 
 The full description of how it works, the requirements and the known limitations:
 [docs/requirements.md](docs/requirements.md).

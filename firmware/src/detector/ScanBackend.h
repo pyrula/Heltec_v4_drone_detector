@@ -6,6 +6,7 @@
 #include "../guard/GuardFrames.h"
 #include "../guard/GuardNetworks.h"
 #include "../guard/GuardTools.h"
+#include "../guard/GuardWatch.h"
 
 // Interfaces between the detector logic and the hardware, so the logic can be tested on a PC.
 
@@ -86,6 +87,15 @@ public:
     return false;
   }
   virtual void newNetworkCrowd(bool was_a_flood) { (void)was_a_flood; }
+  // ... and watching networks: the list to compare every announcement with, a scan of
+  // what is on the air, and what was noticed. False: this radio side does not do it.
+  virtual void setWatchList(const guard::WatchList& list) { (void)list; }
+  virtual bool startNetworkScan() { return false; }
+  virtual void finishNetworkScan(guard::ScanList& dest) { dest.count = 0; }
+  virtual bool takeWatch(guard::WatchReport& dest) {
+    (void)dest;
+    return false;
+  }
   // ... and the traces of known attack tools. False: this radio side does not look for them.
   virtual bool takeTools(guard::ToolReport& dest, uint32_t now_millis) {
     (void)dest;

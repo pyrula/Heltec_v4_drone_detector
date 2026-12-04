@@ -28,7 +28,7 @@ A requirement enters the project only when it meets at least one of these condit
 | Command channel | the `NodeCmd` channel in the MeshCore app: commands, answers, alerts | Done |
 | Stored data | contacts and channels survive a restart in the middle of a save | Done |
 | Drone detection | Remote ID over WiFi and Bluetooth, WiFi networks typical of drones | Done; the range measurement in the field waits for battery power |
-| WiFi attack detection | deauthentication flood, flood of fake networks, karma, impersonating a network | In progress: deauthentication flood, flood of fake networks, karma and known attack tools are done |
+| WiFi attack detection | deauthentication flood, flood of fake networks, karma, impersonating a network | In progress: deauthentication flood, flood of fake networks, karma, known attack tools and impersonating a watched network are done |
 | Battery power | a day of work in the field, protection of the battery | Planned |
 
 Hardware: Heltec WiFi LoRa 32 V4 (ESP32-S3 with external PSRAM memory). Base: MeshCore
@@ -287,7 +287,7 @@ detection and still transmits nothing.
 |---|---|---|
 | Forced disconnection of devices (deauthentication, disassociation) | Yes | The most common attack; also the opening move of capturing a password |
 | Flood of fake networks (beacon flood) | Yes | Dozens of new networks within seconds, or many networks sent by one transmitter |
-| Impersonating a chosen network (evil twin) | Planned | For networks on the watch list |
+| Impersonating a chosen network (evil twin) | Yes | For up to 4 networks on the watch list: the name from an unknown transmitter, a known transmitter with weaker protection, a copy of a known transmitter's address next to the original |
 | A transmitter answering to every network name asked for (karma) | Yes | One address under many network names; it is visible only while it has somebody to answer |
 | Known attack tools by what they leave in their frames | Yes | A Pwnagotchi nearby, a tool's own network under its default name, a few fake networks of a tool, and a hint in the other alerts. Patterns from the tools' source code |
 | Attacks on networks in the 5 GHz band | No | The radio is 2.4 GHz only |
@@ -311,7 +311,7 @@ detection and still transmits nothing.
 | G-10 | A series of forced disconnections concerning one network: an alert once a threshold of frames is passed within a short time | M | Done | Threshold: 10 frames heard within 5–10 s; 30 frames spread over many networks give a "many networks" alert. Repetitions of the same frame (same sequence number and retry flag) do not count towards the threshold |
 | G-11 | A disconnection addressed to all devices of a network at once is reported at a lower threshold | M | Done | Threshold: 4 frames within 5–10 s |
 | G-12 | Flood of fake networks: an alert when unusually many new networks appear within a short time | M | Done | Threshold: 20 new networks within 5–10 s, after 30 s of learning the surroundings |
-| G-13 | Impersonating a watched network: the same name from an unknown transmitter address, or with weaker protection than remembered | M | Planned | Needs the watch list (G-20…G-22) |
+| G-13 | Impersonating a watched network: the same name from an unknown transmitter address, or with weaker protection than remembered | M | Done | An alert from the first such frame, saying how the twin is protected compared with the real network. Each sign is reported and ends by itself. Protection is read from beacons and probe responses: open, WEP, WPA, WPA2, WPA3 (mixed WPA2/WPA3 counts as WPA2, "enhanced open" as open) |
 | G-14 | A transmitter answering with many different network names (karma): an alert when one transmitter address gives at least 4 different network names within 60 s | S | Done | Beacons and probe responses are counted; a hidden name does not count. Works from the first second. The attack goes on while the address keeps changing its name. The alert says `karma` |
 | G-15 | Flood of login attempts at one network | C | Planned | |
 | G-16 | Known attack tools are recognised by what they leave in their frames; the patterns are in one source file that is easy to extend | S | Done | `firmware/src/guard/ToolPatterns.cpp`, with the source of every pattern. Tools: Pwnagotchi, ESP32 Marauder, ESP8266 Deauther, aireplay-ng, bettercap, and the default network names of four more |
@@ -325,15 +325,17 @@ detection and still transmits nothing.
 
 | ID | Requirement | Prio | Status | Notes |
 |---|---|---|---|---|
-| G-20 | `guard scan` shows the networks heard now: name, channel, signal strength, whether protected | M | Planned | |
-| G-21 | `guard watch <n>` adds a network from that list to the watched ones, together with all its transmitters heard at that moment; `guard watch` shows the list, `guard unwatch <n>` removes one | M | Planned | |
-| G-22 | The watch list is remembered and survives a restart and a loss of power | M | Planned | |
+| G-20 | `guard scan` shows the networks heard now: name, channel, signal strength, protection, number of transmitters | M | Done | The list comes after 10 s as an ordinary message: the 16 strongest networks. Names of other people's networks are shown only on this command and kept in memory until the next scan, never stored |
+| G-21 | `guard watch <n>` adds a network from that list to the watched ones, together with all its transmitters heard at that moment; `guard watch` shows the list, `guard unwatch <n>` removes one | M | Done | Up to 4 networks, up to 8 transmitters each (a router and its repeaters). Watching a network that is on the list already takes it in anew |
+| G-22 | The watch list is remembered and survives a restart and a loss of power | M | Done | In the same protected record as the settings of `guard`; a record written by version 0.3.0 is read as an empty list. Checked on the module by a restart; a loss of power during a save in the PC tests of the record |
+| G-23 | Impersonating with a copied address: a watched transmitter heard with two different clocks in turns | S | Done | Every transmitter writes its own clock into its announcements (see G-18); a copy of its address has another. An alert after 3 changes of the clock, each within 30 s of the one before; a router that restarts changes its clock once and is not reported |
+| G-24 | `guard learn <n>`: a watched network is taken in anew – the transmitters heard during the next 10 s and their protection replace what was remembered | S | Done | After adding a repeater or replacing the router, so that the alert does not come back. A network that is not heard keeps what was remembered |
 
 ### Alerts and the log
 
 | ID | Requirement | Prio | Status | Notes |
 |---|---|---|---|---|
-| G-30 | The alert says: kind of attack, name and address of the network, channel, number of frames, signal strength | M | In progress | Without the network name for now. For disconnections it also gives the direction of the frames (`from the network`, `from devices`, `both ways`) and the reason code |
+| G-30 | The alert says: kind of attack, name and address of the network, channel, number of frames, signal strength | M | In progress | Alerts about disconnections give the address without the network name for now; alerts about a watched network give its name. For disconnections it also gives the direction of the frames (`from the network`, `from devices`, `both ways`) and the reason code |
 | G-31 | After the attack stops a summary comes: duration, total number of frames, strongest signal | M | Done | After 30 s of quiet |
 | G-32 | An attack that goes on does not bury the user in alerts: a reminder every 5 minutes (a tool nearby: every 30 minutes); a shared limit of 6 alerts per minute with drone detection | M | Done | The reminders were checked in the PC tests only |
 | G-33 | `guard log` shows the latest events; the log survives a restart | S | Planned | |
@@ -357,6 +359,27 @@ node: WIFI ATTACK: fake networks, like ESP32 Marauder ("rick roll" list), 8 netw
 node: WIFI ATTACK: fake networks from a tool (frames numbered alike), 5 networks, ch 2, rssi -35, e.g. "TEST-FLOOD-003"
 node: WIFI ATTACK: network flood, 15 networks from one transmitter, like ESP32 Marauder, ch 11, rssi -33, e.g. "TEST-FLOOD-052"
 node: WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 18 frames in 3 s, both ways, reason 7, like aireplay-ng, rssi -34
+node: WIFI ATTACK: evil twin of "TEST-WATCH": unknown transmitter 02:47:55:45:00:01 ch 6, rssi -34, open (yours: WPA2)
+node: WIFI ATTACK: evil twin of "TEST-WATCH": unknown transmitter 02:47:55:45:00:01 ch 6, rssi -34, WPA2 like yours
+node: WIFI ATTACK: evil twin of "TEST-WATCH": its transmitter 02:47:55:41:52:44 ch 6, rssi -34, is now open instead of WPA2
+node: WIFI ATTACK: evil twin of "TEST-WATCH": copy of its transmitter 02:47:55:41:52:44 ch 2 (two clocks), rssi -35
+node: WIFI ATTACK over: evil twin of "TEST-WATCH", lasted 28s, copy of transmitter 02:47:55:41:52:44 ch 2, strongest rssi -33
+```
+
+Watching a network (G-20…G-24):
+
+```
+> guard scan
+node: Scanning for 10 s: the list follows
+node: 1. "TEST-WATCH" ch 6, -34, WPA2
+      2. "Cafe" ch 11, -50, WPA2, 2 transmitters
+      3. "Guest" ch 2, -63, open
+      guard watch <number> to watch one
+> guard watch 1
+node: Watching "TEST-WATCH": WPA2, 1 transmitter
+> guard learn 1
+node: Learning "TEST-WATCH" anew: listening for 10 s
+node: Learned "TEST-WATCH": WPA2, 2 transmitters
 ```
 
 How one transmitter is recognised (G-18): every beacon of a network carries the clock of its
@@ -365,6 +388,15 @@ many networks has a single shared one – on ESP32 chips, on which many such too
 written by the chip itself, whatever the program prepared. Measured: the networks of one
 transmitter agree to the microsecond; the closest real networks differed by 8 ms. `guard` shows in
 its state how many networks at most share one clock now (`most sharing a clock: 3`).
+
+How a twin of a watched network is recognised (G-13, G-23). For a watched network the module
+remembers its name, the addresses of its transmitters and its protection. Every announcement under
+that name is compared with it, where the frames arrive from the radio. A twin set up next to the
+real network has to differ in something: its address is not among the remembered ones (the usual
+case), or it copies the address but announces the network as open (nobody but the owner knows the
+password), or it copies everything – then the address is heard with two clocks in turns, the
+router's and the copy's. Each of the three signs is followed by itself: it gets its own alert, its
+own reminder and its own summary when it stops. `guard` shows the number of watched networks.
 
 How karma is recognised (G-14): devices look for networks they know by calling them by name. An
 ordinary access point answers only to its own name. A "karma" transmitter answers to every name, so
@@ -399,7 +431,7 @@ name: one or two of them cause nothing.
 | G-40 | The module only receives, also when detecting attacks | M | Done | |
 | G-41 | A flood of frames does not worsen drone detection | M | Done | Trial: 300 frames/s on channel 6 together with the test drone – both alerts, the queue of drone frames at most 5 of 256 |
 | G-42 | Tables in external memory; free internal memory in the Bluetooth version does not fall below 40 kB | M | Done | The table of 1024 networks takes 16 kB of external memory |
-| G-43 | Logic independent of the hardware, with PC tests, including a test with random data | M | In progress | Grows with each further kind of attack |
+| G-43 | Logic independent of the hardware, with PC tests, including a test with random data | M | In progress | Grows with each further kind of attack. The random test also scans, watches, learns and feeds announcements of watched names from known and unknown transmitters |
 | G-44 | False-alarm trial: a night of work in ordinary surroundings without alerts, or with alerts that can be explained | M | Planned | |
 
 ### Known limitations
@@ -431,6 +463,19 @@ name: one or two of them cause nothing.
   A default network name can be changed with one setting, and anybody can name a network `pwned`.
   A Pwnagotchi hops through the channels as the module does: it may take a while until one of its
   announcements is heard.
+- G-13, G-23: only networks on the watch list are compared, and only in the 2.4 GHz band – a twin
+  on 5 GHz is not heard. A twin that copies the name, the address and the protection of a network
+  whose real transmitter is not within hearing (switched off, or far away) has one clock and is not
+  recognised. Two clocks need both transmitters to be heard in turns, at least 3 changes within
+  30 s each: it was checked with an access point from a computer and the copy next to it, not at the
+  edge of the range. A router that changes its own address or lowers its protection (a guest
+  mode, a firmware update) is reported until `guard learn`. A network with more than 8 transmitters
+  within hearing keeps the 8 loudest; the others would be reported as unknown. A hidden network
+  cannot be watched: it has no name to compare. `guard watch` and `guard learn` take in whatever
+  announces the name at that moment, a twin included: they are for a moment without an alert.
+- G-20: a scan lasts 10 s on hopping channels: a weak or rarely announcing network may be missing
+  from the list or show fewer transmitters than it has; then `guard scan` again, or `guard learn`
+  later. The protection shown is what the network announces, not a test of it.
 - Checked only with the test transmitter, not with real attack tools.
 
 ## 4. Battery power (planned)
@@ -470,8 +515,8 @@ attack. How to use them: [../tools/README.md](../tools/README.md).
 | T-03 | "Possible drone" test: an access point from a computer with a network name matching a drone pattern | S | Done | |
 | T-04 | The transmitters use an openly test identifier (`TEST-…`) and work only for the time of the trials | M | Done | The transmitter broadcasts nothing without the `start` command and stops by itself after the given time |
 | T-06 | The test transmitter can pretend to be a drone's network: it announces a network with a given name and address prefix, also with a hidden name | M | Done | |
-| G-50 | The test transmitter sends test frames of attacks: disconnections, flood of networks, a network with a watched name, "karma" answers | M | In progress | Done: disconnections, flood of networks, "karma" answers (12 `TEST-KARMA-…` names from one made-up address, to a made-up device), and the traces of known tools: an announcement like a Pwnagotchi's (named `TEST-HELTEC`), the running numbers and the "rick roll" list of ESP32 Marauder, reason code and pairs of the ESP8266 Deauther. The frames concern only made-up networks nobody is connected to |
-| G-51 | Test network to watch: an access point from a computer | S | Planned | The tool exists already (`tools/hotspot.ps1`) |
+| G-50 | The test transmitter sends test frames of attacks: disconnections, flood of networks, a network with a watched name, "karma" answers | M | Done | Disconnections, flood of networks, "karma" answers (12 `TEST-KARMA-…` names from one made-up address, to a made-up device), the traces of known tools: an announcement like a Pwnagotchi's (named `TEST-HELTEC`), the running numbers and the "rick roll" list of ESP32 Marauder, reason code and pairs of the ESP8266 Deauther; and for watched networks: its own network announced as WPA2 or open, and a second network under the same name from another address (made-up, or a given one). The frames concern only made-up networks nobody is connected to |
+| G-51 | Test network to watch: an access point from a computer | S | Done | `tools/hotspot.ps1`: the Windows mobile hotspot under a test name; used as the real network whose address the test transmitter copies (G-23). Windows switches it off by itself after 5 minutes without a connected device |
 
 ## Out of scope
 

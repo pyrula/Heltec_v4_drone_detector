@@ -20,6 +20,7 @@ Python has it:
 | `save_interrupt_test.py` | resets the module in the middle of a save of its contacts, at chosen moments, and checks that no contact is lost (adds and removes one test contact) |
 | `channel_save_check.py` | makes the module save its channels into both copies of the file, restarts it and compares the channels |
 | `alert_watch.py` | commands, then listening to everything the module sends |
+| `watch_masked.ps1` | the same, with the names and addresses of other people's networks hidden (for `guard scan` in notes and reports) |
 | `cmd_channel_usb_test.py`, `detector_usb_test.py` | hardware tests of the command channel and of the scanning engine |
 | `alert_latency.py`, `detect_latency.py`, `latency_watch.py`, `response_times.py`, `time_commands.py` | timing measurements: from transmission to alert, answer time, pauses of the main loop |
 | `serial_probe.py`, `enter_bootloader.py` | diagnostics of the USB port and entering the flashing mode |
@@ -32,9 +33,11 @@ press RST.
 `rid_transmitter\` – a separate program (not MeshCore) that sends signals for testing the detector:
 the Remote ID of a made-up drone (WiFi, Bluetooth), a "drone's" network without Remote ID,
 disconnection frames about a made-up network, a flood of made-up networks, "karma" answers from a
-made-up address, and what known attack tools leave in their frames (an announcement like a
-Pwnagotchi's, the running numbers and a name list of ESP32 Marauder). It transmits nothing until it gets `start`, and stops by itself after the given
-time. The commands are described at the top of `rid_transmitter\src\main.cpp`.
+made-up address, what known attack tools leave in their frames (an announcement like a
+Pwnagotchi's, the running numbers and a name list of ESP32 Marauder), and an "evil twin": a second
+network under the name of its own, from another address. It transmits nothing until it gets
+`start`, and stops by itself after the given time (at most 600 s). The commands are described at
+the top of `rid_transmitter\src\main.cpp`.
 
 ```
 scripts\setup.cmd                                   (MeshCore: the board definition)
@@ -55,6 +58,19 @@ python scripts\esptool_s3.py --chip esp32s3 --port COM5 write_flash 0x0 bootload
 
 Control: `rid_tx.py COM5 "set flood on" "start 20"`; longer transmissions: `rid_tx_long.py`.
 
+Trying the watch of networks (requirements G-13, G-20…G-24):
+
+```
+rid_tx.py COM5 "set ssid TEST-WATCH" "set netsec wpa2" "set net on" "start 600"
+watch_masked.ps1 COM3 14 "guard scan"                     (find TEST-WATCH in the list)
+watch_masked.ps1 COM3 60 "guard watch 1" "tx:COM5:set twin on"       (unknown transmitter)
+rid_tx.py COM5 "set twin off" "set netsec open"                      (weaker protection)
+```
+
+A copied address needs a real network next to the transmitter: `hotspot.ps1 start "TEST-HOTSPOT"`,
+watch it, then `set ssid TEST-HOTSPOT`, `set net off`, `set twinsec wpa2`,
+`set twinaddr <address of the hotspot>`, `set twin on`, `start 30`.
+
 ## Bluetooth from a computer
 
 `ble_scan.py` (whether the module is visible over Bluetooth), `ble_rid_transmitter.py` (Remote ID
@@ -70,7 +86,7 @@ tools\.venv\Scripts\python tools\ble_scan.py
 
 | File | What for |
 |---|---|
-| `hotspot.ps1` | a WiFi access point from the computer – a test network (requirement G-51) |
+| `hotspot.ps1` | a WiFi access point from the computer – a test network (requirement G-51); Windows switches it off after 5 minutes without a connected device |
 | `rid_vectors\` | Remote ID test vectors produced with the reference implementation (`make_vectors.sh`, in WSL) |
 | `analysis\strict_warnings.sh` | compilation with a strict set of warnings |
 | `analysis\stack_and_sizes.sh` | stack use of functions and sizes of structures |
