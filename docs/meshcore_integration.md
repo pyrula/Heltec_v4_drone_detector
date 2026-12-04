@@ -11,7 +11,7 @@ and nothing from this project is copied into it apart from the two things descri
 | Item | Where in this project | What it does |
 |---|---|---|
 | Pinned MeshCore version | `firmware\meshcore\VERSION` | repository address, release tag (`companion-v1.19.0`) and its commit |
-| Patch | `firmware\meshcore\hooks.patch` | 34 lines in `examples/companion_radio/MyMesh.cpp`, `MyMesh.h` and `DataStore.cpp`: three places where the companion calls the module, and the places where it opens its contacts and channels files |
+| Patch | `firmware\meshcore\hooks.patch` | 37 lines in `examples/companion_radio/MyMesh.cpp`, `MyMesh.h` and `DataStore.cpp`: three places where the companion calls the module, and the places where it opens its contacts and channels files |
 | PlatformIO environments | `firmware\meshcore\variants\heltec_v4_detector\platformio.ini` | build definitions; it goes into `variants\` in MeshCore, because MeshCore reads every `variants\*\platformio.ini` by itself |
 | Module code | `firmware\src\` | **stays where it is**; the environments file points at it with a relative path (`module_dir`) |
 
@@ -45,8 +45,9 @@ scripts\flash.cmd -Port COM3
    - `heltec_v4_detector_ble_full.bin`, `…_usb_full.bin` – the full image (bootloader, partition
      table, application).
 
-   The first build downloads libraries and takes a few minutes per variant; later ones a dozen or
-   so seconds. `-Variant ble` or `-Variant usb` builds one variant, `-Clean` builds from scratch.
+   The first build downloads libraries and takes a few minutes per variant; later ones under a
+   minute. `-Variant ble` or `-Variant usb` builds one variant, `-Clean` builds from scratch.
+   The module itself is compiled anew for every variant, every time (see the warning in chapter 3).
 3. **`flash`** – see chapter 5.
 
 The `.cmd` files run the `.ps1` scripts of the same name; they are there so that PowerShell settings
@@ -85,6 +86,15 @@ Result: `meshcore/.pio/build/heltec_v4_companion_radio_ble_det/firmware.bin`. Th
 pio run -d meshcore -e heltec_v4_companion_radio_ble_det -t mergebin
 ```
 
+**When you build more than one environment by hand, delete `meshcore/.pio/build/firmware` before
+each build.** The module's sources lie outside the MeshCore project, and PlatformIO keeps their
+object files in that one folder for all environments. The Bluetooth and the USB firmware are built
+with different settings and lay out MeshCore's data differently; without the deletion an
+environment links objects that another one compiled, with no error from the compiler or linker.
+`scripts\build.cmd` does the deletion itself. As a second line of defence the module compares, at
+its start, the layout it was compiled for with the one the firmware has, and stays switched off
+when they differ (`status` then says `BUILD ERROR`, or the `NodeCmd` channel does not appear).
+
 If MeshCore lies somewhere other than in `meshcore/` in this project, correct one line in the copied
 file `meshcore/variants/heltec_v4_detector/platformio.ini` – the path to `firmware/src` counted
 **from the MeshCore folder**:
@@ -96,7 +106,8 @@ module_dir = ../firmware/src
 
 ## 4. What the patch changes
 
-Three calls in `MyMesh.cpp`, declarations in `MyMesh.h`, and the file names in `DataStore.cpp`.
+Three calls and one constant in `MyMesh.cpp`, declarations in `MyMesh.h`, and the file names in
+`DataStore.cpp`.
 Should the patch not fit a new version of MeshCore, they can be applied by hand:
 
 | Place in `MyMesh.cpp` | Added | What for |
@@ -104,6 +115,7 @@ Should the patch not fit a new version of MeshCore, they can be applied by hand:
 | `MyMesh::begin()`, after `_store->loadChannels(this);` | `setupCmdChannel();` | creating or finding the `NodeCmd` channel, starting the modules |
 | `MyMesh::handleCmdFrame()`, sending text to a channel, the branch after the `txt_type` check | `else if (interceptCmdChannelMsg(channel_idx, text, len - i)) { writeOKFrame(); }` | text typed on the command channel is carried out locally and is **not transmitted** by the radio |
 | `MyMesh::loop()`, after the CLI handling | `loopCmdChannel();` | the modules' work in the main loop |
+| top of the file, after `#include "MyMesh.h"` | `extern const size_t MYMESH_SIZE_AS_BUILT = sizeof(MyMesh);` | lets the module notice that it was compiled for another variant (`firmware\src\cmd_channel\BuildCheck.h`) |
 
 `MyMesh.h` gains the declarations of these functions and of `deliverCmdChannelText()` and
 `getOfflineQueueLen()`. Their bodies are in `firmware\src\cmd_channel\MyMeshCmdChannel.cpp` – the
@@ -217,4 +229,5 @@ Further checks: `tools\analysis\strict_warnings.sh` (strict compiler warnings),
 | `build`: cannot find `MyMesh.h` or the module's files | wrong `module_dir` path in `meshcore\variants\heltec_v4_detector\platformio.ini`; `setup` writes it anew |
 | `flash`: "does not exist" | `scripts\build.cmd` first |
 | No port or no answer after flashing | press RST |
+| `status` says `BUILD ERROR`, or the `NodeCmd` channel is missing after a build by hand | object files of another environment were linked in: delete `meshcore/.pio/build/firmware` and build again (chapter 3) |
 | `test`: no `g++` or `git` | in WSL: `sudo apt install g++ git` |

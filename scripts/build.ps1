@@ -47,6 +47,14 @@ foreach ($name in $variants) {
     if ($Clean) {
         Invoke-Checked "pio clean" { & $pio run -d $meshcore -e $environment -t clean }
     }
+    # The module's sources lie outside MeshCore, and PlatformIO puts their object files into
+    # one folder that all environments share. An environment would link what another one
+    # compiled with other settings (the Bluetooth and the USB firmware lay out MeshCore's data
+    # differently) and take it for its own. So the module is compiled anew for every variant.
+    $sharedObjects = Join-Path $meshcore ".pio\build\firmware"
+    if (Test-Path $sharedObjects) {
+        Remove-Item $sharedObjects -Recurse -Force
+    }
     Invoke-Checked "pio run" { & $pio run -d $meshcore -e $environment }
     Invoke-Checked "pio mergebin" { & $pio run -d $meshcore -e $environment -t mergebin }
 

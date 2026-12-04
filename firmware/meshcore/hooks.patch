@@ -67,10 +67,18 @@ index 06c56a7..5701e92 100644
  }
  
 diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
-index 2ca0c97..7bba599 100644
+index 2ca0c97..388c165 100644
 --- a/examples/companion_radio/MyMesh.cpp
 +++ b/examples/companion_radio/MyMesh.cpp
-@@ -990,6 +990,9 @@ void MyMesh::begin() {
+@@ -1,4 +1,7 @@
+ #include "MyMesh.h"
++#ifdef WITH_CMD_CHANNEL
++extern const size_t MYMESH_SIZE_AS_BUILT = sizeof(MyMesh);   // the module checks it was compiled for the same layout
++#endif
+ 
+ #include <Arduino.h> // needed for PlatformIO
+ #ifdef ENABLE_WIFI_INTERFACE
+@@ -990,6 +993,9 @@ void MyMesh::begin() {
    bootstrapRTCfromContacts();
    addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure public channel
    _store->loadChannels(this);
@@ -80,7 +88,7 @@ index 2ca0c97..7bba599 100644
  
    radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
    radio_driver.setTxPower(_prefs.tx_power_dbm);
-@@ -1177,6 +1180,10 @@ void MyMesh::handleCmdFrame(size_t len) {
+@@ -1177,6 +1183,10 @@ void MyMesh::handleCmdFrame(size_t len) {
  
      if (txt_type != TXT_TYPE_PLAIN) {
        writeErrFrame(ERR_CODE_UNSUPPORTED_CMD);
@@ -91,7 +99,7 @@ index 2ca0c97..7bba599 100644
      } else {
        ChannelDetails channel;
        bool success = getChannel(channel_idx, channel);
-@@ -2604,6 +2611,9 @@ void MyMesh::loop() {
+@@ -2604,6 +2614,9 @@ void MyMesh::loop() {
      checkCLIRescueCmd();
  #endif
    }

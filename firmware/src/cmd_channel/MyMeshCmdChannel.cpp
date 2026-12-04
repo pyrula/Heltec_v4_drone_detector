@@ -12,6 +12,7 @@
 
 #include <string.h>
 
+#include "BuildCheck.h"
 #include "CommandChannel.h"
 #include "SystemModule.h"
 
@@ -77,6 +78,13 @@ int MyMesh::createCmdChannel() {
 }
 
 void MyMesh::setupCmdChannel() {
+  if (!builtForThisFirmware()) {
+    // Reading MyMesh's data at the places of another variant would do harm: the module
+    // stays out of it altogether and the firmware works as a plain companion.
+    Serial.println("Detector module DISABLED: its object files were built for another firmware variant. "
+                   "Build again with scripts/build.cmd.");
+    return;
+  }
   if (findCmdChannelIdx() < 0) {
     createCmdChannel();
   }
@@ -88,10 +96,16 @@ void MyMesh::setupCmdChannel() {
 }
 
 void MyMesh::loopCmdChannel() {
+  if (!builtForThisFirmware()) {
+    return;
+  }
   command_channel.loop(millis());
 }
 
 bool MyMesh::interceptCmdChannelMsg(uint8_t channel_idx, const char* text, int len) {
+  if (!builtForThisFirmware()) {
+    return false;
+  }
   ChannelDetails details;
   if (!getChannel(channel_idx, details)) {
     return false;
@@ -106,6 +120,9 @@ bool MyMesh::interceptCmdChannelMsg(uint8_t channel_idx, const char* text, int l
 }
 
 void MyMesh::deliverCmdChannelText(const char* text, bool notify_ui) {
+  if (!builtForThisFirmware()) {
+    return;
+  }
   int channel_idx = findCmdChannelIdx();
   if (channel_idx < 0) {   // deleted in the app while running
     channel_idx = createCmdChannel();

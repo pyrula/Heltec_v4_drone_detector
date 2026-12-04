@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "BuildCheck.h"
 #include "ModuleVersion.h"
 #include "MyMesh.h"   // the_mesh, board, radio_driver, FIRMWARE_VERSION
 #include "TwinFileHooks.h"
@@ -166,6 +167,11 @@ void SystemModule::status(cmdch::Reply& reply) {
   uint32_t minutes = (uptime_secs / 60) % 60;
 
   reply.printf("module %s | MeshCore %s (%s)", MODULE_VERSION, FIRMWARE_VERSION, FIRMWARE_BUILD_DATE);
+  if (!builtForThisFirmware()) {
+    // (this file alone was compiled for another variant: what it would read from MeshCore is not there)
+    reply.line("BUILD ERROR: status was built for another firmware variant; build again with scripts/build.cmd");
+    return;
+  }
   reply.printf("up %ud %02u:%02u, bat %.2f V", (unsigned)days, (unsigned)hours, (unsigned)minutes,
                board.getBattMilliVolts() / 1000.0f);
   bool unusual;
