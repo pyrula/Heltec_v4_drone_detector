@@ -1,57 +1,61 @@
-# Narzędzia testowe
+# Test tools
 
-Nie są częścią firmware. Służą do sprawdzania modułu z komputera i do wytwarzania sygnałów testowych.
+They are not part of the firmware. They serve to check the module from a computer and to produce
+test signals.
 
-## Rozmowa z modułem po USB
+## Talking to the module over USB
 
-Wymagają firmware w wariancie `usb` (`scripts\build.cmd -Variant usb`, `scripts\flash.cmd -Port COM3 -Variant usb`)
-i Pythona z biblioteką `pyserial` – ma ją Python PlatformIO:
+They need the firmware in the `usb` variant (`scripts\build.cmd -Variant usb`,
+`scripts\flash.cmd -Port COM3 -Variant usb`) and a Python with the `pyserial` library – PlatformIO's
+Python has it:
 
 ```
 %USERPROFILE%\.platformio\penv\Scripts\python.exe tools\run_commands.py COM3 "status" "det" "guard"
 ```
 
-| Plik | Do czego |
+| File | What for |
 |---|---|
-| `run_commands.py`, `send_command.py` | wysłanie komend na kanał `NodeCmd` i wypisanie odpowiedzi oraz alertów |
-| `reboot_check.py` | komendy, restart modułu, odczekanie, komendy – sprawdzanie, co przetrwało restart |
-| `alert_watch.py` | komendy, potem nasłuch wszystkiego, co moduł wyśle |
-| `cmd_channel_usb_test.py`, `detector_usb_test.py` | testy sprzętowe kanału komend i silnika skanowania |
-| `alert_latency.py`, `detect_latency.py`, `latency_watch.py`, `response_times.py`, `time_commands.py` | pomiary czasów: od nadania do alertu, czasu odpowiedzi, przerw pętli głównej |
-| `serial_probe.py`, `enter_bootloader.py` | diagnostyka portu USB i wejście w tryb wgrywania |
+| `run_commands.py`, `send_command.py` | sending commands to the `NodeCmd` channel and printing the answers and alerts |
+| `reboot_check.py` | commands, a restart of the module, a wait, commands – checking what survived the restart |
+| `alert_watch.py` | commands, then listening to everything the module sends |
+| `cmd_channel_usb_test.py`, `detector_usb_test.py` | hardware tests of the command channel and of the scanning engine |
+| `alert_latency.py`, `detect_latency.py`, `latency_watch.py`, `response_times.py`, `time_commands.py` | timing measurements: from transmission to alert, answer time, pauses of the main loop |
+| `serial_probe.py`, `enter_bootloader.py` | diagnostics of the USB port and entering the flashing mode |
 
-Zasady z praktyki: nie wysyłać komend dwoma narzędziami naraz; gdy moduł nie odpowiada, nacisnąć RST.
+Rules from practice: do not send commands with two tools at once; when the module does not answer,
+press RST.
 
-## Nadajnik testowy (drugi Heltec V4)
+## Test transmitter (a second Heltec V4)
 
-`rid_transmitter\` – osobny program (nie MeshCore) nadający sygnały do testów detektora:
-Remote ID zmyślonego drona (WiFi, Bluetooth), sieć „drona” bez Remote ID, ramki rozłączeń
-o zmyślonej sieci, zalew zmyślonych sieci. Niczego nie nadaje, dopóki nie dostanie `start`,
-i sam kończy po zadanym czasie. Opis komend jest na początku `rid_transmitter\src\main.cpp`.
+`rid_transmitter\` – a separate program (not MeshCore) that sends signals for testing the detector:
+the Remote ID of a made-up drone (WiFi, Bluetooth), a "drone's" network without Remote ID,
+disconnection frames about a made-up network, a flood of made-up networks, "karma" answers from a
+made-up address. It transmits nothing until it gets `start`, and stops by itself after the given
+time. The commands are described at the top of `rid_transmitter\src\main.cpp`.
 
 ```
-scripts\setup.cmd                                   (MeshCore: definicja płytki)
+scripts\setup.cmd                                   (MeshCore: the board definition)
 powershell -ExecutionPolicy Bypass -File tools\fetch_opendroneid.ps1
 pio run -d tools\rid_transmitter
 ```
 
-Wgranie na płytkę, na której nadajnik już jest:
+Flashing a board that already has the transmitter:
 `scripts\flash.cmd -Port COM5 -File tools\rid_transmitter\.pio\build\heltec_v4_rid_transmitter\firmware.bin`
 
-Pierwsze wgranie na inną płytkę wymaga też bootloadera i tablicy partycji (pliki z tego samego
-folderu `.pio\build\heltec_v4_rid_transmitter\`; `boot_app0.bin` jest w
+The first flash of another board also needs the bootloader and the partition table (files from the
+same folder `.pio\build\heltec_v4_rid_transmitter\`; `boot_app0.bin` is in
 `%USERPROFILE%\.platformio\packages\framework-arduinoespressif32\tools\partitions\`):
 
 ```
 python scripts\esptool_s3.py --chip esp32s3 --port COM5 write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 firmware.bin
 ```
 
-Sterowanie: `rid_tx.py COM5 "set flood on" "start 20"`, dłuższe nadawanie: `rid_tx_long.py`.
+Control: `rid_tx.py COM5 "set flood on" "start 20"`; longer transmissions: `rid_tx_long.py`.
 
-## Bluetooth z komputera
+## Bluetooth from a computer
 
-`ble_scan.py` (czy moduł jest widoczny po Bluetooth), `ble_rid_transmitter.py` (Remote ID nadawane
-z komputera), `ble_rid_publish_probe.py`. Potrzebują biblioteki `bleak`:
+`ble_scan.py` (whether the module is visible over Bluetooth), `ble_rid_transmitter.py` (Remote ID
+broadcast from the computer), `ble_rid_publish_probe.py`. They need the `bleak` library:
 
 ```
 python -m venv tools\.venv
@@ -59,16 +63,16 @@ tools\.venv\Scripts\pip install -r tools\requirements.txt
 tools\.venv\Scripts\python tools\ble_scan.py
 ```
 
-## Pozostałe
+## Other
 
-| Plik | Do czego |
+| File | What for |
 |---|---|
-| `hotspot.ps1` | punkt dostępu WiFi z komputera – sieć testowa (wymaganie G-51) |
-| `rid_vectors\` | wektory testowe Remote ID wytwarzane implementacją wzorcową (`make_vectors.sh`, w WSL) |
-| `analysis\strict_warnings.sh` | kompilacja z ostrym zestawem ostrzeżeń |
-| `analysis\stack_and_sizes.sh` | zużycie stosu funkcji i rozmiary struktur |
-| `analysis\fuzz\run_fuzz.sh` | długi test losowy całego modułu |
-| `analysis\fuzz\run_coverage.sh` | pokrycie kodu testami |
-| `analysis\check_tools.sh` | jakie narzędzia analizy są w tym WSL |
+| `hotspot.ps1` | a WiFi access point from the computer – a test network (requirement G-51) |
+| `rid_vectors\` | Remote ID test vectors produced with the reference implementation (`make_vectors.sh`, in WSL) |
+| `analysis\strict_warnings.sh` | compilation with a strict set of warnings |
+| `analysis\stack_and_sizes.sh` | stack use of functions and sizes of structures |
+| `analysis\fuzz\run_fuzz.sh` | a long random test of the whole module |
+| `analysis\fuzz\run_coverage.sh` | test coverage of the code |
+| `analysis\check_tools.sh` | which analysis tools this WSL has |
 
-Skrypty `.sh` uruchamia się w WSL albo na Linuksie, z dowolnego folderu.
+The `.sh` scripts are run in WSL or on Linux, from any folder.

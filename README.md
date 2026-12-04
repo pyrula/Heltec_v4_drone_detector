@@ -1,31 +1,34 @@
-# Heltec V4 – detektor dronów i ataków WiFi dla MeshCore
+# Heltec V4 – drone and WiFi attack detector for MeshCore
 
-Moduł rozszerzający oficjalny firmware **MeshCore companion** na płytce **Heltec V4** (ESP32-S3).
-Moduł działa dalej jak zwykły companion z oficjalną aplikacją MeshCore, a dodatkowo:
+A module that extends the official **MeshCore companion** firmware on the **Heltec V4** board
+(ESP32-S3). The board keeps working as an ordinary companion with the official MeshCore app, and in
+addition:
 
-- ma **kanał komend** `NodeCmd` – zwykły kanał w aplikacji, na którym pisze się komendy i dostaje
-  odpowiedzi oraz alerty (aplikacja pozostaje bez zmian);
-- **wykrywa drony**: Remote ID nadawane po WiFi i Bluetooth oraz sieci WiFi wyglądające na drona;
-- **wykrywa ataki na WiFi**: zalew ramek rozłączających urządzenia, zalew fałszywych sieci.
+- it has a **command channel**, `NodeCmd` – an ordinary channel in the app on which commands are
+  typed and answers and alerts arrive (the app stays unchanged);
+- it **detects drones**: Remote ID broadcast over WiFi and Bluetooth, and WiFi networks that look
+  like a drone;
+- it **detects WiFi attacks**: a flood of frames disconnecting devices, a flood of fake networks,
+  a transmitter answering to every network name (karma).
 
-Moduł wyłącznie nasłuchuje – niczego nie nadaje w WiFi ani Bluetooth.
+The module only listens – it transmits nothing over WiFi or Bluetooth.
 
-## Zależność: MeshCore
+## Dependency: MeshCore
 
-Ten projekt **nie zawiera** kodu MeshCore. Firmware powstaje z dwóch części:
+This project does **not** contain MeshCore code. The firmware is made of two parts:
 
-| Część | Skąd |
+| Part | Where from |
 |---|---|
-| MeshCore, wydanie `companion-v1.19.0` | pobierane przez `scripts\setup.cmd` do folderu `meshcore\` (poza repozytorium) |
-| Moduł detektora | ten projekt, folder `firmware\` |
+| MeshCore, release `companion-v1.19.0` | fetched by `scripts\setup.cmd` into the `meshcore\` folder (outside the repository) |
+| The detector module | this project, the `firmware\` folder |
 
-Wersja MeshCore jest przypięta w `firmware\meshcore\VERSION`. Styk obu części to mała łatka
-(23 linie w dwóch plikach MeshCore) i jeden plik konfiguracji budowania. Szczegóły i droga ręczna:
-[docs/integracja_meshcore.md](docs/integracja_meshcore.md).
+The MeshCore version is pinned in `firmware\meshcore\VERSION`. The two parts meet in a small patch
+(23 lines in two MeshCore files) and one build configuration file. Details and the manual way:
+[docs/meshcore_integration.md](docs/meshcore_integration.md).
 
-## Szybki start (Windows)
+## Quick start (Windows)
 
-Potrzebne: [Git](https://git-scm.com/download/win) i
+Needed: [Git](https://git-scm.com/download/win) and
 [PlatformIO Core](https://docs.platformio.org/en/latest/core/installation/).
 
 ```
@@ -33,61 +36,80 @@ scripts\build.cmd
 scripts\flash.cmd -Port COM3
 ```
 
-- `build` pobiera MeshCore (za pierwszym razem), łączy z nim moduł i buduje firmware. Wynik trafia
-  do folderu `build\`.
-- `flash` wgrywa wersję Bluetooth na moduł podłączony przez USB. Ustawienia, kontakty i kanały
-  modułu zostają.
+- `build` fetches MeshCore (the first time), joins the module with it and builds the firmware. The
+  result goes into the `build\` folder.
+- `flash` writes the Bluetooth version to a module connected over USB. The module's settings,
+  contacts and channels stay (one exception observed so far is described in the integration guide,
+  chapter 5).
 
-| Skrypt | Co robi |
+| Script | What it does |
 |---|---|
-| `scripts\setup.cmd` | pobiera MeshCore w przypiętej wersji, nakłada łatkę, instaluje konfigurację budowania; można uruchamiać wielokrotnie |
-| `scripts\build.cmd [-Variant ble\|usb\|both] [-Clean]` | buduje firmware (najpierw sam wywołuje `setup`) |
-| `scripts\flash.cmd -Port COMx [-Variant ble\|usb] [-Full]` | wgrywa firmware; `-Full` dla płytki bez MeshCore |
-| `scripts\test.cmd [-Filter 'Guard*']` | testy jednostkowe na PC (wymaga WSL z `g++` i `git`) |
+| `scripts\setup.cmd` | fetches MeshCore at the pinned version, applies the patch, installs the build configuration; can be run repeatedly |
+| `scripts\build.cmd [-Variant ble\|usb\|both] [-Clean]` | builds the firmware (calls `setup` first by itself) |
+| `scripts\flash.cmd -Port COMx [-Variant ble\|usb] [-Full]` | flashes the firmware; `-Full` for a board without MeshCore |
+| `scripts\test.cmd [-Filter 'Guard*']` | unit tests on a PC (needs WSL with `g++` and `git`) |
 
-Warianty: `ble` – aplikacja łączy się przez Bluetooth (do normalnego użycia), `usb` – przez kabel
-USB (do testów z komputera).
+Variants: `ble` – the app connects over Bluetooth (for normal use), `usb` – over a USB cable (for
+tests from a computer).
 
-Na Linuksie i macOS: kroki ręczne z instrukcji integracji oraz `bash scripts/run_tests.sh`.
+On Linux and macOS: the manual steps from the integration guide and `bash scripts/run_tests.sh`.
 
-## Układ projektu
+## Layout of the project
 
-| Folder | Zawartość |
+| Folder | Contents |
 |---|---|
-| `firmware\src\` | kod modułu: `cmd_channel\` (kanał komend), `detector\` (drony), `guard\` (ataki WiFi) |
-| `firmware\test\` | testy jednostkowe, uruchamiane na PC bez MeshCore i bez sprzętu |
-| `firmware\meshcore\` | styk z MeshCore: przypięta wersja, łatka, plik środowisk PlatformIO |
-| `scripts\` | przygotowanie, budowanie, wgrywanie, testy |
-| `tools\` | narzędzia testowe: rozmowa z modułem po USB, nadajnik testowy na drugim Heltecu, analiza kodu |
-| `docs\` | wymagania i stan projektu, instrukcja integracji z MeshCore |
-| `meshcore\`, `third_party\`, `build\` | pobierane lub tworzone przez skrypty, poza repozytorium |
+| `firmware\src\` | the module's code: `cmd_channel\` (command channel), `detector\` (drones), `guard\` (WiFi attacks) |
+| `firmware\test\` | unit tests, run on a PC without MeshCore and without hardware |
+| `firmware\meshcore\` | the joint with MeshCore: pinned version, patch, PlatformIO environments file |
+| `scripts\` | setup, building, flashing, tests |
+| `tools\` | test tools: talking to the module over USB, a test transmitter on a second Heltec, code analysis |
+| `docs\` | requirements and the state of the project, the guide to integrating with MeshCore |
+| `meshcore\`, `third_party\`, `build\` | fetched or created by the scripts, outside the repository |
 
-## Komendy modułu
+## The module's commands
 
-Wpisywane w aplikacji MeshCore na kanale `NodeCmd` (kanał pojawia się sam po pierwszym uruchomieniu).
+Typed in the MeshCore app on the `NodeCmd` channel (the channel appears by itself after the first
+start).
 
-| Komenda | Działanie |
+| Command | What it does |
 |---|---|
-| `help` | lista komend |
-| `ping`, `status` | sprawdzenie kanału; bateria, radio, liczniki, pamięć |
-| `testalert [s]` | próbny alert po zadanym czasie |
-| `det`, `det on\|off` | stan i włączanie wykrywania dronów |
-| `det list [n]`, `det log [all\|clear]` | drony słyszane teraz; wcześniejsze wykrycia |
-| `det autostart on\|off`, `det update <s>\|off` | start po restarcie; odstęp aktualizacji o dronie |
-| `det possible on\|off`, `det ignore [n\|clear]` | sieci wyglądające na drona; lista pomijanych |
-| `det selftest` | sprawdzenie dekodera i alertu |
-| `guard`, `guard on\|off` | stan i włączanie wykrywania ataków WiFi |
-| `guard list` | ataki trwające teraz |
-| `guard autostart on\|off` | start po restarcie |
+| `help` | list of commands |
+| `ping`, `status` | check of the channel; battery, radio, counters, memory |
+| `testalert [s]` | a trial alert after the given time |
+| `det`, `det on\|off` | state of drone detection; switching it on and off |
+| `det list [n]`, `det log [all\|clear]` | drones heard now; earlier detections |
+| `det autostart on\|off`, `det update <s>\|off` | start after a restart; interval of updates about a drone |
+| `det possible on\|off`, `det ignore [n\|clear]` | networks that look like a drone; the ignore list |
+| `det selftest` | check of the decoder and of the alert |
+| `guard`, `guard on\|off` | state of WiFi attack detection; switching it on and off |
+| `guard list` | attacks going on now |
+| `guard autostart on\|off` | start after a restart |
 
-Pełny opis działania, wymagań i znanych ograniczeń: [docs/wymagania.md](docs/wymagania.md).
+The full description of how it works, the requirements and the known limitations:
+[docs/requirements.md](docs/requirements.md).
 
-## Stan
+## State
 
-Projekt w budowie. Co jest gotowe, a co planowane – tabela „Stan projektu” na początku
-[docs/wymagania.md](docs/wymagania.md).
+The project is under construction. What is done and what is planned – the table "State of the
+project" at the beginning of [docs/requirements.md](docs/requirements.md).
 
-## Licencja
+## Versions
 
-[MIT](LICENSE). MeshCore, z którym moduł jest budowany, ma własną licencję (również MIT) i nie jest
-częścią tego repozytorium.
+The project follows [Semantic Versioning](https://semver.org/). The current version is in the
+[VERSION](VERSION) file, and every update published in this repository gets a new version, a
+`vX.Y.Z` tag and an entry in [CHANGELOG.md](CHANGELOG.md).
+
+While the version is below 1.0.0:
+
+- **MINOR** (0.**x**.0) – a new or changed function of the firmware: commands, alerts, what is
+  detected; also changes that are not compatible with the previous version;
+- **PATCH** (0.x.**y**) – fixes, documentation, tools and tests, without a change in what the
+  firmware is meant to do.
+
+This is the version of the module. The MeshCore version it is built with is pinned separately in
+`firmware\meshcore\VERSION`.
+
+## Licence
+
+[MIT](LICENSE). MeshCore, with which the module is built, has its own licence (also MIT) and is not
+part of this repository.

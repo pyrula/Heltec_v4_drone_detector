@@ -1,0 +1,203 @@
+# Integrating the module with MeshCore
+
+How to build, from this project and the official MeshCore, a companion firmware for the Heltec V4
+with the detector module built in, and how to flash it.
+
+## 1. How the two are joined
+
+The module is a separate project. MeshCore is its dependency: it is fetched at a specific version,
+and nothing from this project is copied into it apart from the two things described below.
+
+| Item | Where in this project | What it does |
+|---|---|---|
+| Pinned MeshCore version | `firmware\meshcore\VERSION` | repository address, release tag (`companion-v1.19.0`) and its commit |
+| Patch | `firmware\meshcore\hooks.patch` | 23 lines in `examples/companion_radio/MyMesh.cpp` and `MyMesh.h`: three places where the companion calls the module |
+| PlatformIO environments | `firmware\meshcore\variants\heltec_v4_detector\platformio.ini` | build definitions; it goes into `variants\` in MeshCore, because MeshCore reads every `variants\*\platformio.ini` by itself |
+| Module code | `firmware\src\` | **stays where it is**; the environments file points at it with a relative path (`module_dir`) |
+
+The whole patch is wrapped in `#ifdef WITH_CMD_CHANNEL`, so the other MeshCore firmwares (repeater,
+plain companion) build from the same tree unchanged.
+
+Build environments:
+
+| Environment | Contents |
+|---|---|
+| `heltec_v4_companion_radio_ble_det` | Bluetooth companion + command channel + detector + guard – **the project's firmware** |
+| `heltec_v4_companion_radio_usb_det` | the same with the app over a USB cable – for tests from a computer |
+| `heltec_v4_companion_radio_ble_cmd`, `…_usb_cmd` | the command channel alone, without the detector |
+
+## 2. The automatic way (Windows)
+
+Needed: [Git](https://git-scm.com/download/win),
+[PlatformIO Core](https://docs.platformio.org/en/latest/core/installation/) (the `pio` command).
+
+```
+scripts\setup.cmd
+scripts\build.cmd
+scripts\flash.cmd -Port COM3
+```
+
+1. **`setup`** clones MeshCore `companion-v1.19.0` into the `meshcore\` folder of this project,
+   checks that it is exactly the pinned commit, applies the patch and installs the environments
+   file. It can be run as often as you like – what is already in place stays.
+2. **`build`** calls `setup` and then PlatformIO. The result is in the `build\` folder:
+   - `heltec_v4_detector_ble.bin`, `heltec_v4_detector_usb.bin` – the application alone,
+   - `heltec_v4_detector_ble_full.bin`, `…_usb_full.bin` – the full image (bootloader, partition
+     table, application).
+
+   The first build downloads libraries and takes a few minutes per variant; later ones a dozen or
+   so seconds. `-Variant ble` or `-Variant usb` builds one variant, `-Clean` builds from scratch.
+3. **`flash`** – see chapter 5.
+
+The `.cmd` files run the `.ps1` scripts of the same name; they are there so that PowerShell settings
+need not be changed (by default Windows does not allow `.ps1` files to run).
+
+MeshCore somewhere other than `meshcore\`: `scripts\setup.cmd -MeshCorePath D:\somewhere\MeshCore`
+(and the same parameter for `build`). The clone must be on the same drive as the project.
+
+## 3. The manual way (any system)
+
+The same thing the scripts do. The commands are typed in the project folder. Checked on Windows;
+not tried on Linux and macOS (the paths in the environments file are relative and written with
+forward slashes, so they should need no changes).
+
+```
+git clone --depth 1 --branch companion-v1.19.0 https://github.com/meshcore-dev/MeshCore.git meshcore
+git -C meshcore apply ../firmware/meshcore/hooks.patch
+```
+
+Copy the folder `firmware/meshcore/variants/heltec_v4_detector` into `meshcore/variants/`:
+
+```
+cp -r firmware/meshcore/variants/heltec_v4_detector meshcore/variants/
+```
+
+Build:
+
+```
+pio run -d meshcore -e heltec_v4_companion_radio_ble_det
+```
+
+Result: `meshcore/.pio/build/heltec_v4_companion_radio_ble_det/firmware.bin`. The full image
+(`firmware-merged.bin` in the same folder) is made additionally by:
+
+```
+pio run -d meshcore -e heltec_v4_companion_radio_ble_det -t mergebin
+```
+
+If MeshCore lies somewhere other than in `meshcore/` in this project, correct one line in the copied
+file `meshcore/variants/heltec_v4_detector/platformio.ini` – the path to `firmware/src` counted
+**from the MeshCore folder**:
+
+```ini
+[detector]
+module_dir = ../firmware/src
+```
+
+## 4. What the patch changes
+
+Three calls in `MyMesh.cpp` and declarations in `MyMesh.h`. Should the patch not fit a new version
+of MeshCore, they can be applied by hand:
+
+| Place in `MyMesh.cpp` | Added | What for |
+|---|---|---|
+| `MyMesh::begin()`, after `_store->loadChannels(this);` | `setupCmdChannel();` | creating or finding the `NodeCmd` channel, starting the modules |
+| `MyMesh::handleCmdFrame()`, sending text to a channel, the branch after the `txt_type` check | `else if (interceptCmdChannelMsg(channel_idx, text, len - i)) { writeOKFrame(); }` | text typed on the command channel is carried out locally and is **not transmitted** by the radio |
+| `MyMesh::loop()`, after the CLI handling | `loopCmdChannel();` | the modules' work in the main loop |
+
+`MyMesh.h` gains the declarations of these functions and of `deliverCmdChannelText()` and
+`getOfflineQueueLen()`. Their bodies are in `firmware\src\cmd_channel\MyMeshCmdChannel.cpp` – the
+only file of the module that reaches inside MeshCore (a second one, `SystemModule.cpp`, reads data
+from it for the `status` command; `detector\DetectorSetup.cpp` takes the module's position and
+clock).
+
+## 5. Flashing the Heltec
+
+The module is connected with a USB cable; the port number shows in Device Manager (e.g. `COM3`).
+
+| Situation | Command | What happens |
+|---|---|---|
+| The module already has MeshCore (an update) | `scripts\flash.cmd -Port COM3` | the application alone is written at address `0x10000`; settings, contacts, channels and the detector's data stay |
+| A board with other firmware, or an empty one | `scripts\flash.cmd -Port COM3 -Full` | the full image is written from address `0`: bootloader, partition table, application |
+| The USB variant instead of Bluetooth | add `-Variant usb` | |
+| A file of your own | add `-File path\to\file.bin` | |
+
+Practical notes:
+
+- **`-Full` is not for updates.** The full image also overwrites the chip's small settings area
+  (NVS, addresses `0x9000`–`0xDFFF`), which holds, among other things, the Bluetooth pairings –
+  after such a flash the phone has to be paired again. The file system with MeshCore's data
+  (identity, contacts, channels) is not written. After other firmware it is worth erasing the whole
+  memory as well (`erase_flash` in esptool), because its data in the file system means nothing to
+  MeshCore.
+- `-Full` was not tried on the hardware (checked by comparison: the bootloader and the partition
+  table in the image are byte for byte the same as on a working module, the application is the same
+  as in the plain file).
+- After flashing the module restarts by itself. If it does not answer, **press RST once** – this is
+  sometimes needed.
+- If flashing cannot start: hold PRG (BOOT), press RST, release PRG and run the command again.
+- The script uses `scripts\esptool_s3.py`. It is PlatformIO's esptool with a fix for the built-in
+  USB port of the ESP32-S3: without it the chip may restart halfway through flashing.
+- Flashing restarts the module without warning it. Observed once during development: after a
+  series of flashes and restarts the module's contact list was shorter (350 contacts before, about
+  160 after). The cause is not confirmed; the suspicion is a restart while MeshCore was writing its
+  contacts file. The module's own files (settings, detection log) are written in a way that
+  survives this.
+
+By hand (the same thing the script does):
+
+```
+python scripts/esptool_s3.py --chip esp32s3 --port COM3 --baud 460800 --before default_reset --after hard_reset write_flash 0x10000 build/heltec_v4_detector_ble.bin
+```
+
+where `python` is PlatformIO's Python (`~/.platformio/penv/Scripts/python.exe` on Windows).
+
+## 6. After flashing
+
+1. Connect with the MeshCore app as with an ordinary companion.
+2. `NodeCmd` is on the list of channels. Type `help` on it.
+3. `det on` and `guard on` switch detection on; `det autostart on` and `guard autostart on` make it
+   start by itself after a restart.
+
+## 7. Tests on a PC
+
+Apart from three files that glue it to the hardware and to MeshCore, the module's code depends on
+nothing, so the tests need neither MeshCore nor the module:
+
+```
+scripts\test.cmd                    (Windows, through WSL)
+bash scripts/run_tests.sh           (Linux, macOS, WSL)
+```
+
+Needed: `g++` and `git` (in WSL: `sudo apt install g++ git`). The googletest library is fetched by
+itself into `third_party\`. The list of files compiled on the PC: `firmware\host_sources.txt`.
+
+Further checks: `tools\analysis\strict_warnings.sh` (strict compiler warnings),
+`tools\analysis\fuzz\run_fuzz.sh` (a long random test), `tools\analysis\fuzz\run_coverage.sh`
+(test coverage).
+
+## 8. Moving to a newer MeshCore version
+
+1. In `firmware\meshcore\VERSION` enter the new tag and its commit
+   (`git ls-remote https://github.com/meshcore-dev/MeshCore.git <tag>^{}` shows the commit).
+2. `scripts\setup.cmd` – switches the `meshcore\` clone to that version and tries to apply the patch.
+3. If the patch does not fit: apply the three calls by hand (chapter 4) and save a new patch:
+
+   ```
+   git -C meshcore diff -- examples/companion_radio/MyMesh.cpp examples/companion_radio/MyMesh.h > firmware/meshcore/hooks.patch
+   ```
+
+   (the file must have Unix line ends; in PowerShell use `cmd /c "git ... > ..."` instead of `>`).
+4. `scripts\build.cmd -Clean`, `scripts\test.cmd`, flashing and a trial on the module.
+5. Commit: `VERSION`, possibly `hooks.patch` and fixes to the module's code.
+
+## 9. When something does not work
+
+| Symptom | Cause and way out |
+|---|---|
+| `setup`: "hooks.patch does not fit this MeshCore" | the files `MyMesh.cpp`/`MyMesh.h` in the clone were changed, or it is another MeshCore version. `git -C meshcore checkout -- examples/companion_radio` undoes the changes; then `setup` again |
+| `setup`: "is at another version and has changes of its own" | the clone has changes of its own. Keep them, or run `scripts\setup.cmd -Force` |
+| `build`: cannot find `MyMesh.h` or the module's files | wrong `module_dir` path in `meshcore\variants\heltec_v4_detector\platformio.ini`; `setup` writes it anew |
+| `flash`: "does not exist" | `scripts\build.cmd` first |
+| No port or no answer after flashing | press RST |
+| `test`: no `g++` or `git` | in WSL: `sudo apt install g++ git` |

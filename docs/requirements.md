@@ -1,0 +1,421 @@
+# Requirements
+
+What the module is meant to do, and the state of every requirement. How to build and flash it:
+[meshcore_integration.md](meshcore_integration.md).
+
+| Status | Meaning |
+|---|---|
+| Done | built and checked on the hardware |
+| In progress | part of it works, the rest is being built |
+| Planned | agreed, not started yet |
+| Deferred | not in this version |
+
+Priorities: **M** – must have, **S** – should have, **C** – could have.
+
+## Principle: the module does not repeat the app
+
+A requirement enters the project only when it meets at least one of these conditions:
+
+1. **It works without the phone** – it collects data or reacts while the app is disconnected.
+2. **It works by itself** – it reports an event nobody asked about.
+3. **It uses hardware the app cannot see** – the module's WiFi and Bluetooth radio, extra sensors,
+   power circuits.
+
+## State of the project
+
+| Part | Scope | State |
+|---|---|---|
+| Command channel | the `NodeCmd` channel in the MeshCore app: commands, answers, alerts | Done |
+| Drone detection | Remote ID over WiFi and Bluetooth, WiFi networks typical of drones | Done; the range measurement in the field waits for battery power |
+| WiFi attack detection | deauthentication flood, flood of fake networks, karma, impersonating a network | In progress: deauthentication flood, flood of fake networks and karma are done |
+| Battery power | a day of work in the field, protection of the battery | Planned |
+
+Hardware: Heltec WiFi LoRa 32 V4 (ESP32-S3 with external PSRAM memory). Base: MeshCore
+`companion-v1.19.0`.
+
+## 1. Command channel
+
+An ordinary channel in the MeshCore app on which commands are typed to one's own module. The app
+needs no changes.
+
+| ID | Requirement | Status |
+|---|---|---|
+| K-01 | The `NodeCmd` channel is created by itself at the first start, with a random key | Done |
+| K-02 | Text sent on the channel is carried out as a command and is not transmitted over LoRa | Done |
+| K-03 | Answers and alerts arrive as messages on the same channel, from the sender `node` | Done |
+| K-04 | Alerts wait in a queue for the phone and show on the OLED screen while the phone is disconnected | Done |
+| K-05 | Commands work regardless of letter case, also with a `/` or `!` prefix | Done |
+| K-06 | Commands are accepted only from the owner's connected app, never from the radio | Done |
+| K-07 | Commands: `help`, `ping`, `status`, `testalert [s]` | Done |
+| K-08 | New functions come as separate modules, without reworking MeshCore files | Done |
+
+## 2. Drone detection
+
+### Purpose
+
+The module detects drones nearby by itself, without the phone, and reports them on the `NodeCmd`
+channel. It uses the WiFi and Bluetooth radio built into the board, which the MeshCore app cannot
+reach.
+
+### How it works
+
+1. After the command `det on` the module **only listens** to the 2.4 GHz band: WiFi frames on
+   channels 1–13 and Bluetooth advertisements. It transmits nothing.
+2. In the received frames it looks for **Remote ID**, the "number plate" a drone broadcasts in
+   plain text: identifier, position, height, speed and the position of the pilot.
+3. It also recognises **WiFi networks typical of drones** (by network name and by maker), which
+   catches some older and toy models without Remote ID.
+4. When a new drone appears, the module sends an **alert**. If it knows its own position, it gives
+   the distance and direction to the drone and to the pilot. Then it sends infrequent updates and a
+   note that the drone is gone.
+5. All of this also works with the phone disconnected: alerts wait in the queue and show on the
+   screen, and the history of detections is available with a command.
+
+### What it detects and what it does not
+
+| Kind of drone | Detected | Why |
+|---|---|---|
+| With Remote ID broadcast over 2.4 GHz WiFi or Bluetooth 4 | Yes, with the position of the drone and the pilot | An open, standardised signal |
+| With Remote ID only in the 5 GHz band | No | The board has a 2.4 GHz radio only |
+| With Remote ID only over Bluetooth 5 Long Range | Uncertain | Not checked; may conflict with the app's connection |
+| Without Remote ID, controlled over WiFi (older DJI, Parrot, toys) | Yes, as a "possible drone", without position | Recognised by network name and maker |
+| Without Remote ID, with its own radio link (DJI OcuSync, FPV, ELRS) | No | The WiFi/Bluetooth chip cannot receive this signal |
+
+In the EU, Remote ID has been mandatory since 1 January 2024 for drones of class C1 and above and
+in the specific category. Reception was checked only with a test transmitter and with the reference
+frames of the OpenDroneID project, not with a real drone.
+
+### Scanning
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| W-01 | Listening to WiFi on channels 1–13 of the 2.4 GHz band, hopping between channels | M | Done | |
+| W-02 | Channel 6 is visited more often than the others, because most Remote ID is broadcast there | S | Done | Channel 6 every third step, random dwell time of 90–149 ms |
+| W-03 | Listening to Bluetooth 4 advertisements alongside the app's connection | M | Done | |
+| W-04 | The module only receives: it sends no WiFi frames and no Bluetooth scan requests | M | Done | |
+| W-05 | Scanning does not break the connection with the app: 30 minutes of work without a disconnect, commands answer within 5 s | M | Done | 30-minute trial without a disconnect |
+| W-06 | Scanning does not worsen work in the MeshCore network: LoRa messages come and go as before | M | Done | Checked with the scan on and off |
+| W-07 | When the module connects to the app over WiFi instead of Bluetooth, the WiFi scan is unavailable and the command says why; the Bluetooth scan keeps working | M | In progress | |
+| W-08 | Experiment: receiving Bluetooth 5 Long Range without breaking the connection with the app | C | Planned | |
+
+### Control
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| S-01 | `det on` and `det off` switch detection on and off; the answer confirms the new state | M | Done | |
+| S-02 | After a restart detection is off by default, because it is resource-hungry | M | Done | |
+| S-03 | `det autostart on/off` decides whether detection starts by itself after a restart; the setting is stored permanently, default `off` | M | Done | |
+| S-04 | `det` without arguments shows the state: on or off, autostart, running time, the number of WiFi frames and Bluetooth advertisements examined, the number of objects visible now and the number of alerts | M | Done | |
+| S-05 | Economy mode (scanning with pauses) | S | Deferred | Returns together with battery power |
+| S-06 | `det wifi on/off` and `det ble on/off` switch off one of the radio sources | C | Done | |
+| S-07 | `help` shows the module's commands | M | Done | |
+| S-08 | The other settings (update interval, "possible drone" alerts, choice of radio) are stored permanently; `det on` itself is not | M | Done | |
+| S-10 | `det ch` shows the number of WiFi frames received on each channel | C | Done | Diagnostics of the hopping |
+| S-12 | `status` shows the cause of the last restart; after a restart caused by a voltage drop, a firmware crash or the watchdog the module sends a one-time alert about it | S | Done | The alert was checked by code review only |
+
+### Drones with Remote ID
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| R-01 | Reading Remote ID broadcast as a WiFi Beacon (ASTM F3411 / EN 4709-002) | M | Done | |
+| R-02 | Reading Remote ID broadcast as WiFi NAN on channel 6 | M | Done | |
+| R-03 | Reading Remote ID broadcast over Bluetooth 4 | M | Done | |
+| R-04 | Read from the messages: drone identifier, aircraft type, position, height, speed and course, position of the pilot or of the take-off point, operator identifier | M | Done | |
+| R-05 | Frames that are damaged or do not follow the standard are rejected and counted; they never cause an alert | M | Done | |
+| R-06 | A drone heard in several ways at once (WiFi and Bluetooth) is one object | S | Done | Joined by identifier. Known limitation: before Bluetooth delivers the identifier, an extra `noID-…` alert may go out; the objects merge afterwards |
+| R-07 | Reading the French variant of Remote ID | C | Planned | |
+| R-08 | Reading the older, proprietary DJI DroneID broadcast in WiFi frames | C | Planned | |
+
+### Drones without Remote ID – recognised by their WiFi network
+
+The module compares the name and address of every WiFi network it hears with a table of patterns:
+the **beginning of the network name** (e.g. `TELLO-`) and the **maker of the transmitter**, that is
+the first three bytes of the address assigned to a company in the IEEE registry. A matching network
+becomes a "possible drone" object. This also reacts to other devices of these makers and to any
+network named like a drone – hence the word "possible".
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| F-01 | A WiFi network matching a known drone pattern (network name or maker) is reported as a "possible drone" | S | Done | DJI, Ryze/Tello, Parrot, Skydio, 3DR, camera toys; without Autel and Yuneec (no reliable patterns) |
+| F-02 | Such a detection is clearly told apart from a certain one (Remote ID) in the alert and on the lists | S | Done | |
+| F-03 | The patterns are in one source file that is easy to extend | S | Done | `firmware/src/detector/DronePatterns.cpp` |
+| F-04 | `det possible on/off` switches alerts of this kind on and off, without affecting Remote ID | S | Done | |
+| F-05 | One of the two is enough for a report: a matching network name or a drone maker; the alert says what matched | S | Done | |
+| F-06 | A network with a hidden name from a drone maker is reported with its address instead of the name | S | Done | |
+| F-07 | A "possible drone" is tracked like a drone: an alert when it appears, updates and a note when it is gone. An update gives the signal strength now and before, and the time of observation | S | Done | There is no position, so the change of signal strength is the only hint whether it is coming closer |
+| F-08 | A "possible drone" is on `det list` and in `det log` with a clear mark; `det list <n>` shows the name, address, maker, channel and signal strength | S | Done | |
+| F-09 | With the table of 8 objects full, a "possible drone" never pushes out a drone with Remote ID | S | Done | Checked in the PC tests only |
+| F-10 | A network with the same address as a drone with Remote ID does not create a second object | S | Done | With different addresses there will be two objects |
+| F-11 | The same network is not reported again for 1 minute after it is gone; during that time it is tracked and visible on `det list` | S | Done | A short pause: a detected drone matters more than quiet at the edge of the range |
+| F-12 | `det ignore <n>` adds a visible network to the list of ignored ones (up to 8, stored permanently); `det ignore` shows the list, `det ignore clear` empties it | C | Done | For a permanent source of false alerts, e.g. a neighbour's camera from a drone maker |
+| F-13 | Names and addresses of networks that match no pattern are neither stored nor sent | M | Done | |
+| F-14 | Reading the network name is robust against damaged frames and has PC tests | M | Done | |
+
+Network name patterns (letter case does not matter):
+
+| Beginning of the network name | Description in the alert |
+|---|---|
+| `TELLO-` | DJI Tello |
+| `RMTT-` | DJI RoboMaster TT |
+| `Spark-` | DJI Spark |
+| `Mavic-`, `Mavic_`, `DJI-MAVIC3`, `DJI-MINI3-Pro-` | DJI Mavic / Mini |
+| `Phantom3_` | DJI Phantom 3 |
+| `BebopDrone`, `Bebop2` | Parrot Bebop |
+| `Anafi-` | Parrot Anafi |
+| `ardrone_`, `ardrone2_` | Parrot AR.Drone |
+| `SkyController` | Parrot (pilot) |
+| `SoloLink_` | 3DR Solo |
+| `FPV_WIFI_`, `YD-UFO-`, `YD_UFO_`, `XBM-720P-`, `Propel Sky Rider`, `Propel HD Video Drone`, `Sky Rider Vox-`, `360 Flight-`, `360-L Flight-` | camera toy (`toy drone`) |
+
+Makers recognised by address (IEEE registry as of 2026-12-02): SZ DJI Technology (10 prefixes,
+without the companies for cameras and gimbals), Parrot SA (5), Skydio (1). Sources of the patterns:
+makers' manuals, the configuration of the Kismet program, the IEEE registry.
+
+### Alerts and lists
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| A-01 | A new drone causes an immediate alert on the `NodeCmd` channel; with the phone disconnected the alert is also on the OLED screen | M | Done | |
+| A-02 | The alert contains: kind of detection, identifier, signal strength, position and height of the drone and position of the pilot, as far as the drone broadcasts them | M | Done | Pilot or take-off point, depending on what the drone broadcasts |
+| A-03 | When the module knows its own position, the alert gives the distance and direction to the drone and to the pilot; the direction as a compass point and a bearing in degrees | M | Done | On the module, at a distance of over 20 km: agrees with an independent calculation to 0.1 km; no trial at close range |
+| A-04 | The module's own position comes from GPS, and without it from the position set in the app | M | Done | Checked with the position set in the app; the GPS path was not checked separately |
+| A-05 | While the drone is visible, an update comes at most once every 60 s; `det update <seconds>` changes the interval, `det update off` switches updates off | M | Done | Range 10–3600 s; the setting is stored permanently |
+| A-06 | After 90 s without a signal a note comes that the drone is gone, with the time of observation and the smallest distance | S | Done | |
+| A-07 | `det list` shows the objects visible now; `det list <n>` all the data of one object | M | Done | |
+| A-08 | `det log` shows the latest detections with their age, also from the time the phone was disconnected | M | Done | `det log` – the latest 5, `det log all` – all 20, `det log clear` – empties it |
+| A-09 | The module tracks up to 8 objects at once; when there are more, the weakest one drops out and the omissions are counted | M | Done | Checked in the PC tests only |
+| A-10 | At most 6 alerts per minute in total, so as not to clog the message queue for the phone | M | Done | The limit is shared with attack detection |
+| A-11 | Alerts can also be passed on over LoRa to a chosen private channel, so that a sensor left in the field notifies other nodes | S | Deferred | |
+| A-12 | The detection log survives a restart and a loss of power: it is written to flash memory at every change, at most once every 30 s. After a restart the entries show their age if the clock was and is set, and otherwise `before restart:` | S | Done | Written to two files in turn, with a checksum: a loss of power during a write leaves the state from before the write |
+
+Examples:
+
+```
+node: DRONE 1581F5FJD239N00A (RID WiFi+BLE) rssi -71
+drone 52.22970,21.01220 height 84 m, 6.0 m/s
+310 m NE (42°) of you | pilot 450 m N (355°)
+```
+
+```
+node: DRONE 1581F5FJD239N00A: 180 m E (93°), height 60 m, rssi -64
+```
+
+```
+node: DRONE 1581F5FJD239N00A lost after 4m 10s, closest 120 m
+```
+
+```
+node: POSSIBLE DRONE: WiFi "TELLO-5A3F21" (DJI Tello) rssi -58
+node: POSSIBLE DRONE: hidden WiFi 60:60:1F:12:34:56 (maker DJI) rssi -70
+node: POSSIBLE DRONE "TELLO-5A3F21": rssi -52 (was -58), 2m 05s
+```
+
+The direction is given in two ways: a compass point and a bearing in degrees (0° = north,
+clockwise). On the OLED screen `deg` stands in place of the ° sign. Without a known position of the
+module the alert gives only the coordinates of the drone and the pilot.
+
+### General requirements
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| N-01 | Privacy: the module neither stores nor sends data of devices that are not a detection; only counters remain of the rest of the traffic | M | Done | |
+| N-02 | A drone broadcasting Remote ID within range is reported within 15 s | M | Done | At close range: 7.8 s at the slowest in 25 trials; the range is not measured |
+| N-03 | With the scan on, free internal memory does not fall below 40 kB (readable with the `status` command) | M | Done | In the Bluetooth version 51 kB at the lowest |
+| N-04 | With detection off, the WiFi radio is off and the module behaves like the ordinary firmware | M | Done | |
+| N-06 | The Remote ID decoder does not depend on the hardware and has PC tests on reference frames | M | Done | |
+| N-07 | `det selftest` passes reference frames through the whole path, from the decoder to the alert, without using the radio | S | Done | |
+| N-08 | The module is in separate files, and the changes in MeshCore files are short hooks under `#ifdef` | M | Done | 23 lines in two files |
+| N-09 | Reception is checked over the air with a test transmitter | M | Done | WiFi Beacon, NAN, Bluetooth 4 and a drone's network; without a real drone |
+
+### Known limitations
+
+- The 2.4 GHz band only. A drone broadcasting Remote ID only in 5 GHz or over its own radio link is
+  invisible.
+- The range has not been measured in the field; the board's 2.4 GHz antenna is small.
+- Remote ID data is declared by the drone itself and can be forged; the alert also gives the signal
+  strength.
+- The radio hops between channels: channel 6 is listened to for about a third of the time, each of
+  the others for about 6 %.
+- The current drawn with detection on has not been measured.
+
+## 3. WiFi attack detection
+
+### Purpose
+
+The module recognises typical attacks on WiFi networks within range by itself, without the phone,
+and reports them on the `NodeCmd` channel, as it does drones. It uses the same listening as drone
+detection and still transmits nothing.
+
+### How it works
+
+1. After the command `guard on` the module counts and analyses the WiFi management frames it
+   receives anyway on channels 1–13.
+2. It looks for patterns of attacks in them. The counting happens where the frames arrive from the
+   radio, so a flood of thousands of frames neither takes up memory nor disturbs drone detection.
+3. When it recognises an attack, it sends an **alert**: what is happening, which network it
+   concerns, on which channel and with what signal strength. It reminds of an attack that goes on
+   every 5 minutes, and after 30 s of quiet it sends a summary.
+4. It works together with drone detection and independently of it: the radio listens while at least
+   one of the two functions is on.
+
+### What it detects and what it does not
+
+| Attack | Detected | Notes |
+|---|---|---|
+| Forced disconnection of devices (deauthentication, disassociation) | Yes | The most common attack; also the opening move of capturing a password |
+| Flood of fake networks (beacon flood) | Yes | Dozens of new networks within seconds, or many networks sent by one transmitter |
+| Impersonating a chosen network (evil twin) | Planned | For networks on the watch list |
+| A transmitter answering to every network name asked for (karma) | Yes | One address under many network names; it is visible only while it has somebody to answer |
+| Known tools by their characteristic frames | Planned | |
+| Attacks on networks in the 5 GHz band | No | The radio is 2.4 GHz only |
+| Eavesdropping and other passive attacks | No | They transmit nothing |
+| WPS cracking, attacks in data frames | No | The module analyses management frames only |
+| Jamming with a signal that is not WiFi | No | It does not show as frames |
+
+### Control
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| G-01 | `guard on` / `guard off` switches attack detection on and off; `guard` shows the state and counters | M | Done | `guard list` shows the attacks going on now |
+| G-02 | `guard autostart on/off`: start after a restart, the setting is stored permanently | M | Done | |
+| G-03 | Every kind of detection can be switched off separately, the setting is stored permanently | S | Planned | For false alarms in a given environment |
+| G-04 | Works independently of drone detection: the radio listens while at least one of the functions is on; switching one off does not stop the other | M | Done | |
+
+### Attacks recognised
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| G-10 | A series of forced disconnections concerning one network: an alert once a threshold of frames is passed within a short time | M | Done | Threshold: 10 frames heard within 5–10 s; 30 frames spread over many networks give a "many networks" alert. Repetitions of the same frame (same sequence number and retry flag) do not count towards the threshold |
+| G-11 | A disconnection addressed to all devices of a network at once is reported at a lower threshold | M | Done | Threshold: 4 frames within 5–10 s |
+| G-12 | Flood of fake networks: an alert when unusually many new networks appear within a short time | M | Done | Threshold: 20 new networks within 5–10 s, after 30 s of learning the surroundings |
+| G-13 | Impersonating a watched network: the same name from an unknown transmitter address, or with weaker protection than remembered | M | Planned | Needs the watch list (G-20…G-22) |
+| G-14 | A transmitter answering with many different network names (karma): an alert when one transmitter address gives at least 4 different network names within 60 s | S | Done | Beacons and probe responses are counted; a hidden name does not count. Works from the first second. The attack goes on while the address keeps changing its name. The alert says `karma` |
+| G-15 | Flood of login attempts at one network | C | Planned | |
+| G-16 | Known tools by their characteristic frames | S | Planned | A table of patterns in one place, like the drone patterns |
+| G-17 | Flood of Bluetooth advertisements that cause pairing pop-ups | C | Planned | |
+| G-18 | Many networks from one transmitter: an alert when at least 10 different networks heard within about 10 s carry the same clock in their beacons | S | Done | Works from the first second, also for a flood already going on when `guard` is switched on and for lists shorter than 20 networks. The alert says `from one transmitter` |
+
+### Watched networks
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| G-20 | `guard scan` shows the networks heard now: name, channel, signal strength, whether protected | M | Planned | |
+| G-21 | `guard watch <n>` adds a network from that list to the watched ones, together with all its transmitters heard at that moment; `guard watch` shows the list, `guard unwatch <n>` removes one | M | Planned | |
+| G-22 | The watch list is remembered and survives a restart and a loss of power | M | Planned | |
+
+### Alerts and the log
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| G-30 | The alert says: kind of attack, name and address of the network, channel, number of frames, signal strength | M | In progress | Without the network name for now. For disconnections it also gives the direction of the frames (`from the network`, `from devices`, `both ways`) and the reason code |
+| G-31 | After the attack stops a summary comes: duration, total number of frames, strongest signal | M | Done | After 30 s of quiet |
+| G-32 | An attack that goes on does not bury the user in alerts: a reminder every 5 minutes; a shared limit of 6 alerts per minute with drone detection | M | Done | The reminder was checked in the PC tests only |
+| G-33 | `guard log` shows the latest events; the log survives a restart | S | Planned | |
+| G-34 | The alert shows on the OLED screen like drone alerts | M | Done | |
+
+Examples:
+
+```
+node: WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 14 frames in 2 s, both ways, reason 7, rssi -48
+node: WIFI ATTACK over: deauth flood on 02:47:55:41:52:44 ch 6, lasted 11s, 80 frames, from the network, reason 7, strongest rssi -50
+node: WIFI ATTACK: network flood, 28 new networks in 3 s, mostly ch 11, rssi -40, e.g. "TEST-FLOOD-026"
+node: WIFI ATTACK over: network flood, lasted 24s, 60 networks, mostly ch 11, strongest rssi -39
+node: WIFI ATTACK: network flood, 12 networks from one transmitter, ch 11, rssi -36, e.g. "TEST-FLOOD-003"
+node: WIFI ATTACK over: network flood, lasted 29s, 60 networks from one transmitter, ch 6, strongest rssi -48
+node: WIFI ATTACK: karma, 02:47:55:43:00:01 gives 5 network names, ch 6, rssi -52, e.g. "TEST-KARMA-05", "TEST-KARMA-04"
+node: WIFI ATTACK over: karma, 02:47:55:43:00:01, lasted 17s, 12 network names, ch 6, strongest rssi -50
+```
+
+How one transmitter is recognised (G-18): every beacon of a network carries the clock of its
+transmitter. Independent access points each have their own clock, while one device pretending to be
+many networks has a single shared one – on ESP32 chips, on which many such tools run, the clock is
+written by the chip itself, whatever the program prepared. Measured: the networks of one
+transmitter agree to the microsecond; the closest real networks differed by 8 ms. `guard` shows in
+its state how many networks at most share one clock now (`most sharing a clock: 3`).
+
+How karma is recognised (G-14): devices look for networks they know by calling them by name. An
+ordinary access point answers only to its own name. A "karma" transmitter answers to every name, so
+that the device connects to it by itself – so answers with one name after another come from a
+single address. Measured in ordinary surroundings (5 minutes, 7 transmitters, 185 answers): every
+transmitter gave exactly one name. Probe responses also enter the table of networks and the
+recognition of one transmitter (G-18), so a karma that changes its address with every name is
+reported as a flood of networks from one transmitter.
+
+### General requirements
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| G-40 | The module only receives, also when detecting attacks | M | Done | |
+| G-41 | A flood of frames does not worsen drone detection | M | Done | Trial: 300 frames/s on channel 6 together with the test drone – both alerts, the queue of drone frames at most 5 of 256 |
+| G-42 | Tables in external memory; free internal memory in the Bluetooth version does not fall below 40 kB | M | Done | The table of 1024 networks takes 16 kB of external memory |
+| G-43 | Logic independent of the hardware, with PC tests, including a test with random data | M | In progress | Grows with each further kind of attack |
+| G-44 | False-alarm trial: a night of work in ordinary surroundings without alerts, or with alerts that can be explained | M | Planned | |
+
+### Known limitations
+
+- The radio hops between channels, so it hears part of the frames: a continuous attack is noticed
+  within a few seconds, single infrequent frames may slip by. The channel given in the alert is the
+  channel of the loudest reception and at close range may be off by one.
+- It cannot tell where the attacker is – there is only the signal strength.
+- A router may disconnect a device by itself with a few frames; the thresholds are chosen not to
+  report that, but a false alert is possible.
+- The flood of fake networks recognised by the number of new networks (G-12): on the move through a
+  town new networks appear all the time and the threshold may be passed without an attack; a flood
+  from a fixed list that was already going on when `guard` was switched on is taken for the
+  surroundings; a fixed list shorter than 20 networks does not pass the threshold. Recognition by
+  the shared clock (G-18) has none of these limitations, but it was checked only for a transmitter
+  on an ESP32; for tools on other hardware G-12 remains.
+- G-18: an access point announcing 10 or more networks from one radio would be reported as a flood;
+  a tool that writes a different, running clock into every fake network is not recognised this way.
+- G-14: a "karma" transmitter speaks only when some device nearby is looking for networks, and the
+  radio hopping between channels hears part of its answers – an alert needs four different names
+  heard within a minute, so with little traffic an attack may go unnoticed. One such address is
+  reported at a time (the next one after the first has ended), six are followed. An access point
+  that gives four or more network names under one address would be reported as karma.
+- Checked only with the test transmitter, not with real attack tools.
+
+## 4. Battery power (planned)
+
+The device is meant to be portable: the battery is the basis and a solar panel only an addition.
+The board has a battery connector and a charger of about 0.5 A, but no protection of the cell and
+no cut-off at low voltage. The current drawn by the firmware has not been measured yet; the
+estimate from the data sheet is about 130 mA with detection on.
+
+| ID | Requirement | Prio | Status |
+|---|---|---|---|
+| Z-01 | At least 24 h of continuous work with detection on from one charge, also at −10 °C and after two years of battery use | M | Planned |
+| Z-02 | The current drawn is measured in the modes: detection on, off, with and without GNSS, with and without the screen; the battery capacity follows from the result | M | Planned |
+| Z-03 | The battery has its own protection: short circuit, overcurrent, over-discharge and overcharge | M | Planned |
+| Z-04 | Running flat does not end in a loop of restarts or in lost data: below a voltage threshold the module shuts down properly and does not come up until the voltage is back above a higher threshold | M | Planned |
+| Z-05 | Before shutting down the module saves the log and sends an alert about the low battery; it warns earlier at two levels | M | Planned |
+| Z-06 | `status` shows the state of the battery: voltage, estimated percentage and estimated remaining time of work | S | Planned |
+| Z-07 | The device works normally while charging | M | Planned |
+| Z-08 | Charging from USB-C with a charger built into the device (a ready-made module); a full charge in about 8 h | M | Planned |
+| Z-09 | A solar panel with a USB output can top up the device in the field; it is not counted towards Z-01 | C | Planned |
+| Z-10 | The battery is not charged below 0 °C: a hardware lock with a temperature sensor on the battery | M | Planned |
+| Z-11 | The device can be switched off so that it does not drain the battery in storage | S | Planned |
+| Z-12 | A loss and return of power lose no data: the log, the settings and the ignore list remain | M | Planned |
+
+Z-12 is already met for the drone detection data (checked by disconnecting the power).
+
+## 5. Test tools
+
+They are not part of the firmware. They exist to check reception without a drone and without a real
+attack. How to use them: [../tools/README.md](../tools/README.md).
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| T-01 | Test transmitter on a second Heltec V4: a separate, small program broadcasting Remote ID as WiFi Beacon, WiFi NAN and Bluetooth 4, with a simulated flight around a given position | M | Done | |
+| T-02 | Bluetooth 4 test transmitter on a computer, for quick trials | S | Done | |
+| T-03 | "Possible drone" test: an access point from a computer with a network name matching a drone pattern | S | Done | |
+| T-04 | The transmitters use an openly test identifier (`TEST-…`) and work only for the time of the trials | M | Done | The transmitter broadcasts nothing without the `start` command and stops by itself after the given time |
+| T-06 | The test transmitter can pretend to be a drone's network: it announces a network with a given name and address prefix, also with a hidden name | M | Done | |
+| G-50 | The test transmitter sends test frames of attacks: disconnections, flood of networks, a network with a watched name, "karma" answers | M | In progress | Done: disconnections, flood of networks and "karma" answers (12 `TEST-KARMA-…` names from one made-up address, to a made-up device). The frames concern only made-up networks nobody is connected to |
+| G-51 | Test network to watch: an access point from a computer | S | Planned | The tool exists already (`tools/hotspot.ps1`) |
+
+## Out of scope
+
+- reception in bands other than 2.4 GHz (5 GHz, 5.8 GHz FPV, ELRS) – needs additional hardware,
+- locating the transmitter and any countermeasures,
+- analysis of WiFi data frames,
+- functions the MeshCore app already has (diagnostics of the MeshCore network, contact list etc.).
