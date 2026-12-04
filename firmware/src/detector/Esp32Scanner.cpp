@@ -51,7 +51,7 @@ static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 6, 3, 4, 6, 5, 7, 6, 8, 9, 6, 1
 #define FRAME_QUEUE_SIZE_EXTERNAL 256
 #define FRAME_QUEUE_SIZE_INTERNAL 8
 
-// Networks the guard remembers having heard (12 bytes each). A block of flats has one to
+// Networks the guard remembers having heard (14 bytes each). A block of flats has one to
 // two hundred in reach; the rest is room for what a flood of fake ones brings.
 #define NETWORK_TABLE_SIZE_EXTERNAL 1024
 #define NETWORK_TABLE_SIZE_INTERNAL 128
@@ -169,9 +169,9 @@ void Esp32Scanner::setGuardListening(bool on) {
   _guard_listening = on;
 }
 
-bool Esp32Scanner::takeNetworks(guard::NetworkReport& dest) {
+bool Esp32Scanner::takeNetworks(guard::NetworkReport& dest, uint32_t now_millis) {
   portENTER_CRITICAL(&_queue_lock);
-  _networks.take(dest);
+  _networks.take(dest, now_millis);
   portEXIT_CRITICAL(&_queue_lock);
   return _network_table != NULL;
 }
@@ -226,7 +226,8 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
     if (subtype == WIFI_SUBTYPE_BEACON && guard::readBeacon(packet->payload, len, beacon)) {
       uint32_t now = millis();
       portENTER_CRITICAL(&self->_queue_lock);
-      self->_networks.add(beacon, (int8_t)packet->rx_ctrl.rssi, channel, now);
+      // rx_ctrl.timestamp: the radio's own microsecond count at the arrival of the frame
+      self->_networks.add(beacon, (int8_t)packet->rx_ctrl.rssi, channel, now, (uint32_t)packet->rx_ctrl.timestamp);
       portEXIT_CRITICAL(&self->_queue_lock);
       // no return: a beacon can also carry Remote ID or be a drone's own network
     }

@@ -83,7 +83,9 @@ public:
   void setFrameQueue(bool on) override { (void)on; }   // decided here, from who is listening
   void setGuardListening(bool on) override { _share._radio.setGuardListening(on); }
   bool takeDisconnects(guard::DisconnectReport& dest) override { return _share._radio.takeDisconnects(dest); }
-  bool takeNetworks(guard::NetworkReport& dest) override { return _share._radio.takeNetworks(dest); }
+  bool takeNetworks(guard::NetworkReport& dest, uint32_t now_millis) override {
+    return _share._radio.takeNetworks(dest, now_millis);
+  }
   void newNetworkCrowd(bool was_a_flood) override { _share._radio.newNetworkCrowd(was_a_flood); }
 
 private:

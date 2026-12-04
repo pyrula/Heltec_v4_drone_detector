@@ -257,7 +257,7 @@ niczego nie nadaje.
 | Atak | Wykrycie | Uwagi |
 |---|---|---|
 | Wymuszone rozłączanie urządzeń (deauthentication, disassociation) | Tak | Najczęstszy atak; także wstęp do przechwycenia hasła |
-| Zalew fałszywych sieci (beacon flood) | Tak | Dziesiątki nowych sieci w kilka sekund |
+| Zalew fałszywych sieci (beacon flood) | Tak | Dziesiątki nowych sieci w kilka sekund albo wiele sieci nadawanych przez jeden nadajnik |
 | Podszycie się pod wskazaną sieć (evil twin) | Planowane | Dla sieci z listy pilnowanych |
 | Nadajnik odpowiadający na każdą szukaną nazwę (karma) | Planowane | Jeden adres, wiele różnych nazw |
 | Znane narzędzia po ich charakterystycznych ramkach | Planowane | |
@@ -287,6 +287,7 @@ niczego nie nadaje.
 | G-15 | Zalew prób logowania do jednej sieci | C | Planowane | |
 | G-16 | Znane narzędzia po charakterystycznych ramkach | S | Planowane | Tabela wzorców w jednym miejscu, jak wzorce dronów |
 | G-17 | Zalew rozgłoszeń Bluetooth wywołujących wyskakujące okna parowania | C | Planowane | |
+| G-18 | Wiele sieci z jednego nadajnika: alert, gdy co najmniej 10 różnych sieci słyszanych w ciągu ok. 10 s niesie w rozgłoszeniach ten sam zegar | S | Gotowe | Działa od pierwszej sekundy, także dla zalewu trwającego już przy włączeniu `guard` i dla list krótszych niż 20 sieci. Alert mówi `from one transmitter` |
 
 ### Pilnowane sieci
 
@@ -313,7 +314,16 @@ node: WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 14 frames in 2 s, bot
 node: WIFI ATTACK over: deauth flood on 02:47:55:41:52:44 ch 6, lasted 11s, 80 frames, from the network, reason 7, strongest rssi -50
 node: WIFI ATTACK: network flood, 28 new networks in 3 s, mostly ch 11, rssi -40, e.g. "TEST-FLOOD-026"
 node: WIFI ATTACK over: network flood, lasted 24s, 60 networks, mostly ch 11, strongest rssi -39
+node: WIFI ATTACK: network flood, 12 networks from one transmitter, ch 11, rssi -36, e.g. "TEST-FLOOD-003"
+node: WIFI ATTACK over: network flood, lasted 29s, 60 networks from one transmitter, ch 6, strongest rssi -48
 ```
+
+Jak działa rozpoznanie jednego nadajnika (G-18): każde rozgłoszenie sieci niesie zegar swojego
+nadajnika. Niezależne punkty dostępu mają każdy własny zegar, a jedno urządzenie udające wiele sieci
+ma jeden wspólny – na układach ESP32, na których działa wiele takich narzędzi, zegar wpisuje sam
+układ, niezależnie od tego, co przygotował program. Pomiar: sieci jednego nadajnika zgadzają się co
+do mikrosekundy; najbliższe sobie prawdziwe sieci różniły się o 8 ms. `guard` pokazuje w stanie,
+ile sieci najwięcej dzieli teraz jeden zegar (`most sharing a clock: 3`).
 
 ### Wymagania ogólne
 
@@ -321,7 +331,7 @@ node: WIFI ATTACK over: network flood, lasted 24s, 60 networks, mostly ch 11, st
 |---|---|---|---|---|
 | G-40 | Moduł wyłącznie odbiera, także przy wykrywaniu ataków | M | Gotowe | |
 | G-41 | Zalew ramek nie pogarsza wykrywania dronów | M | Gotowe | Próba: 300 ramek/s na kanale 6 razem z dronem testowym – oba alerty, kolejka ramek dronów najwyżej 5 z 256 |
-| G-42 | Tabele w pamięci zewnętrznej; wolna pamięć wewnętrzna w wersji Bluetooth nie spada poniżej 40 kB | M | Gotowe | Tabela 1024 sieci zajmuje 12 kB pamięci zewnętrznej |
+| G-42 | Tabele w pamięci zewnętrznej; wolna pamięć wewnętrzna w wersji Bluetooth nie spada poniżej 40 kB | M | Gotowe | Tabela 1024 sieci zajmuje 14 kB pamięci zewnętrznej |
 | G-43 | Logika niezależna od sprzętu, z testami na PC, w tym testem losowymi danymi | M | W budowie | Rośnie razem z kolejnymi rodzajami ataków |
 | G-44 | Próba fałszywych alarmów: noc pracy w zwykłym otoczeniu bez alertów albo z alertami, które da się wyjaśnić | M | Planowane | |
 
@@ -333,9 +343,13 @@ node: WIFI ATTACK over: network flood, lasted 24s, 60 networks, mostly ch 11, st
 - Nie da się wskazać, gdzie jest atakujący – jest tylko siła sygnału.
 - Router potrafi sam rozłączyć urządzenie kilkoma ramkami; progi są dobrane tak, żeby tego nie
   zgłaszać, ale fałszywy alert jest możliwy.
-- Zalew fałszywych sieci: w ruchu przez miasto nowe sieci pojawiają się cały czas i próg może zostać
-  przekroczony bez ataku; zalew ze stałej listy, który trwał już w chwili włączenia `guard`, zostanie
-  wzięty za otoczenie; stała lista krótsza niż 20 sieci nie przekracza progu.
+- Zalew fałszywych sieci rozpoznawany po liczbie nowych sieci (G-12): w ruchu przez miasto nowe
+  sieci pojawiają się cały czas i próg może zostać przekroczony bez ataku; zalew ze stałej listy, który
+  trwał już w chwili włączenia `guard`, zostanie wzięty za otoczenie; stała lista krótsza niż 20 sieci
+  nie przekracza progu. Rozpoznanie po wspólnym zegarze (G-18) tych ograniczeń nie ma, ale zostało
+  sprawdzone tylko dla nadajnika na ESP32; dla narzędzi na innym sprzęcie zostaje G-12.
+- G-18: punkt dostępu ogłaszający 10 lub więcej sieci z jednego radia zostałby zgłoszony jako zalew;
+  narzędzie, które każdej fałszywej sieci wpisuje inny, biegnący zegar, nie zostanie tak rozpoznane.
 - Sprawdzane wyłącznie z nadajnikiem testowym, nie z prawdziwymi narzędziami ataku.
 
 ## 4. Zasilanie bateryjne (planowane)

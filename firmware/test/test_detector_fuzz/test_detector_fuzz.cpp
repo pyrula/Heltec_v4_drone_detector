@@ -440,8 +440,8 @@ public:
   guard::DisconnectCollector collector;
 
   // ... and its table of networks, small enough to be full most of the time
-  bool takeNetworks(guard::NetworkReport& dest) override {
-    networks.take(dest);
+  bool takeNetworks(guard::NetworkReport& dest, uint32_t now_millis) override {
+    networks.take(dest, now_millis);
     return true;
   }
   void newNetworkCrowd(bool was_a_flood) override { networks.newCrowd(was_a_flood); }
@@ -703,6 +703,8 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
         if (chance(3)) {   // networks announcing themselves: a few known ones, or a flood of new ones
           int count = 1 + (int)randomBelow(chance(10) ? 3000 : 40);
           uint32_t different = chance(3) ? 0xFFFFFF : chance(2) ? 300 : 20;
+          // their clocks: one for all (one transmitter), a few, or anything at all
+          uint32_t clocks = chance(3) ? 1 : chance(2) ? 5 : 0xFFFFFFFF;
           for (int i = 0; i < count; i++) {
             guard::Beacon beacon;
             uint32_t number = randomBelow(different);
@@ -715,7 +717,11 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
               beacon.name[c] = (char)(0x20 + randomBelow(0x5F));
             }
             beacon.name[name_len] = 0;
-            backend.networks.add(beacon, (int8_t)(rng() & 0xFF), (uint8_t)randomBelow(16), now + randomBelow(8000));
+            uint32_t heard_at = now + randomBelow(8000);
+            beacon.clock = chance(20) ? ((uint64_t)rng() << 32) | rng()
+                                      : (uint64_t)randomBelow(clocks) * 7919000 + (uint64_t)heard_at * 1000;
+            backend.networks.add(beacon, (int8_t)(rng() & 0xFF), (uint8_t)randomBelow(16), heard_at,
+                                 heard_at * 1000 + randomBelow(chance(4) ? 5000 : 50));
           }
         }
       } else if (kind < 85) {

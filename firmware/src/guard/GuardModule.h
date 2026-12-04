@@ -17,7 +17,8 @@
 // Recognised so far:
 //  - floods of frames that disconnect devices from a network (deauthentication,
 //    disassociation), per network and spread over many networks;
-//  - floods of fake networks: many networks that were not there before, within seconds.
+//  - floods of fake networks: many networks that were not there before, within seconds,
+//    or many networks that carry one clock, which means one transmitter behind them all.
 //
 // The module only listens. It shares the radio with the drone detector: the radio
 // runs while either of them is switched on.
@@ -56,6 +57,12 @@ const uint32_t FLOOD_NEW_NETWORKS = 20;           // new networks within the las
 // its networks stay on the air. It goes on while this much is heard within the last 5 to
 // 10 seconds: new networks, plus networks that appeared in the crowd, each at most once in 4 s.
 const uint32_t FLOOD_STILL_THERE = 10;
+// One transmitter behind many networks: this many different networks with one clock within
+// 8 seconds (see NetworkCollector). Needs no knowledge of the surroundings, so it also
+// holds during the first 30 s and for a flood that was there before the guard started.
+// A router announcing several names from one radio has one clock too: hence not lower.
+const uint32_t ONE_CLOCK_NETWORKS = 10;
+const uint32_t ONE_CLOCK_STILL_THERE = 5;         // of them within 8 to 16 s, and one heard just now: it goes on
 
 const uint32_t ATTACK_OVER_MILLIS = 30000;        // silence after which an attack counts as over
 const uint32_t REMINDER_MILLIS = 300000;          // an attack that goes on is mentioned again this often
@@ -118,6 +125,13 @@ struct NetworkFlood : AttackLife {
   uint32_t per_channel[NETWORK_CHANNEL_COUNT];   // where they were heard
   int8_t strongest_rssi;
   char example[NETWORK_NAME_SIZE];   // the name of one of them; "" when none showed a name
+
+  // set once enough of its networks were found to carry one clock
+  bool one_transmitter;
+  uint8_t clock_id;           // the group of networks with that clock (NetworkReport::one_clock_id)
+  uint32_t clock_networks;    // different networks that carried it
+  int8_t clock_rssi;
+  uint8_t clock_channel;
 };
 
 class GuardModule : public cmdch::Module {
@@ -152,6 +166,7 @@ private:
   Incident* findIncident(const uint8_t* network);
   Incident* incidentFor(const uint8_t* network);
   void absorbNetworks(const NetworkReport& report);
+  void absorbOneClock(const NetworkReport& report);
   void drive(AttackLife& attack, AttackKind kind, cmdch::CommandChannel& channel);
   bool allowAlert();
 
@@ -172,6 +187,7 @@ private:
   NetworkFlood _flood;
 
   uint32_t _networks_total;
+  uint16_t _one_clock_now;   // the most networks with one clock, as of the latest look
   uint32_t _frames_total;
   uint32_t _to_everyone_total;
   uint32_t _repeats_total;

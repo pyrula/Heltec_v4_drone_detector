@@ -31,6 +31,12 @@ Address numbered(int n) {
   return address;
 }
 
+// The clock of network number n, where the tests give every network its own: far from
+// every other network's.
+uint64_t ownClock(int n) {
+  return 1000003ull * (uint64_t)(n + 1);
+}
+
 // A deauthentication (subtype 12) or disassociation (subtype 10) frame as it is on the air.
 Bytes disconnectFrame(uint8_t subtype, const Address& receiver, const Address& sender, const Address& network,
                       uint16_t reason) {
@@ -145,8 +151,8 @@ public:
     collector.take(dest);
     return true;
   }
-  bool takeNetworks(guard::NetworkReport& dest) override {
-    networks.take(dest);
+  bool takeNetworks(guard::NetworkReport& dest, uint32_t now_millis) override {
+    networks.take(dest, now_millis);
     return true;
   }
   void newNetworkCrowd(bool was_a_flood) override {
@@ -163,7 +169,22 @@ public:
       guard::Beacon beacon;
       memcpy(beacon.network, numbered(n).bytes, 6);
       snprintf(beacon.name, sizeof(beacon.name), "Net-%d", n);
-      networks.add(beacon, rssi, channel, now);
+      beacon.clock = ownClock(n) + (uint64_t)now * 1000;   // each has a clock of its own, and it runs
+      networks.add(beacon, rssi, channel, now, now * 1000);
+    }
+  }
+
+  // The same, but all of them are one transmitter: they carry its one clock.
+  void hearOneTransmitter(uint32_t now, int first, int count, uint8_t channel = 6, int8_t rssi = -60) {
+    if (!wifi_on || !guard_listening) {
+      return;
+    }
+    for (int n = first; n < first + count; n++) {
+      guard::Beacon beacon;
+      memcpy(beacon.network, numbered(n).bytes, 6);
+      snprintf(beacon.name, sizeof(beacon.name), "Fake-%d", n);
+      beacon.clock = 5000000000ull + (uint64_t)now * 1000 + (uint64_t)(n - first) * 90;   // sent 90 us apart
+      networks.add(beacon, rssi, channel, now, now * 1000 + (uint32_t)(n - first) * 90);
     }
   }
 
@@ -244,6 +265,22 @@ struct Rig {
 
   void hearNetworks(int first, int count, uint8_t channel = 6, int8_t rssi = -60) {
     radio.hearNetworks(now, first, count, channel, rssi);
+  }
+
+  void hearOneTransmitter(int first, int count, uint8_t channel = 6, int8_t rssi = -60) {
+    radio.hearOneTransmitter(now, first, count, channel, rssi);
+  }
+
+  // lets time pass while one transmitter announces the same networks once a second, with
+  // 'around' real networks (numbers 0 and up) doing the same
+  void advanceHearingOneTransmitter(uint32_t millis, int first, int count, int around = 0) {
+    while (millis > 0) {
+      uint32_t step = millis < 1000 ? millis : 1000;
+      hearNetworks(0, around);
+      hearOneTransmitter(first, count);
+      advance(step);
+      millis -= step;
+    }
   }
 
   // lets time pass while the same networks announce themselves once a second
@@ -1277,10 +1314,13 @@ Bytes nameElement(const std::string& name) {
   return element;
 }
 
+// A network announcing itself. Its clock stands for "clock minus time of reception": the
+// tests hand such beacons to the collector with a time of reception of 0.
 guard::Beacon heardBeacon(int n, const char* name = "") {
   guard::Beacon beacon;
   memcpy(beacon.network, numbered(n).bytes, 6);
   snprintf(beacon.name, sizeof(beacon.name), "%s", name);
+  beacon.clock = ownClock(n);
   return beacon;
 }
 
@@ -1293,9 +1333,10 @@ struct NetworkTable {
     collector.setTable(places.data(), capacity);
   }
 
-  guard::NetworkReport take() {
+  // ('now' matters to the groups of networks with one clock only)
+  guard::NetworkReport take(uint32_t now = 0) {
     guard::NetworkReport report;
-    collector.take(report);
+    collector.take(report, now);
     return report;
   }
 };
@@ -1379,10 +1420,10 @@ TEST(GuardNetworks, OtherFramesAreNotBeacons) {
 
 TEST(NetworkCollector, ANetworkIsNewOnce) {
   NetworkTable table;
-  table.collector.add(heardBeacon(1, "First"), -70, 3, 1000);
-  table.collector.add(heardBeacon(1, "First"), -60, 3, 1100);
-  table.collector.add(heardBeacon(2, "Second"), -50, 11, 1200);
-  table.collector.add(heardBeacon(3), -40, 11, 1300);   // hides its name
+  table.collector.add(heardBeacon(1, "First"), -70, 3, 1000, 0);
+  table.collector.add(heardBeacon(1, "First"), -60, 3, 1100, 0);
+  table.collector.add(heardBeacon(2, "Second"), -50, 11, 1200, 0);
+  table.collector.add(heardBeacon(3), -40, 11, 1300, 0);   // hides its name
 
   guard::NetworkReport report = table.take();
   EXPECT_EQ(report.new_networks, 3);
@@ -1393,8 +1434,8 @@ TEST(NetworkCollector, ANetworkIsNewOnce) {
   EXPECT_EQ(report.crowd_heard, 0);
 
   // the next round starts afresh, and the networks are known by now
-  table.collector.add(heardBeacon(1, "First"), -60, 3, 5000);
-  table.collector.add(heardBeacon(2, "Second"), -60, 3, 5000);
+  table.collector.add(heardBeacon(1, "First"), -60, 3, 5000, 0);
+  table.collector.add(heardBeacon(2, "Second"), -60, 3, 5000, 0);
   report = table.take();
   EXPECT_EQ(report.new_networks, 0);
   EXPECT_EQ(report.strongest_rssi, -128);
@@ -1404,31 +1445,32 @@ TEST(NetworkCollector, ANetworkIsNewOnce) {
 TEST(NetworkCollector, ANetworkSilentForTenMinutesIsNewAgain) {
   NetworkTable table;
   uint32_t now = 0xFFFFFFFFu - 200000;   // the millisecond counter wraps around on the way
-  table.collector.add(heardBeacon(1), -70, 6, now);
+  table.collector.add(heardBeacon(1), -70, 6, now, 0);
   table.take();
 
   now += 9 * 60 * 1000;
-  table.collector.add(heardBeacon(1), -70, 6, now);   // nine minutes: still the same network
+  table.collector.add(heardBeacon(1), -70, 6, now, 0);   // nine minutes: still the same network
   EXPECT_EQ(table.take().new_networks, 0);
 
   now += 9 * 60 * 1000;
-  table.collector.add(heardBeacon(1), -70, 6, now);   // heard in between: the silence counts from there
+  table.collector.add(heardBeacon(1), -70, 6, now, 0);   // heard in between: the silence counts from there
   EXPECT_EQ(table.take().new_networks, 0);
 
   now += 11 * 60 * 1000;
-  table.collector.add(heardBeacon(1), -70, 6, now);
+  table.collector.add(heardBeacon(1), -70, 6, now, 0);
   EXPECT_EQ(table.take().new_networks, 1);
 }
 
 TEST(NetworkCollector, WithoutATableNothingIsCounted) {
   guard::NetworkCollector collector;
-  collector.add(heardBeacon(1), -70, 6, 1000);
+  collector.add(heardBeacon(1), -70, 6, 1000, 0);
   collector.newCrowd(false);
   collector.newCrowd(true);
   collector.clear();
   guard::NetworkReport report;
-  collector.take(report);
+  collector.take(report, 2000);
   EXPECT_EQ(report.new_networks, 0);
+  EXPECT_EQ(report.one_clock_id, 0);
 }
 
 TEST(NetworkCollector, AFloodOfEverNewAddressesDoesNotPushOutTheRealNetworks) {
@@ -1436,20 +1478,20 @@ TEST(NetworkCollector, AFloodOfEverNewAddressesDoesNotPushOutTheRealNetworks) {
   uint32_t now = 1000;
   for (int round = 0; round < 3; round++) {   // 150 real networks, each heard several times
     for (int n = 0; n < 150; n++) {
-      table.collector.add(heardBeacon(n), -70, 6, now);
+      table.collector.add(heardBeacon(n), -70, 6, now, 0);
     }
     now += 2000;
   }
   EXPECT_EQ(table.take().new_networks, 150);
 
   for (int n = 0; n < 20000; n++) {   // twenty times what the table holds, each heard once
-    table.collector.add(heardBeacon(1000 + n), -40, 6, now + (uint32_t)n / 10);
+    table.collector.add(heardBeacon(1000 + n), -40, 6, now + (uint32_t)n / 10, 0);
   }
   now += 2000;
   EXPECT_EQ(table.take().new_networks, 20000);
 
   for (int n = 0; n < 150; n++) {
-    table.collector.add(heardBeacon(n), -70, 6, now);
+    table.collector.add(heardBeacon(n), -70, 6, now, 0);
   }
   EXPECT_EQ(table.take().new_networks, 0);   // all of them still known
 }
@@ -1457,7 +1499,7 @@ TEST(NetworkCollector, AFloodOfEverNewAddressesDoesNotPushOutTheRealNetworks) {
 TEST(NetworkCollector, CountersStopAtTheirLimitInsteadOfWrapping) {
   NetworkTable table;
   for (int n = 0; n < 70000; n++) {
-    table.collector.add(heardBeacon(n), -60, 6, 1000);
+    table.collector.add(heardBeacon(n), -60, 6, 1000, 0);
   }
   guard::NetworkReport report = table.take();
   EXPECT_EQ(report.new_networks, 65535);
@@ -1468,7 +1510,7 @@ TEST(NetworkCollector, NetworksThatCameInACrowdAreReportedWhenHeardAgain) {
   NetworkTable table;
   uint32_t now = 100000;
   for (int n = 0; n < 12; n++) {   // twelve at once: a crowd, the first ones included
-    table.collector.add(heardBeacon(n), -60, 6, now);
+    table.collector.add(heardBeacon(n), -60, 6, now, 0);
   }
   guard::NetworkReport report = table.take();
   EXPECT_EQ(report.new_networks, 12);
@@ -1476,21 +1518,21 @@ TEST(NetworkCollector, NetworksThatCameInACrowdAreReportedWhenHeardAgain) {
 
   now += 5000;
   for (int n = 0; n < 12; n++) {
-    table.collector.add(heardBeacon(n), -60, 6, now);
-    table.collector.add(heardBeacon(n), -60, 6, now + 100);   // twice within the same few seconds
+    table.collector.add(heardBeacon(n), -60, 6, now, 0);
+    table.collector.add(heardBeacon(n), -60, 6, now + 100, 0);   // twice within the same few seconds
   }
   EXPECT_EQ(table.take().crowd_heard, 12);   // each once
 
   now += 5000;
   for (int n = 0; n < 12; n++) {
-    table.collector.add(heardBeacon(n), -60, 6, now);
+    table.collector.add(heardBeacon(n), -60, 6, now, 0);
   }
   EXPECT_EQ(table.take().crowd_heard, 12);   // and again some seconds later
 
   table.collector.newCrowd(false);   // not a flood: from here on they are ordinary networks
   now += 5000;
   for (int n = 0; n < 12; n++) {
-    table.collector.add(heardBeacon(n), -60, 6, now);
+    table.collector.add(heardBeacon(n), -60, 6, now, 0);
   }
   report = table.take();
   EXPECT_EQ(report.crowd_heard, 0);
@@ -1500,17 +1542,17 @@ TEST(NetworkCollector, NetworksThatCameInACrowdAreReportedWhenHeardAgain) {
 TEST(NetworkCollector, TheNetworksOfAFloodThatIsOverAreNewWhenTheyComeBack) {
   NetworkTable table;
   uint32_t now = 100000;
-  table.collector.add(heardBeacon(50), -60, 6, now - 60000);   // a network that was there before
+  table.collector.add(heardBeacon(50), -60, 6, now - 60000, 0);   // a network that was there before
   for (int n = 0; n < 12; n++) {
-    table.collector.add(heardBeacon(n), -60, 6, now);
+    table.collector.add(heardBeacon(n), -60, 6, now, 0);
   }
   table.take();
   table.collector.newCrowd(true);   // it was a flood, and it is over
 
   now += 60000;
-  table.collector.add(heardBeacon(50), -60, 6, now);
+  table.collector.add(heardBeacon(50), -60, 6, now, 0);
   for (int n = 0; n < 12; n++) {
-    table.collector.add(heardBeacon(n), -60, 6, now);
+    table.collector.add(heardBeacon(n), -60, 6, now, 0);
   }
   guard::NetworkReport report = table.take();
   EXPECT_EQ(report.new_networks, 12);   // those of the flood; the one from before is still known
@@ -1518,7 +1560,7 @@ TEST(NetworkCollector, TheNetworksOfAFloodThatIsOverAreNewWhenTheyComeBack) {
 
   now += 5000;
   for (int n = 0; n < 12; n++) {   // new once, not every time
-    table.collector.add(heardBeacon(n), -60, 6, now);
+    table.collector.add(heardBeacon(n), -60, 6, now, 0);
   }
   EXPECT_EQ(table.take().new_networks, 0);
 }
@@ -1527,12 +1569,12 @@ TEST(NetworkCollector, NetworksArrivingOneByOneAreNotACrowd) {
   NetworkTable table;
   uint32_t now = 100000;
   for (int n = 0; n < 40; n++) {   // one every two seconds
-    table.collector.add(heardBeacon(n), -60, 6, now);
+    table.collector.add(heardBeacon(n), -60, 6, now, 0);
     now += 2000;
   }
   EXPECT_EQ(table.take().new_networks, 40);
   for (int n = 0; n < 40; n++) {
-    table.collector.add(heardBeacon(n), -60, 6, now);
+    table.collector.add(heardBeacon(n), -60, 6, now, 0);
   }
   EXPECT_EQ(table.take().crowd_heard, 0);
 }
@@ -1541,7 +1583,7 @@ TEST(NetworkCollector, AnOldCrowdIsNeverTakenForTheCurrentOne) {
   NetworkTable table;
   uint32_t now = 100000;
   for (int n = 0; n < 12; n++) {
-    table.collector.add(heardBeacon(n), -60, 6, now);
+    table.collector.add(heardBeacon(n), -60, 6, now, 0);
   }
   // the crowd number comes round again after 255 crowds, ten seconds apart here; the
   // networks keep announcing themselves all the time
@@ -1549,7 +1591,7 @@ TEST(NetworkCollector, AnOldCrowdIsNeverTakenForTheCurrentOne) {
     table.collector.newCrowd(crowd % 2 == 1);
     now += 10000;
     for (int n = 0; n < 12; n++) {
-      table.collector.add(heardBeacon(n), -60, 6, now);
+      table.collector.add(heardBeacon(n), -60, 6, now, 0);
     }
   }
   guard::NetworkReport report = table.take();
@@ -1775,4 +1817,314 @@ TEST(GuardFlood, EveryTextFitsOneMessage) {
     guard::describeFloodOver(flood, text, sizeof(text));
     EXPECT_LE(strlen(text), 154u) << text;
   }
+}
+
+/* ------------------------- many networks, one clock: one transmitter ------------------------- */
+
+namespace {
+
+// Network number n announcing itself with the clock of one transmitter that many networks
+// share. 'now' in milliseconds; the transmitter's clock runs 'drift_ppm' faster than ours.
+void hearShared(NetworkTable& table, int n, uint32_t now, int drift_ppm = 0, const char* name = "") {
+  guard::Beacon beacon = heardBeacon(n, name);
+  int64_t elapsed_micros = (int64_t)now * 1000;
+  beacon.clock = (uint64_t)(9000000000ll + elapsed_micros + elapsed_micros * drift_ppm / 1000000);
+  table.collector.add(beacon, -55, 6, now, now * 1000);
+}
+
+}  // namespace
+
+TEST(GuardNetworks, ReadsTheClockOfABeacon) {
+  Bytes frame = beaconFrame(HOME, nameElement("Net"));
+  for (int i = 0; i < 8; i++) {
+    frame[24 + i] = (uint8_t)(0x11 * (i + 1));   // lowest byte first
+  }
+  guard::Beacon beacon;
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_EQ(beacon.clock, 0x8877665544332211ull);
+}
+
+TEST(OneClock, NetworksWithTheirOwnClocksAreEachAlone) {
+  NetworkTable table;
+  uint32_t now = 100000;
+  for (int round = 0; round < 5; round++) {
+    for (int n = 0; n < 60; n++) {
+      table.collector.add(heardBeacon(n), -60, 6, now, 0);
+    }
+    now += 2000;
+  }
+  guard::NetworkReport report = table.take(now);
+  EXPECT_EQ(report.one_clock_recent, 1);
+  EXPECT_EQ(report.one_clock_now, 1);
+}
+
+TEST(OneClock, NetworksOfOneTransmitterAreCountedTogetherEachOnce) {
+  NetworkTable table;
+  uint32_t now = 8192 * 20;   // the start of one of the 8-second stretches the counting goes by
+  for (int n = 0; n < 12; n++) {
+    hearShared(table, n, now + (uint32_t)n, 0, n == 7 ? "Free WiFi" : "");
+    hearShared(table, n, now + 500 + (uint32_t)n);   // again half a second later: still one network
+  }
+  guard::NetworkReport report = table.take(now + 1000);
+  EXPECT_EQ(report.one_clock_now, 12);
+  EXPECT_EQ(report.one_clock_recent, 12);
+  EXPECT_EQ(report.one_clock_heard, 24);   // every announcement, for "is it still on the air"
+  EXPECT_EQ(table.take(now + 1200).one_clock_heard, 0);
+  EXPECT_EQ(report.one_clock_total, 12u);
+  EXPECT_EQ(report.one_clock_rssi, -55);
+  EXPECT_EQ(report.one_clock_channel, 6);
+  EXPECT_STREQ(report.one_clock_name, "Free WiFi");
+  EXPECT_NE(report.one_clock_id, 0);
+  EXPECT_EQ(report.new_networks, 12);   // they are also new networks, as before
+}
+
+TEST(OneClock, OneNetworkHeardManyTimesIsStillOne) {
+  NetworkTable table;
+  for (uint32_t i = 0; i < 500; i++) {
+    hearShared(table, 3, 100000 + i * 10);
+  }
+  EXPECT_EQ(table.take(105000).one_clock_recent, 1);
+}
+
+TEST(OneClock, AClockThatRunsFasterOrSlowerThanOursIsFollowed) {
+  for (int drift_ppm : { -200, 200 }) {   // ten times what was measured
+    NetworkTable table;
+    uint32_t now = 8192 * 20;
+    for (int second = 0; second < 120; second++) {   // by the end the clock is 24 ms away from where it began
+      for (int n = 0; n < 15; n++) {
+        hearShared(table, n, now, drift_ppm);
+      }
+      now += 1000;
+      guard::NetworkReport report = table.take(now);
+      ASSERT_EQ(report.one_clock_recent, 15) << "after " << second << " s, drift " << drift_ppm;
+      ASSERT_EQ(report.one_clock_total, 15u);
+    }
+  }
+}
+
+TEST(OneClock, ClocksThreeMillisecondsApartAreDifferentClocks) {
+  NetworkTable table;
+  uint32_t now = 8192 * 20;
+  for (int n = 0; n < 12; n++) {
+    guard::Beacon beacon = heardBeacon(n);
+    beacon.clock = 9000000000ull + (uint64_t)n * 3000;   // a router's names, each a little later than the last
+    table.collector.add(beacon, -60, 6, now, 0);
+  }
+  EXPECT_EQ(table.take(now).one_clock_recent, 1);
+
+  NetworkTable close;
+  for (int n = 0; n < 12; n++) {
+    guard::Beacon beacon = heardBeacon(n);
+    beacon.clock = 9000000000ull + (uint64_t)n * 150;   // within the tolerance of each other
+    close.collector.add(beacon, -60, 6, now, 0);
+  }
+  EXPECT_EQ(close.take(now).one_clock_recent, 12);
+}
+
+TEST(OneClock, AClockStandingStillInManyNetworksIsOneClockToo) {
+  NetworkTable table;
+  uint32_t now = 8192 * 20;
+  for (int round = 0; round < 3; round++) {
+    for (int n = 0; n < 14; n++) {
+      guard::Beacon beacon = heardBeacon(n);
+      beacon.clock = 0x0000000F8FF75183ull;   // the constant in the frame templates of some tools
+      table.collector.add(beacon, -60, 6, now, now * 1000);   // our own time moves on
+      now += 37;
+    }
+  }
+  guard::NetworkReport report = table.take(now);
+  EXPECT_EQ(report.one_clock_recent, 14);
+  EXPECT_EQ(report.one_clock_total, 14u);
+}
+
+TEST(OneClock, ManyRealNetworksAroundDoNotBreakUpTheGroup) {
+  NetworkTable table;
+  uint32_t now = 8192 * 20;
+  int real = 0;
+  for (int n = 0; n < 12; n++) {   // thirty other networks between any two of the transmitter's, 150 in all
+    for (int i = 0; i < 30; i++) {
+      table.collector.add(heardBeacon(1000 + real % 150), -70, 1, now, 0);
+      real++;
+    }
+    hearShared(table, n, now);
+    now += 100;
+  }
+  EXPECT_EQ(table.take(now).one_clock_recent, 12);
+}
+
+TEST(OneClock, OnceTwoNetworksShareAClockAnyNumberOfOthersLeaveThemAlone) {
+  NetworkTable table;
+  uint32_t now = 8192 * 20;
+  hearShared(table, 0, now);
+  hearShared(table, 1, now);
+  for (int n = 2; n < 12; n++) {
+    for (int i = 0; i < 400; i++) {   // far more clocks than are followed at once
+      table.collector.add(heardBeacon(1000 + i), -70, 1, now, 0);
+    }
+    hearShared(table, n, now);
+    now += 100;
+  }
+  EXPECT_EQ(table.take(now).one_clock_recent, 12);
+}
+
+TEST(OneClock, TheCountIsAboutTheLastSecondsNotAboutEver) {
+  NetworkTable table;
+  uint32_t now = 8192 * 20;
+  for (int n = 0; n < 12; n++) {
+    hearShared(table, n, now);
+  }
+  EXPECT_EQ(table.take(now + 1000).one_clock_now, 12);
+  EXPECT_EQ(table.take(now + 8192 + 1000).one_clock_now, 0);       // the next 8 seconds: none heard so far
+  EXPECT_EQ(table.take(now + 8192 + 1000).one_clock_recent, 12);   // ... but heard just before
+  EXPECT_EQ(table.take(now + 3 * 8192).one_clock_recent, 0);       // silence
+  EXPECT_EQ(table.take(now + 3 * 8192).one_clock_id, 0);
+
+  now += 3 * 8192;
+  for (int n = 0; n < 4; n++) {   // a few of them come back
+    hearShared(table, n, now);
+  }
+  guard::NetworkReport report = table.take(now + 100);
+  EXPECT_EQ(report.one_clock_now, 4);
+  EXPECT_EQ(report.one_clock_total, 4u);   // counted afresh: this is a new appearance of that clock
+}
+
+TEST(OneClock, ANetworkIsCountedOnceHoweverLongItsClockIsFollowed) {
+  NetworkTable table;
+  uint32_t now = 8192 * 20;
+  for (int second = 0; second < 300; second++) {
+    for (int n = 0; n < 12; n++) {
+      hearShared(table, n, now);
+    }
+    now += 1000;
+  }
+  EXPECT_EQ(table.take(now).one_clock_total, 12u);
+}
+
+TEST(OneClock, WorksAcrossTheWrapAroundOfBothCounters) {
+  NetworkTable table;
+  uint32_t now = 0xFFFFFFFFu - 3000;   // milliseconds wrap on the way; so do the microseconds of reception
+  for (int round = 0; round < 8; round++) {
+    for (int n = 0; n < 11; n++) {
+      hearShared(table, n, now);
+    }
+    now += 1000;
+  }
+  guard::NetworkReport report = table.take(now);
+  EXPECT_EQ(report.one_clock_recent, 11);
+  EXPECT_EQ(report.one_clock_total, 11u);
+}
+
+TEST(GuardOneClock, TenNetworksOfOneTransmitterAreAFloodThoughFewerThanTheLimitForNewOnes) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.hearOneTransmitter(100, 12, 11, -43);
+  rig.advance(300);
+
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: network flood, 12 networks from one transmitter, ch 11, rssi -43, e.g. \"Fake-111\"");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 31s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 42, most sharing a clock: 12\nattacks now: 1 | alerts: 1");
+  EXPECT_EQ(rig.run("guard list"), "1. network flood, 0s, 12 networks from one transmitter, ch 11, strongest rssi -43");
+}
+
+TEST(GuardOneClock, NineNetworksWithOneClockCanBeARouterWithManyNames) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.advanceHearingOneTransmitter(120000, 100, 9, 30);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 2m 31s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 39, most sharing a clock: 9\nattacks now: 0 | alerts: 0");
+}
+
+TEST(GuardOneClock, AFloodThatWasThereBeforeTheGuardStartedIsRecognised) {
+  Rig rig;
+  rig.run("guard on");
+  rig.advanceHearingOneTransmitter(3000, 100, 40, 30);   // the fake networks are simply part of what is around
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: network flood, 40 networks from one transmitter, ch 6, rssi -60, e.g. \"Fake-139\"");
+  EXPECT_NE(rig.run("guard").find("networks heard: 70 (learning), most sharing a clock: 40"), std::string::npos);
+}
+
+TEST(GuardOneClock, ItGoesOnWhileTheTransmitterIsOnTheAirAndEndsWithASummary) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.advanceHearingOneTransmitter(400000, 100, 15, 30);   // no new networks after the first second
+  std::vector<std::string> alerts = rig.sink.alerts();
+  ASSERT_EQ(alerts.size(), 2u);   // the beginning, and one reminder after five minutes
+  EXPECT_EQ(alerts[1], "WIFI ATTACK goes on: network flood, 5m 00s, 15 networks from one transmitter, ch 6, strongest rssi -60");
+
+  rig.advanceHearing(60000, 0, 30);   // the transmitter is gone, the real networks stay
+  alerts = rig.sink.alerts();
+  ASSERT_EQ(alerts.size(), 3u);
+  EXPECT_EQ(alerts[2], "WIFI ATTACK over: network flood, lasted 6m 39s, 15 networks from one transmitter, ch 6, strongest rssi -60");
+  EXPECT_EQ(rig.run("guard list"), "No attacks now");
+}
+
+TEST(GuardOneClock, AFloodOfEverNewAddressesFromOneTransmitterSaysSo) {
+  Rig rig;
+  rig.startAndLearn(30);
+  int next = 100;
+  for (int second = 0; second < 20; second++) {   // forty new addresses a second, all with one clock
+    rig.hearOneTransmitter(next, 40, 1, -50);
+    next += 40;
+    rig.advance(1000);
+  }
+  rig.advanceHearing(60000, 0, 30);
+  std::vector<std::string> alerts = rig.sink.alerts();
+  ASSERT_EQ(alerts.size(), 2u);
+  EXPECT_EQ(alerts[0], "WIFI ATTACK: network flood, 40 networks from one transmitter, ch 1, rssi -50, e.g. \"Fake-139\"");
+  EXPECT_EQ(alerts[1], "WIFI ATTACK over: network flood, lasted 19s, 800 networks from one transmitter, ch 1, strongest rssi -50");
+}
+
+TEST(GuardOneClock, ManyNewNetworksWithTheirOwnClocksAreNotSaidToBeOneTransmitter) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.hearNetworks(100, 25, 11, -48);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: network flood, 25 new networks in 1 s, mostly ch 11, rssi -48, e.g. \"Net-124\"");
+}
+
+TEST(GuardOneClock, TheSameTransmitterSwitchedOnAgainIsReportedAgain) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.advanceHearingOneTransmitter(20000, 100, 12, 30);
+  rig.advanceHearing(60000, 0, 30);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  rig.advanceHearingOneTransmitter(20000, 100, 12, 30);
+  ASSERT_EQ(rig.sink.alerts().size(), 3u);
+  EXPECT_EQ(rig.sink.alerts()[2].substr(0, 67), "WIFI ATTACK: network flood, 12 networks from one transmitter, ch 6,");
+}
+
+TEST(GuardOneClock, SwitchingOffForgetsIt) {
+  Rig rig;
+  rig.startAndLearn(30);
+  rig.hearOneTransmitter(100, 12);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  rig.run("guard off");
+  rig.run("guard on");
+  rig.advanceHearing(40000, 0, 30);
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 40s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 72\nattacks now: 0 | alerts: 1");
+}
+
+TEST(GuardOneClock, EveryTextFitsOneMessage) {
+  guard::NetworkFlood flood;
+  memset(&flood, 0, sizeof(flood));
+  flood.one_transmitter = true;
+  flood.clock_networks = 0xFFFFFFFFu;
+  flood.networks = 0xFFFFFFFFu;
+  flood.clock_rssi = -128;
+  flood.strongest_rssi = -128;
+  flood.clock_channel = 13;
+  flood.first_frame_at = 0;
+  flood.last_frame_at = 0xFFFFFFFFu;
+  memset(flood.example, 'W', sizeof(flood.example) - 1);
+
+  char text[cmdch::MAX_MESSAGE_LEN];
+  guard::describeFlood(flood, 0xFFFFFFFFu, text, sizeof(text));
+  EXPECT_LE(strlen(text), 154u) << text;
+  guard::describeFloodGoingOn(flood, 0xFFFFFFFFu, text, sizeof(text));
+  EXPECT_LE(strlen(text), 154u) << text;
+  guard::describeFloodOver(flood, text, sizeof(text));
+  EXPECT_LE(strlen(text), 154u) << text;
 }

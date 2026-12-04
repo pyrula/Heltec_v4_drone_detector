@@ -41,7 +41,7 @@ public:
   void setFrameQueue(bool on) override;
   void setGuardListening(bool on) override;
   bool takeDisconnects(guard::DisconnectReport& dest) override;
-  bool takeNetworks(guard::NetworkReport& dest) override;
+  bool takeNetworks(guard::NetworkReport& dest, uint32_t now_millis) override;
   void newNetworkCrowd(bool was_a_flood) override;
 
 private:

@@ -182,7 +182,41 @@ static void formatFloodChannel(const NetworkFlood& flood, char* dest, size_t des
   }
 }
 
+// ", ch 6" for networks of one transmitter (where it was heard loudest), else as above.
+static void formatFloodWhere(const NetworkFlood& flood, char* dest, size_t dest_size) {
+  if (flood.one_transmitter && flood.clock_channel >= 1 && flood.clock_channel <= NETWORK_CHANNEL_COUNT) {
+    snprintf(dest, dest_size, ", ch %u", (unsigned)flood.clock_channel);
+  } else {
+    formatFloodChannel(flood, dest, dest_size);
+  }
+}
+
+static int floodRssi(const NetworkFlood& flood) {
+  return flood.one_transmitter && flood.clock_rssi > flood.strongest_rssi ? flood.clock_rssi : flood.strongest_rssi;
+}
+
+// "60 networks from one transmitter" when their clocks gave that away, else "60 networks".
+static void formatFloodSize(const NetworkFlood& flood, char* dest, size_t dest_size) {
+  if (flood.one_transmitter) {
+    snprintf(dest, dest_size, "%u networks from one transmitter", (unsigned)flood.clock_networks);
+  } else {
+    snprintf(dest, dest_size, "%u networks", (unsigned)flood.networks);
+  }
+}
+
 void describeFlood(const NetworkFlood& flood, uint32_t now, char* dest, size_t dest_size) {
+  char where[28];
+  formatFloodWhere(flood, where, sizeof(where));
+  if (flood.one_transmitter) {
+    char size[48];
+    formatFloodSize(flood, size, sizeof(size));
+    size_t length = det::appendText(dest, dest_size, 0, "WIFI ATTACK: network flood, %s%s, rssi %d", size, where,
+                                    floodRssi(flood));
+    if (flood.example[0] != 0) {
+      det::appendText(dest, dest_size, length, ", e.g. \"%s\"", flood.example);
+    }
+    return;
+  }
   NetworkFlood copy = flood;
   uint32_t recent = copy.recent_new.total(now);
   uint32_t seconds = (now - flood.first_frame_at + 999) / 1000;
@@ -193,8 +227,6 @@ void describeFlood(const NetworkFlood& flood, uint32_t now, char* dest, size_t d
   if (seconds == 0) {
     seconds = 1;
   }
-  char where[28];
-  formatFloodChannel(flood, where, sizeof(where));
   size_t used = det::appendText(dest, dest_size, 0, "WIFI ATTACK: network flood, %u new networks in %u s%s, rssi %d",
                                 (unsigned)recent, (unsigned)seconds, where, (int)flood.strongest_rssi);
   if (flood.example[0] != 0) {
@@ -205,19 +237,23 @@ void describeFlood(const NetworkFlood& flood, uint32_t now, char* dest, size_t d
 void describeFloodGoingOn(const NetworkFlood& flood, uint32_t now, char* dest, size_t dest_size) {
   char going_for[16];
   char where[28];
+  char size[48];
   det::formatDuration((now - flood.first_frame_at) / 1000, going_for, sizeof(going_for));
-  formatFloodChannel(flood, where, sizeof(where));
-  snprintf(dest, dest_size, "WIFI ATTACK goes on: network flood, %s, %u networks%s, strongest rssi %d", going_for,
-           (unsigned)flood.networks, where, (int)flood.strongest_rssi);
+  formatFloodWhere(flood, where, sizeof(where));
+  formatFloodSize(flood, size, sizeof(size));
+  snprintf(dest, dest_size, "WIFI ATTACK goes on: network flood, %s, %s%s, strongest rssi %d", going_for, size, where,
+           floodRssi(flood));
 }
 
 void describeFloodOver(const NetworkFlood& flood, char* dest, size_t dest_size) {
   char lasted[16];
   char where[28];
+  char size[48];
   det::formatDuration((flood.last_frame_at - flood.first_frame_at) / 1000, lasted, sizeof(lasted));
-  formatFloodChannel(flood, where, sizeof(where));
-  snprintf(dest, dest_size, "WIFI ATTACK over: network flood, lasted %s, %u networks%s, strongest rssi %d", lasted,
-           (unsigned)flood.networks, where, (int)flood.strongest_rssi);
+  formatFloodWhere(flood, where, sizeof(where));
+  formatFloodSize(flood, size, sizeof(size));
+  snprintf(dest, dest_size, "WIFI ATTACK over: network flood, lasted %s, %s%s, strongest rssi %d", lasted, size, where,
+           floodRssi(flood));
 }
 
 enum AttackText : uint8_t {
@@ -261,7 +297,7 @@ static const char STORAGE_DAMAGED_NOTE[] = "storage: a damaged file was ignored"
 
 GuardModule::GuardModule(det::ScanBackend& backend, GuardStore& store)
     : _backend(backend), _store(store), _running(false), _first_loop_done(false), _autostart_pending(false),
-      _autostart_at(0), _now(0), _started_at(0), _taken_at(0), _learning(false), _networks_total(0),
+      _autostart_at(0), _now(0), _started_at(0), _taken_at(0), _learning(false), _networks_total(0), _one_clock_now(0),
       _frames_total(0), _to_everyone_total(0), _repeats_total(0), _alerts_sent(0), _budget(&_own_budget) {
   memset(_incidents, 0, sizeof(_incidents));
   memset(&_many, 0, sizeof(_many));
@@ -287,7 +323,8 @@ bool GuardModule::start() {
   DisconnectReport stale;
   _backend.takeDisconnects(stale);   // nothing counted before this moment is ours
   NetworkReport stale_networks;
-  _backend.takeNetworks(stale_networks);
+  _backend.takeNetworks(stale_networks, _now);
+  _one_clock_now = 0;
   _learning = true;
   _running = true;
   _started_at = _now;
@@ -302,6 +339,7 @@ void GuardModule::stop() {
   memset(_incidents, 0, sizeof(_incidents));   // no summaries: we stopped listening ourselves
   memset(&_many, 0, sizeof(_many));
   memset(&_flood, 0, sizeof(_flood));
+  _one_clock_now = 0;
 }
 
 int GuardModule::attacksNow() const {
@@ -334,7 +372,12 @@ void GuardModule::showStatus(cmdch::Reply& reply) {
   reply.printf("guard ON, autostart %s, running %s", autostart, running_for);
   reply.printf("disconnect frames: %u (%u to all devices), repeats: %u", (unsigned)_frames_total,
                (unsigned)_to_everyone_total, (unsigned)_repeats_total);
-  reply.printf("networks heard: %u%s", (unsigned)_networks_total, _learning ? " (learning)" : "");
+  if (_one_clock_now >= 2) {   // normal up to a handful: a router that announces several names
+    reply.printf("networks heard: %u%s, most sharing a clock: %u", (unsigned)_networks_total,
+                 _learning ? " (learning)" : "", (unsigned)_one_clock_now);
+  } else {
+    reply.printf("networks heard: %u%s", (unsigned)_networks_total, _learning ? " (learning)" : "");
+  }
   reply.printf("attacks now: %d | alerts: %u", attacksNow(), (unsigned)_alerts_sent);
   if (_store.damagedDataFound()) {
     reply.line(STORAGE_DAMAGED_NOTE);
@@ -559,9 +602,59 @@ void GuardModule::absorb(const DisconnectReport& report) {
   }
 }
 
+// Many networks with one clock: one transmitter stands behind them all.
+void GuardModule::absorbOneClock(const NetworkReport& report) {
+  _one_clock_now = report.one_clock_recent;
+
+  if (report.one_clock_now >= ONE_CLOCK_NETWORKS) {
+    if (_flood.state == INCIDENT_FREE) {
+      memset(&_flood, 0, sizeof(_flood));
+      _flood.state = INCIDENT_WATCHED;
+      _flood.first_frame_at = _now;
+      _flood.strongest_rssi = -128;
+    }
+    if (_flood.state == INCIDENT_WATCHED) {
+      _flood.state = INCIDENT_ATTACK_NEW;
+      if (_now - _flood.first_frame_at > 2 * WINDOW_HALF_MILLIS) {
+        _flood.first_frame_at = _now - 2 * WINDOW_HALF_MILLIS;   // it began with what was counted, not before
+      }
+    }
+    if (!_flood.one_transmitter) {
+      _flood.one_transmitter = true;
+      _flood.clock_networks = 0;
+      _flood.clock_rssi = -128;
+      _flood.clock_channel = 0;
+    }
+    _flood.clock_id = report.one_clock_id;
+  }
+
+  if (_flood.state == INCIDENT_FREE || !_flood.one_transmitter || report.one_clock_id != _flood.clock_id) {
+    return;
+  }
+  // what is known about the transmitter's networks, and whether they are still on the air
+  if (report.one_clock_total > _flood.clock_networks) {
+    _flood.clock_networks = report.one_clock_total;
+  }
+  if (report.one_clock_rssi >= _flood.clock_rssi) {
+    _flood.clock_rssi = report.one_clock_rssi;
+    _flood.clock_channel = report.one_clock_channel;
+  }
+  if (report.one_clock_name[0] != 0) {
+    memcpy(_flood.example, report.one_clock_name, sizeof(_flood.example));
+    _flood.example[sizeof(_flood.example) - 1] = 0;
+  }
+  if (report.one_clock_heard > 0 && report.one_clock_recent >= ONE_CLOCK_STILL_THERE) {
+    _flood.last_frame_at = _now;
+    if (_flood.state == INCIDENT_OVER) {   // it is back before we said it was over
+      _flood.state = _flood.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
+    }
+  }
+}
+
 // New networks, and networks of a flood heard again.
 void GuardModule::absorbNetworks(const NetworkReport& report) {
   _networks_total += report.new_networks;
+  absorbOneClock(report);   // judged from the first second on: it needs no knowledge of the surroundings
   if (_learning) {
     return;   // the surroundings as they are when we start: nothing to judge yet
   }
@@ -692,7 +785,7 @@ void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
       absorb(report);
     }
     NetworkReport networks;
-    if (_backend.takeNetworks(networks)) {
+    if (_backend.takeNetworks(networks, now_millis)) {
       absorbNetworks(networks);
     }
     // After the networks counted so far: what the radio collected while the main loop

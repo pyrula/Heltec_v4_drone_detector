@@ -79,8 +79,9 @@ public:
   // ... and noticing networks that were not there before. False from takeNetworks()
   // means this radio side does not keep track of them. newNetworkCrowd(): see
   // guard::NetworkCollector.
-  virtual bool takeNetworks(guard::NetworkReport& dest) {
+  virtual bool takeNetworks(guard::NetworkReport& dest, uint32_t now_millis) {
     (void)dest;
+    (void)now_millis;
     return false;
   }
   virtual void newNetworkCrowd(bool was_a_flood) { (void)was_a_flood; }

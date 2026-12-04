@@ -11,6 +11,14 @@
 // tool announces networks that do not exist: either a fixed list of them, again and
 // again, or a new made-up address with every frame.
 //
+// Two things give such a flood away:
+//  - many networks that were not there before appear within seconds;
+//  - many networks carry one and the same clock. Every announcement holds the clock of
+//    its transmitter (microseconds since it was switched on). Access points that have
+//    nothing to do with each other each have their own. One device pretending to be many
+//    networks has one clock for all of them - and on the ESP32, which most flood tools run
+//    on, the chip writes that clock into the frame itself, whatever the tool put there.
+//
 // As with the disconnect frames, the counting is done where the frames arrive (the
 // radio task): a flood of thousands of announcements costs a look into a table each.
 //
@@ -25,13 +33,14 @@ const int NETWORK_CHANNEL_COUNT = 13;   // 2.4 GHz channels 1..13
 struct Beacon {
   uint8_t network[6];             // the address of its access point
   char name[NETWORK_NAME_SIZE];   // printable ASCII, any other byte as '?'; "" when hidden or unreadable
+  uint64_t clock;                 // the transmitter's clock at the moment of sending, microseconds
 };
 
 // Reads a beacon (802.11 management frame from its frame control field on, without the
 // checksum). False for any other frame and for one too short to be a beacon.
 bool readBeacon(const uint8_t* frame, size_t len, Beacon& dest);
 
-// One place in the table of networks heard. 12 bytes.
+// One place in the table of networks heard. 14 bytes.
 struct KnownNetwork {
   uint8_t address[6];
   uint16_t last_heard;    // in units of 1.024 s
@@ -39,6 +48,8 @@ struct KnownNetwork {
   uint8_t crowd;          // the crowd it appeared in (see NetworkCollector); 0 = it came alone
   uint8_t times_heard;    // stops at 255
   uint8_t used;
+  uint8_t clock_group;    // the group of networks with one clock it was last counted in; 0 = none
+  uint8_t clock_slot;     // the 8-second slot in which it was last counted there
 };
 
 // What happened since the main loop last asked.
@@ -48,10 +59,30 @@ struct NetworkReport {
   uint8_t new_per_channel[NETWORK_CHANNEL_COUNT];   // where the new ones were heard; each stops at 255
   int8_t strongest_rssi;       // among the new ones, dBm; -128 when there were none
   char latest_name[NETWORK_NAME_SIZE];   // name of the latest new network that showed one; "" = none
+
+  // The largest group of networks that carry one clock, as it is now (not "since last asked"):
+  uint8_t one_clock_id;        // tells one group from another; 0 = there is no group
+  uint16_t one_clock_now;      // different networks of it heard in the current 8 seconds
+  uint16_t one_clock_recent;   // ... or in the 8 seconds before, whichever is more
+  uint16_t one_clock_heard;    // announcements with this clock since last asked; stops at 65535
+  uint32_t one_clock_total;    // different networks that have carried this clock since it appeared
+  int8_t one_clock_rssi;       // strongest reception, dBm
+  uint8_t one_clock_channel;   // where that was
+  char one_clock_name[NETWORK_NAME_SIZE];   // the name of one of them; "" = none seen
 };
 
 const uint32_t NETWORK_FORGET_SECONDS = 600;   // not heard for this long: counts as new when it returns
 const int CROWD_BIRTHS = 8;                    // new networks within 4 to 8 seconds that make a crowd
+
+// Two announcements carry "one clock" when clock minus time of reception agrees to within
+// this much. Measured on 2026-12-04: networks of one ESP32 agree to the microsecond and
+// drift by 0.3 ms in 24 s against our clock; the closest two real networks were 8 ms apart
+// (two names of one router), all others 0.7 s and more.
+const uint32_t ONE_CLOCK_TOLERANCE_MICROS = 2000;
+// Clocks followed at the same time. A group of one is given up when there are more
+// clocks around than this; a group forms when its second network is heard before that
+// many other clocks were.
+const int CLOCK_GROUPS = 48;
 
 // Keeps the table of networks heard. add() runs in the radio task, the rest in the main
 // loop: the owner must not let them run at the same time.
@@ -67,6 +98,14 @@ const int CROWD_BIRTHS = 8;                    // new networks within 4 to 8 sec
 // air after no new ones come. newCrowd() starts a new crowd and says what the one so far
 // was: not a flood (its networks are ordinary networks from then on), or a flood that is
 // over (its networks are forgotten: should the same ones come back, they are new again).
+//
+// One clock. Every announcement is put into a group by its clock: the same difference
+// between the clock and our time of reception as the group's latest (so a clock that runs
+// a little faster or slower than ours is followed), or exactly the same clock value (a
+// tool that sends a clock standing still). Each group counts the different networks heard
+// in it per 8 seconds. A network of its own is a group of one; with more clocks around
+// than groups, the smallest and longest unheard group makes room, so a group that many
+// networks share stays.
 class NetworkCollector {
 public:
   NetworkCollector();
@@ -76,12 +115,32 @@ public:
   void setTable(KnownNetwork* table, int capacity);
   void clear();   // forgets every network and what was counted
 
-  void add(const Beacon& beacon, int8_t rssi, uint8_t channel, uint32_t now_millis);
-  void take(NetworkReport& dest);   // hands over what was counted and starts afresh
+  // 'received_micros': when the frame arrived, by any clock of ours that counts
+  // microseconds steadily (only differences matter; it may wrap around).
+  void add(const Beacon& beacon, int8_t rssi, uint8_t channel, uint32_t now_millis, uint32_t received_micros);
+  void take(NetworkReport& dest, uint32_t now_millis);   // hands over what was counted and starts afresh
   void newCrowd(bool was_a_flood);
 
 private:
+  struct ClockGroup {
+    uint32_t offset;       // clock minus time of reception at the latest announcement, low 32 bits
+    uint64_t clock;        // the clock value of that announcement
+    uint32_t total;        // different networks counted in it since the clock appeared (or came back)
+    uint16_t this_slot;    // different networks heard in the current 8 seconds
+    uint16_t last_slot;    // ... in the 8 seconds before
+    uint16_t last_heard;   // in units of 1.024 s
+    uint16_t heard;        // announcements since the main loop last asked
+    uint8_t slot;          // which 8 seconds 'this_slot' is about
+    uint8_t id;            // 1..255
+    int8_t rssi;
+    uint8_t channel;
+    bool used;
+  };
+
   void restart();
+  void noteClock(KnownNetwork& network, const Beacon& beacon, int8_t rssi, uint8_t channel, uint32_t now_millis,
+                 uint32_t received_micros);
+  ClockGroup* groupOf(uint32_t offset, uint64_t clock, uint8_t slot, uint16_t now_seconds);
 
   KnownNetwork* _table;
   int _rows;
@@ -101,6 +160,11 @@ private:
   };
   RecentBirth _recent_births[CROWD_BIRTHS - 1];
   uint8_t _recent_next;
+
+  ClockGroup _clock_groups[CLOCK_GROUPS];
+  uint8_t _next_group_id;
+  char _group_name[NETWORK_NAME_SIZE];   // the name of a network of the group below
+  uint8_t _group_name_id;
 };
 
 }  // namespace guard
