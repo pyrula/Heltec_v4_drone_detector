@@ -44,6 +44,11 @@
 //   set floodcount <1..200>  how many networks the list has (default 60); they are announced in turn
 //   set floodrate <1..400> beacons per second, all networks together (default 100)
 //   set floodrandom on|off a new made-up address and name with every beacon instead of a list
+//   set floodseq run|stop  the running number of the frames: counted up by the WiFi driver
+//                          (default), or always zero, as tools that send a fixed template do
+// (The clock value inside the beacons cannot be chosen: the ESP32 writes its own clock into every
+// beacon it sends, whatever the frame handed to it says. Measured on 2026-12-04. So all the made-up
+// networks carry one and the same running clock - as they would from any flood tool on this chip.)
 //
 // The Remote ID frames themselves are built by the reference implementation opendroneid-core-c.
 
@@ -99,6 +104,7 @@ struct Config {
   uint32_t flood_count = 60;                     // networks in the list
   uint32_t flood_rate = 100;                     // beacons per second, all networks together
   bool flood_random = false;                     // a new address with every beacon
+  bool flood_sequence_runs = true;               // the frames' running number advances
 };
 
 static Config config;
@@ -261,7 +267,7 @@ static size_t buildBeacon(const uint8_t address[6], const char* name, size_t nam
   n += 6;
   frame_buffer[n++] = 0x00;   // sequence number: filled in by the driver
   frame_buffer[n++] = 0x00;
-  uint64_t timestamp = (uint64_t)micros();
+  uint64_t timestamp = (uint64_t)micros();   // replaced by the chip's own clock when the frame goes out
   memcpy(&frame_buffer[n], &timestamp, 8);
   n += 8;
   frame_buffer[n++] = 0x64;   // interval: 100 time units
@@ -307,7 +313,17 @@ static void sendFloodBeacon() {
     address[5] = (uint8_t)list_index;
     snprintf(name, sizeof(name), "TEST-FLOOD-%03u", (unsigned)(list_index + 1));
   }
-  sendRaw(config.channel, (int)buildBeacon(address, name, strlen(name)), flood_sent);
+  int len = (int)buildBeacon(address, name, strlen(name));
+  if (config.flood_sequence_runs) {
+    sendRaw(config.channel, len, flood_sent);   // the driver numbers the frames
+    return;
+  }
+  esp_wifi_set_channel(config.channel, WIFI_SECOND_CHAN_NONE);
+  if (esp_wifi_80211_tx(WIFI_IF_STA, frame_buffer, len, false) == ESP_OK) {   // false: the zero in the frame stays
+    flood_sent++;
+  } else {
+    tx_errors++;
+  }
 }
 
 // The WiFi library refuses to send deauthentication frames: it asks this function first.
@@ -513,6 +529,7 @@ static void printStatus() {
     Serial.printf("FLOOD %s, %u beacons per second, %u made-up networks in turn\n", config.flood ? "on" : "off",
                   (unsigned)config.flood_rate, (unsigned)config.flood_count);
   }
+  Serial.printf("FLOOD BEACONS running number %s\n", config.flood_sequence_runs ? "runs" : "stands still");
   Serial.printf("SENT %u beacons, %u nan, %u ble updates, %u network beacons, %u disconnects, %u flood beacons, "
                 "%u errors\n",
                 (unsigned)beacons_sent, (unsigned)nan_sent, (unsigned)ble_updates, (unsigned)net_sent,
@@ -592,6 +609,11 @@ static void handleSet(char* name, char* value) {
     ok = parseOnOff(value, config.flood);
   } else if (strcmp(name, "floodrandom") == 0) {
     ok = parseOnOff(value, config.flood_random);
+  } else if (strcmp(name, "floodseq") == 0) {
+    ok = strcmp(value, "run") == 0 || strcmp(value, "stop") == 0;
+    if (ok) {
+      config.flood_sequence_runs = strcmp(value, "run") == 0;
+    }
   } else if (strcmp(name, "floodcount") == 0) {
     long count = atol(value);
     ok = count >= 1 && count <= 200;
