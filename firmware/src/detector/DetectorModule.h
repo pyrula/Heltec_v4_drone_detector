@@ -63,6 +63,7 @@ public:
   uint32_t decodedFrames() const { return _rid_decoded; }
   uint32_t rejectedFrames() const { return _rid_rejected; }
   uint32_t alertsSent() const { return _alerts_sent; }
+  uint32_t alertCount() const override { return _alerts_sent; }
   const Tracker& tracker() const { return _tracker; }
 
 private:

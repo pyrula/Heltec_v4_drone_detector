@@ -51,6 +51,7 @@ needs no changes.
 | K-08 | New functions come as separate modules, without reworking MeshCore files | Done |
 | K-09 | `status` shows the version of the module next to the version of MeshCore | Done |
 | K-10 | The module notices when its files were compiled for another firmware variant (Bluetooth or USB) than the one they are in, and stays switched off instead of reading MeshCore's data at wrong places | Done; the check itself was not tried on the hardware |
+| K-11 | `status` shows how the run before the last restart went: how long it lasted, the least free memory and stack, the number of alerts. A restart resets the counters, so without this a night of work that ended in a restart leaves nothing to look at | Done |
 
 ### Stored data
 
@@ -71,6 +72,19 @@ Limits: the changes of the save that was cut short are lost (the list from befor
 full flash image wipes the note about the current copy; MeshCore's own file is then read, which may
 be one save behind. A write error that MeshCore itself does not notice is not noticed here either.
 MeshCore's settings file (`/prefs.json`) is small and rarely written, and is not kept twice.
+
+The run before the last restart (K-11): five minutes after its start and then every quarter of an
+hour the module notes down how long it has run, the least free internal memory and stack so far
+and the number of alerts about drones and attacks. The note is one small value in the chip's
+settings area; `status` of the next run shows it:
+
+```
+last restart: power on
+previous run: at least 9h 15m, heap min 47 k, stack min 4332, alerts 0
+```
+
+"At least": the run went on for up to a quarter of an hour after its last note. A run shorter
+than five minutes leaves no note; the line then tells of the run before it.
 
 ## 2. Drone detection
 
@@ -432,7 +446,7 @@ name: one or two of them cause nothing.
 | G-41 | A flood of frames does not worsen drone detection | M | Done | Trial: 300 frames/s on channel 6 together with the test drone – both alerts, the queue of drone frames at most 5 of 256 |
 | G-42 | Tables in external memory; free internal memory in the Bluetooth version does not fall below 40 kB | M | Done | The table of 1024 networks takes 16 kB of external memory. Version 0.4.0 fell to 35 kB (Bluetooth version, both detections on, app connected): every function had added objects in internal memory, 14.7 kB above MeshCore alone. Since 0.4.1 the modules and the guard's counters live in external memory, 2.3 kB above MeshCore alone. Reading of 0.4.1, Bluetooth version with the app connected: 53 kB free, 47 kB at the lowest |
 | G-43 | Logic independent of the hardware, with PC tests, including a test with random data | M | In progress | Grows with each further kind of attack. The random test also scans, watches, learns and feeds announcements of watched names from known and unknown transmitters |
-| G-44 | False-alarm trial: a night of work in ordinary surroundings without alerts, or with alerts that can be explained | M | Planned | |
+| G-44 | False-alarm trial: a night of work in ordinary surroundings without alerts, or with alerts that can be explained | M | Done | Two nights. The first, before the repetition rule of G-10: one alert about disconnections, explained and fixed. The second, version 0.4.1 with drone detection, the guard and two watched networks: no alert. Longer trials and other surroundings remain to be seen |
 
 ### Known limitations
 

@@ -77,6 +77,10 @@ public:
 
   // Called on every main loop pass. Raise alerts with channel.alert().
   virtual void loop(CommandChannel& channel, uint32_t now_millis) { }
+
+  // How many alerts about what it watches for (not notices about itself) this module has
+  // raised since the start.
+  virtual uint32_t alertCount() const { return 0; }
 };
 
 class CommandChannel {
@@ -93,6 +97,9 @@ public:
 
   // Sends an unsolicited message right away.
   void alert(const char* format, ...) __attribute__((format(printf, 2, 3)));
+
+  // The alerts of all modules together, see Module::alertCount().
+  uint32_t alertCount() const;
 
   bool hasPendingCommands() const { return _pending_count > 0 || _dropped; }
   size_t maxMessageLen() const { return _max_message_len; }

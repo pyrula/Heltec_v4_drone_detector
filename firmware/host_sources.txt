@@ -3,6 +3,7 @@
 # (Not listed: Esp32Scanner, DetectorSetup, MyMeshCmdChannel, SystemModule, TwinFileSetup - the glue to
 # the ESP32 and to MeshCore, which only the firmware build compiles.)
 cmd_channel/CommandChannel.cpp
+cmd_channel/RunSummary.cpp
 cmd_channel/TwinFile.cpp
 detector/DetectorModule.cpp
 detector/Tracker.cpp

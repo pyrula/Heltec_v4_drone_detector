@@ -111,6 +111,14 @@ bool CommandChannel::addModule(Module* module) {
   return true;
 }
 
+uint32_t CommandChannel::alertCount() const {
+  uint32_t total = 0;
+  for (int i = 0; i < _module_count; i++) {
+    total += _modules[i]->alertCount();
+  }
+  return total;
+}
+
 bool CommandChannel::submit(const char* text, size_t len) {
   if (_pending_count >= MAX_PENDING_COMMANDS) {
     _dropped = true;

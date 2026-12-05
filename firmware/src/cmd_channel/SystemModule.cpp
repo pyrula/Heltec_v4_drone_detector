@@ -12,6 +12,7 @@
 #include "TwinFileHooks.h"
 
 #ifdef ESP32
+  #include <Preferences.h>
   #include <esp_rom_sys.h>   // the chip's own, more detailed reset cause
   #include <freertos/FreeRTOS.h>
   #include <freertos/task.h>
@@ -64,6 +65,51 @@ static const char* restartReason(bool& unusual) {
 #endif
 }
 
+// The note about the run lives in the chip's settings area (NVS), like the state of the
+// stored files: a value there is replaced as a whole, also when the power goes in the middle.
+#ifdef ESP32
+static const char* const RUN_NAMESPACE = "nodecmd";
+static const char* const RUN_KEY = "run";
+#endif
+
+// Reads the note the run before this one left, once, before this run writes its own.
+void SystemModule::lookUpPreviousRun() {
+  if (_previous_looked_up) {
+    return;
+  }
+  _previous_looked_up = true;
+#ifdef ESP32
+  Preferences settings;
+  if (!settings.begin(RUN_NAMESPACE, true)) {   // read only; fails while nothing was ever stored
+    return;
+  }
+  uint8_t blob[cmdch::RUN_SUMMARY_BLOB_SIZE];
+  if (settings.getBytesLength(RUN_KEY) == sizeof(blob) && settings.getBytes(RUN_KEY, blob, sizeof(blob)) == sizeof(blob)) {
+    _previous_known = cmdch::decodeRunSummary(blob, sizeof(blob), _previous);
+  }
+  settings.end();
+#endif
+}
+
+void SystemModule::noteThisRun(uint32_t alerts) {
+#ifdef ESP32
+  cmdch::RunSummary run;
+  run.uptime_secs = _run_clock.uptimeSecs();
+  run.heap_min = ESP.getMinFreeHeap();
+  run.stack_min = (uint32_t)uxTaskGetStackHighWaterMark(NULL);
+  run.alerts = alerts;
+  uint8_t blob[cmdch::RUN_SUMMARY_BLOB_SIZE];
+  cmdch::encodeRunSummary(run, blob);
+  Preferences settings;
+  if (settings.begin(RUN_NAMESPACE, false)) {
+    settings.putBytes(RUN_KEY, blob, sizeof(blob));
+    settings.end();
+  }
+#else
+  (void)alerts;
+#endif
+}
+
 void SystemModule::help(cmdch::Reply& reply) {
   reply.line("ping - check the channel");
   reply.line("status - battery, radio, counters");
@@ -107,6 +153,11 @@ void SystemModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
   if (_test_alert_armed && now_millis - _test_alert_start >= _test_alert_delay_secs * 1000UL) {
     _test_alert_armed = false;
     channel.alert("ALERT: test (requested %u s ago)", (unsigned)_test_alert_delay_secs);
+  }
+
+  lookUpPreviousRun();
+  if (_run_clock.tick(now_millis)) {
+    noteThisRun(channel.alertCount());
   }
 
   if (!_restart_reported && now_millis >= RESTART_ALERT_DELAY_MILLIS) {
@@ -176,6 +227,12 @@ void SystemModule::status(cmdch::Reply& reply) {
                board.getBattMilliVolts() / 1000.0f);
   bool unusual;
   reply.printf("last restart: %s", restartReason(unusual));
+  lookUpPreviousRun();
+  if (_previous_known) {
+    char previous[120];
+    cmdch::describePreviousRun(_previous, previous, sizeof(previous));
+    reply.line(previous);
+  }
   reply.printf("noise %d dBm, last rx %d dBm / snr %.1f", (int)radio_driver.getNoiseFloor(),
                (int)radio_driver.getLastRSSI(), radio_driver.getLastSNR());
   reply.printf("rx %u (err %u), tx %u, tx air %u s", (unsigned)radio_driver.getPacketsRecv(),

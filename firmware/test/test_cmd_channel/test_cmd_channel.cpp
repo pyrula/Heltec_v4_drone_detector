@@ -1,11 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
 
 #include "../../src/cmd_channel/CommandChannel.h"
 #include "../../src/cmd_channel/ModuleVersion.h"
+#include "../../src/cmd_channel/RunSummary.h"
 
 using cmdch::CommandChannel;
 using cmdch::Module;
@@ -325,6 +327,140 @@ TEST(CmdReply, MessageLimitIsClampedToBufferSize) {
     joined += message.text;
   }
   EXPECT_EQ(joined, text);
+}
+
+/* ------------------------------ the note about the run ------------------------------ */
+
+namespace {
+
+// A module that has raised a given number of alerts.
+class CountingModule : public Module {
+public:
+  explicit CountingModule(uint32_t alerts) : alerts(alerts) { }
+  const char* name() const override { return "counting"; }
+  void help(Reply&) override { }
+  bool handleCommand(const char*, const char*, Reply&) override { return false; }
+  uint32_t alertCount() const override { return alerts; }
+  uint32_t alerts;
+};
+
+cmdch::RunSummary nightRun() {
+  cmdch::RunSummary run;
+  run.uptime_secs = 9 * 3600 + 15 * 60 + 40;
+  run.heap_min = 47 * 1024 + 500;
+  run.stack_min = 4332;
+  run.alerts = 3;
+  return run;
+}
+
+}  // namespace
+
+TEST(CmdChannel, TheAlertsOfAllModulesAreCountedTogether) {
+  CaptureSink sink;
+  CommandChannel channel(sink, MAX_LEN);
+  EchoModule echo;   // counts none
+  CountingModule drones(2);
+  CountingModule attacks(5);
+  channel.addModule(&echo);
+  channel.addModule(&drones);
+  channel.addModule(&attacks);
+  EXPECT_EQ(7u, channel.alertCount());
+}
+
+TEST(RunSummary, SurvivesBeingStored) {
+  uint8_t blob[cmdch::RUN_SUMMARY_BLOB_SIZE];
+  cmdch::encodeRunSummary(nightRun(), blob);
+  cmdch::RunSummary back;
+  ASSERT_TRUE(cmdch::decodeRunSummary(blob, sizeof(blob), back));
+  EXPECT_EQ(9u * 3600 + 15 * 60 + 40, back.uptime_secs);
+  EXPECT_EQ(47u * 1024 + 500, back.heap_min);
+  EXPECT_EQ(4332u, back.stack_min);
+  EXPECT_EQ(3u, back.alerts);
+}
+
+TEST(RunSummary, DamagedOrForeignDataIsNotRead) {
+  uint8_t blob[cmdch::RUN_SUMMARY_BLOB_SIZE];
+  cmdch::encodeRunSummary(nightRun(), blob);
+  cmdch::RunSummary back;
+
+  for (size_t i = 0; i < sizeof(blob); i++) {   // any single byte changed
+    uint8_t damaged[cmdch::RUN_SUMMARY_BLOB_SIZE];
+    memcpy(damaged, blob, sizeof(blob));
+    damaged[i] ^= 0x40;
+    EXPECT_FALSE(cmdch::decodeRunSummary(damaged, sizeof(damaged), back)) << "byte " << i;
+  }
+  EXPECT_FALSE(cmdch::decodeRunSummary(blob, sizeof(blob) - 1, back));   // cut short
+  uint8_t longer[cmdch::RUN_SUMMARY_BLOB_SIZE + 1] = { 0 };
+  memcpy(longer, blob, sizeof(blob));
+  EXPECT_FALSE(cmdch::decodeRunSummary(longer, sizeof(longer), back));
+  uint8_t nothing[cmdch::RUN_SUMMARY_BLOB_SIZE] = { 0 };
+  EXPECT_FALSE(cmdch::decodeRunSummary(nothing, sizeof(nothing), back));
+}
+
+TEST(RunSummary, IsToldInOneLine) {
+  char text[96];
+  cmdch::describePreviousRun(nightRun(), text, sizeof(text));
+  EXPECT_STREQ("previous run: at least 9h 15m, heap min 47 k, stack min 4332, alerts 3", text);
+
+  cmdch::RunSummary run = nightRun();
+  run.uptime_secs = 5 * 60 + 2;
+  run.alerts = 0;
+  cmdch::describePreviousRun(run, text, sizeof(text));
+  EXPECT_STREQ("previous run: at least 5m, heap min 47 k, stack min 4332, alerts 0", text);
+
+  run.uptime_secs = 3 * 86400 + 2 * 3600 + 5 * 60;
+  cmdch::describePreviousRun(run, text, sizeof(text));
+  EXPECT_STREQ("previous run: at least 3d 2h 05m, heap min 47 k, stack min 4332, alerts 0", text);
+
+  // the largest figures still fit and stay within the buffer
+  run.uptime_secs = run.heap_min = run.stack_min = run.alerts = 0xFFFFFFFFu;
+  char small[40];
+  cmdch::describePreviousRun(run, small, sizeof(small));
+  EXPECT_EQ(strlen(small), sizeof(small) - 1);   // cut off, not written past the end
+  char large[120];   // what 'status' gives it
+  cmdch::describePreviousRun(run, large, sizeof(large));
+  EXPECT_STREQ("previous run: at least 49710d 6h 28m, heap min 4194303 k, stack min 4294967295, alerts 4294967295", large);
+}
+
+TEST(RunClock, NotesAfterFiveMinutesAndThenEveryQuarterOfAnHour) {
+  cmdch::RunClock clock;
+  std::vector<uint32_t> noted_at;   // seconds
+  for (uint32_t now = 1000; now <= 60UL * 60UL * 1000UL; now += 250) {
+    if (clock.tick(now)) {
+      noted_at.push_back(now / 1000);
+    }
+  }
+  ASSERT_EQ(4u, noted_at.size());
+  EXPECT_EQ(300u, noted_at[0]);
+  EXPECT_EQ(300u + 900u, noted_at[1]);
+  EXPECT_EQ(300u + 1800u, noted_at[2]);
+  EXPECT_EQ(300u + 2700u, noted_at[3]);
+  EXPECT_EQ(3600u, clock.uptimeSecs());
+}
+
+TEST(RunClock, CountsOnAcrossTheWrapOfTheMillisecondCounter) {
+  cmdch::RunClock clock;
+  uint32_t now = 0xFFFFFFFFu - 120000;   // two minutes before the counter starts again at zero
+  // (a run that is older than five minutes at its first call notes itself at once)
+  EXPECT_TRUE(clock.tick(now));
+  uint32_t started_with = clock.uptimeSecs();
+  int notes = 0;
+  for (int step = 0; step < 4 * 20 * 60; step++) {   // twenty minutes in steps of a quarter second
+    now += 250;
+    if (clock.tick(now)) {
+      notes++;
+    }
+  }
+  EXPECT_EQ(started_with + 20 * 60, clock.uptimeSecs());
+  EXPECT_EQ(1, notes);   // a quarter of an hour after the first one
+}
+
+TEST(RunClock, ALongPauseOfTheMainLoopGivesOneNote) {
+  cmdch::RunClock clock;
+  clock.tick(1000);
+  EXPECT_TRUE(clock.tick(1000 + 4UL * 3600UL * 1000UL));   // four hours without a pass
+  EXPECT_FALSE(clock.tick(1000 + 4UL * 3600UL * 1000UL + 250));
+  EXPECT_EQ(4u * 3600 + 1, clock.uptimeSecs());
 }
 
 // The firmware shows MODULE_VERSION; the project's version is the VERSION file at its top.

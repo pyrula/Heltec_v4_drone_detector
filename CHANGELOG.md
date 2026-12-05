@@ -5,6 +5,20 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [0.5.0] - 2026-12-05
+
+### Added
+
+- `status` shows how the run before the last restart went:
+  `previous run: at least 9h 15m, heap min 47 k, stack min 4332, alerts 0`. The module notes these
+  figures five minutes after its start and then every quarter of an hour, in the chip's settings
+  area; a restart no longer takes the figures of a night of work with it.
+
+### Changed
+
+- Requirements: the false-alarm trial of the WiFi guard (G-44) is done – a night with drone
+  detection, the guard and two watched networks gave no alert.
+
 ## [0.4.1] - 2026-12-04
 
 ### Fixed
@@ -133,6 +147,7 @@ The first numbered version. Built with MeshCore `companion-v1.19.0` for the Helt
 - The public documentation is in English; `docs/wymagania.md` became `docs/requirements.md` and
   `docs/integracja_meshcore.md` became `docs/meshcore_integration.md`.
 
+[0.5.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.5.0
 [0.4.1]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.4.1
 [0.4.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.4.0
 [0.3.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.3.0
