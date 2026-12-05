@@ -3,12 +3,17 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "../../src/cmd_channel/CommandChannel.h"
+#include "../../src/detector/SealedStore.h"
+#include "../../src/guard/GuardModule.h"
+#include "../../src/guard/GuardStore.h"
+#include "../../src/unit_link/LinkFiles.h"
 #include "../../src/unit_link/LinkFrame.h"
 #include "../../src/unit_link/LinkNodes.h"
 #include "../../src/unit_link/LinkSession.h"
@@ -1083,4 +1088,414 @@ TEST(LinkCommands, ABadLineLosesNoCommandAndNoAnswer) {
   }
   EXPECT_EQ(100, answered);
   EXPECT_EQ(100, rig.unit_detect.commands_taken);   // each carried out once
+}
+
+/* ------------------------- the stored files, position and time ------------------------- */
+
+namespace {
+
+// The file system of the Heltec.
+class MemoryFiles : public det::BlobFiles {
+public:
+  std::map<std::string, Bytes> files;
+  bool fail_writes = false;
+  int writes = 0;
+
+  size_t read(const char* path, uint8_t* dest, size_t max_len) override {
+    auto found = files.find(path);
+    if (found == files.end()) {
+      return 0;
+    }
+    size_t len = found->second.size() < max_len ? found->second.size() : max_len;
+    memcpy(dest, found->second.data(), len);
+    return len;
+  }
+  bool write(const char* path, const uint8_t* src, size_t len) override {
+    if (fail_writes) {
+      return false;
+    }
+    writes++;
+    files[path] = Bytes(src, src + len);
+    return true;
+  }
+  bool remove(const char* path) override { return files.erase(path) > 0; }
+};
+
+// A radio that hears nothing: the modules only need one to exist.
+class QuietRadio : public det::ScanBackend {
+public:
+  bool startWifi() override { return true; }
+  void stopWifi() override { }
+  bool startBle() override { return true; }
+  void stopBle() override { }
+  const char* wifiError() const override { return ""; }
+  const char* bleError() const override { return ""; }
+  void loop(uint32_t) override { }
+  void readCounters(det::ScanCounters& dest) const override { dest = det::ScanCounters(); }
+  bool pollFrame(det::Frame&) override { return false; }
+};
+
+const size_t GUARD_RECORD_SIZE = det::SEALED_HEADER_SIZE + guard::GUARD_CONTENT_SIZE;
+
+struct MirrorList {
+  unitlink::MirroredFile files[4];
+  MirrorList() {
+    files[0] = { det::SealedStore::SLOT_PATHS[0], det::STORE_RECORD_SIZE };
+    files[1] = { det::SealedStore::SLOT_PATHS[1], det::STORE_RECORD_SIZE };
+    files[2] = { guard::SealedGuardStore::SLOT_PATHS[0], GUARD_RECORD_SIZE };
+    files[3] = { guard::SealedGuardStore::SLOT_PATHS[1], GUARD_RECORD_SIZE };
+  }
+};
+
+// Everything on the unit's board: built anew when the unit is powered up.
+struct UnitBoard {
+  UnitBoard(unitlink::Port& port, const MirrorList& list)
+      : memory(2 * det::STORE_RECORD_SIZE + 2 * GUARD_RECORD_SIZE),
+        queue(16384),
+        mirror(list.files, 4, memory.data(), memory.size()),
+        node(port, queue.data(), queue.size(), "0.6.0"),
+        channel(node.sink(), cmdch::MAX_MESSAGE_LEN),
+        guard_work(guard::GUARD_STORE_WORK_SIZE),
+        guard_store(mirror, guard_work.data(), guard_work.size()),
+        guard_module(radio, guard_store),
+        detector_work(det::STORE_WORK_SIZE),
+        detector_store(mirror, detector_work.data(), detector_work.size()) {
+    channel.addModule(&guard_module);
+    node.attach(channel);
+    node.attachFiles(mirror);
+    node.attachContext(context);
+  }
+
+  std::vector<uint8_t> memory;
+  std::vector<uint8_t> queue;
+  unitlink::MirrorUnit mirror;
+  unitlink::UnitContext context;
+  unitlink::UnitNode node;
+  cmdch::CommandChannel channel;
+  QuietRadio radio;
+  std::vector<uint8_t> guard_work;
+  guard::SealedGuardStore guard_store;
+  guard::GuardModule guard_module;
+  std::vector<uint8_t> detector_work;
+  det::SealedStore detector_store;
+};
+
+// The Heltec with its files, its position and its clock, and a unit that can be powered,
+// unplugged and replaced.
+struct StoreRig : det::PositionSource, det::TimeSource {
+  StoreRig()
+      : scratch(det::STORE_RECORD_SIZE),
+        host_queue(8192),
+        mirror_host(host_files, list.files, 4, scratch.data(), scratch.size()),
+        host_node(host_end, host_queue.data(), host_queue.size(), "0.6.0", 154, 1, user),
+        handed_over(host_node, HANDED_OVER, 2),
+        host_channel(user, 154) {
+    host_node.attachFiles(mirror_host);
+    host_node.attachContext(*this, *this);
+    host_channel.addModule(&handed_over);
+    position.valid = false;
+    position.lat_e7 = 0;
+    position.lon_e7 = 0;
+  }
+
+  det::Position ownPosition() override { return position; }
+  uint32_t epochSeconds() override { return clock_set ? clock_base + (now - clock_base_at) / 1000 : 0; }
+  void setClock(uint32_t epoch) {
+    clock_set = true;
+    clock_base = epoch;
+    clock_base_at = now;
+  }
+
+  void powerUnit() { unit.reset(new UnitBoard(unit_end, list)); }
+  void unplugUnit() {
+    unit.reset();
+    host_to_unit.bytes.clear();
+    unit_to_host.bytes.clear();
+  }
+
+  void run(uint32_t millis, uint32_t step = 5) {
+    for (uint32_t passed = 0; passed < millis; passed += step) {
+      now += step;
+      for (unitlink::NodeEvent event = host_node.loop(now); event != unitlink::NODE_NOTHING; event = host_node.loop(now)) {
+        Rig::note(host_story, event);
+      }
+      host_channel.loop(now);
+      if (unit) {
+        for (unitlink::NodeEvent event = unit->node.loop(now); event != unitlink::NODE_NOTHING;
+             event = unit->node.loop(now)) {
+          Rig::note(unit_story, event);
+          if (event == unitlink::NODE_CONNECTED) {
+            unit_synced_when_told = unit->mirror.synced();
+            unit->guard_module.begin();   // the module reads its settings: the files are there
+          }
+        }
+      }
+    }
+  }
+
+  Lines type(const std::string& command, uint32_t wait = 500) {
+    size_t before = user.said.size();
+    host_channel.submit(command.c_str(), command.size());
+    run(wait);
+    Lines answers;
+    for (size_t i = before; i < user.said.size(); i++) {
+      answers.push_back(user.said[i].text);
+    }
+    return answers;
+  }
+
+  // what a module on the Heltec itself would read from its files now
+  // (looked up in a copy of the files: looking must not change them)
+  guard::GuardSettings guardSettingsOnTheBoard() {
+    std::vector<uint8_t> work(guard::GUARD_STORE_WORK_SIZE);
+    MemoryFiles copy = host_files;
+    guard::SealedGuardStore store(copy, work.data(), work.size());
+    guard::GuardSettings settings;
+    store.load(settings);
+    return settings;
+  }
+  void storeGuardSettingsOnTheBoard(bool autostart) {
+    std::vector<uint8_t> work(guard::GUARD_STORE_WORK_SIZE);
+    guard::SealedGuardStore store(host_files, work.data(), work.size());
+    guard::GuardSettings settings;
+    settings.autostart = autostart;
+    ASSERT_TRUE(store.save(settings));
+  }
+
+  MirrorList list;
+  Wire host_to_unit;
+  Wire unit_to_host;
+  End host_end{ host_to_unit, unit_to_host };
+  End unit_end{ unit_to_host, host_to_unit };
+  ListeningSink user;
+  MemoryFiles host_files;
+  std::vector<uint8_t> scratch;
+  std::vector<uint8_t> host_queue;
+  unitlink::MirrorHost mirror_host;
+  unitlink::HostNode host_node;
+  unitlink::RemoteCommands handed_over;
+  cmdch::CommandChannel host_channel;
+  std::unique_ptr<UnitBoard> unit;
+  det::Position position;
+  bool clock_set = false;
+  uint32_t clock_base = 0;
+  uint32_t clock_base_at = 0;
+  Story host_story;
+  Story unit_story;
+  bool unit_synced_when_told = false;
+  uint32_t now = 20000;
+};
+
+}  // namespace
+
+TEST(LinkFiles, TheUnitStartsWithTheFilesOfTheBoard) {
+  StoreRig rig;
+  rig.storeGuardSettingsOnTheBoard(true);
+  rig.powerUnit();
+  rig.run(1000);
+  ASSERT_EQ(Story({ "connected" }), rig.host_story);
+  ASSERT_EQ(Story({ "connected" }), rig.unit_story);
+  EXPECT_TRUE(rig.unit_synced_when_told);   // the unit is told only when the files are there
+  Lines answer = rig.type("guard");
+  ASSERT_EQ(1u, answer.size());
+  EXPECT_EQ("guard OFF, autostart on", answer[0]);
+
+  // a board without stored files: the unit starts with the defaults, as the board would
+  StoreRig fresh;
+  fresh.powerUnit();
+  fresh.run(1000);
+  EXPECT_EQ(Lines({ "guard OFF, autostart off" }), fresh.type("guard"));
+}
+
+TEST(LinkFiles, ACommandThatArrivesBeforeTheFilesWaitsForThem) {
+  StoreRig rig;
+  rig.storeGuardSettingsOnTheBoard(true);
+  rig.powerUnit();
+  while (rig.host_story.empty()) {
+    rig.run(5);
+  }
+  ASSERT_TRUE(rig.unit_story.empty());   // the unit is not ready yet
+  // typed in the very moment the unit is found: answered once the unit has read its settings
+  EXPECT_EQ(Lines({ "guard OFF, autostart on" }), rig.type("guard", 1000));
+}
+
+TEST(LinkFiles, WhatTheUnitSavesIsStoredOnTheBoard) {
+  StoreRig rig;
+  rig.powerUnit();
+  rig.run(1000);
+  EXPECT_FALSE(rig.guardSettingsOnTheBoard().autostart);
+  Lines answer = rig.type("guard autostart on");
+  ASSERT_EQ(1u, answer.size());
+  EXPECT_EQ(std::string::npos, answer[0].find("NOT saved")) << answer[0];
+  EXPECT_TRUE(rig.guardSettingsOnTheBoard().autostart);
+  EXPECT_EQ(0u, rig.mirror_host.writesFailed());
+
+  // the files on the board are the unit's copy, byte for byte
+  for (const unitlink::MirroredFile& file : rig.list.files) {
+    Bytes copy(file.capacity);
+    copy.resize(rig.unit->mirror.read(file.path, copy.data(), copy.size()));
+    auto on_board = rig.host_files.files.find(file.path);
+    if (copy.empty()) {
+      EXPECT_TRUE(on_board == rig.host_files.files.end()) << file.path;
+    } else {
+      ASSERT_TRUE(on_board != rig.host_files.files.end()) << file.path;
+      EXPECT_EQ(copy, on_board->second) << file.path;
+    }
+  }
+}
+
+TEST(LinkFiles, WhenTheUnitIsGoneTheBoardHasWhatItSavedAndTheNextUnitGetsIt) {
+  StoreRig rig;
+  rig.powerUnit();
+  rig.run(1000);
+  rig.type("guard autostart on");
+  rig.unplugUnit();
+  rig.run(4000);
+  ASSERT_EQ(Story({ "connected", "lost" }), rig.host_story);
+  EXPECT_TRUE(rig.guardSettingsOnTheBoard().autostart);   // what the board's own module reads now
+
+  rig.storeGuardSettingsOnTheBoard(false);   // changed on the board while it worked alone
+  rig.powerUnit();                           // another unit is plugged in
+  rig.run(2000);
+  EXPECT_EQ(Lines({ "guard OFF, autostart off" }), rig.type("guard"));
+}
+
+TEST(LinkFiles, ALargeFileTravelsInPiecesAndIsStoredOnlyWhole) {
+  ASSERT_GT(det::STORE_RECORD_SIZE, 3 * unitlink::FILE_CHUNK_SIZE);   // the detector's file: four pieces
+  StoreRig rig;
+  {
+    std::vector<uint8_t> work(det::STORE_WORK_SIZE);   // the board's own detector saved its settings before
+    det::SealedStore store(rig.host_files, work.data(), work.size());
+    det::Settings settings;
+    settings.update_secs = 30;
+    ASSERT_TRUE(store.save(settings));
+  }
+  rig.powerUnit();
+  rig.run(2000);
+  ASSERT_EQ(Story({ "connected" }), rig.unit_story);
+  det::Settings on_unit;
+  ASSERT_TRUE(rig.unit->detector_store.load(on_unit));
+  EXPECT_EQ(30, on_unit.update_secs);
+
+  // the unit saves; the line goes dead after a few pieces
+  std::map<std::string, Bytes> before = rig.host_files.files;
+  int writes_before = rig.host_files.writes;
+  on_unit.update_secs = 120;
+  ASSERT_TRUE(rig.unit->detector_store.save(on_unit));
+  rig.run(15);
+  rig.unit_to_host.cut = true;
+  rig.run(5000);
+  EXPECT_EQ(writes_before, rig.host_files.writes);   // nothing half-written
+  EXPECT_EQ(before, rig.host_files.files);
+
+  // with the line in order the whole file arrives and the board reads the new setting
+  rig.unit_to_host.cut = false;
+  rig.unplugUnit();
+  rig.powerUnit();
+  rig.run(2000);
+  ASSERT_TRUE(rig.unit->detector_store.load(on_unit));
+  EXPECT_EQ(30, on_unit.update_secs);   // (the save that was cut short is lost, the one before is in use)
+  on_unit.update_secs = 600;
+  ASSERT_TRUE(rig.unit->detector_store.save(on_unit));
+  rig.run(1000);
+  EXPECT_EQ(writes_before + 1, rig.host_files.writes);
+  std::vector<uint8_t> work(det::STORE_WORK_SIZE);
+  det::SealedStore store(rig.host_files, work.data(), work.size());
+  det::Settings on_board;
+  ASSERT_TRUE(store.load(on_board));
+  EXPECT_EQ(600, on_board.update_secs);
+}
+
+TEST(LinkFiles, AFileTheBoardCannotStoreIsToldToTheUser) {
+  StoreRig rig;
+  rig.host_files.fail_writes = true;   // the flash of the board is out of order
+  rig.powerUnit();
+  rig.run(1000);
+  rig.type("guard autostart on", 1000);
+  bool told = false;
+  for (const Said& entry : rig.user.said) {
+    if (entry.text == "Storage error on the main board: the last change was NOT saved") {
+      told = true;
+      EXPECT_TRUE(entry.is_alert);
+    }
+  }
+  EXPECT_TRUE(told);
+  EXPECT_GE(rig.mirror_host.writesFailed(), 1u);
+  EXPECT_TRUE(rig.host_files.files.empty());
+}
+
+TEST(LinkFiles, AFileThatIsNotOnTheListIsNotTaken) {
+  StoreRig rig;
+  rig.powerUnit();
+  rig.run(1000);
+  std::map<std::string, Bytes> before = rig.host_files.files;
+  uint8_t data[4] = { 1, 2, 3, 4 };
+  EXPECT_FALSE(rig.unit->mirror.write("/contacts3", data, sizeof(data)));   // MeshCore's own: not the unit's business
+  EXPECT_FALSE(rig.unit->mirror.remove("/contacts3"));
+  EXPECT_EQ(0u, rig.unit->mirror.read("/contacts3", data, sizeof(data)));
+  std::vector<uint8_t> too_long(GUARD_RECORD_SIZE + 1);
+  EXPECT_FALSE(rig.unit->mirror.write(guard::SealedGuardStore::SLOT_PATHS[0], too_long.data(), too_long.size()));
+  rig.run(500);
+  EXPECT_EQ(before, rig.host_files.files);
+  EXPECT_EQ(0u, rig.host_files.files.count("/contacts3"));
+
+  // before the files have arrived nothing can be written either (it would not be kept)
+  StoreRig early;
+  early.powerUnit();
+  EXPECT_FALSE(early.unit->mirror.write(guard::SealedGuardStore::SLOT_PATHS[0], data, sizeof(data)));
+}
+
+TEST(LinkFiles, RemovingAFileOnTheUnitRemovesItOnTheBoard) {
+  StoreRig rig;
+  rig.storeGuardSettingsOnTheBoard(true);
+  ASSERT_FALSE(rig.host_files.files.empty());
+  rig.powerUnit();
+  rig.run(1000);
+  for (const char* path : guard::SealedGuardStore::SLOT_PATHS) {
+    rig.unit->mirror.remove(path);
+  }
+  rig.run(500);
+  EXPECT_TRUE(rig.host_files.files.empty());
+}
+
+TEST(LinkContext, PositionAndTimeReachTheUnitAndFollowTheBoard) {
+  StoreRig rig;
+  rig.position.valid = true;
+  rig.position.lat_e7 = 521234567;
+  rig.position.lon_e7 = -210987654;
+  rig.setClock(1796480000u);
+  rig.powerUnit();
+  rig.run(500);
+  det::Position on_unit = rig.unit->context.ownPosition();
+  EXPECT_TRUE(on_unit.valid);
+  EXPECT_EQ(521234567, on_unit.lat_e7);
+  EXPECT_EQ(-210987654, on_unit.lon_e7);
+  EXPECT_NEAR((double)rig.epochSeconds(), (double)rig.unit->context.epochSeconds(), 1.0);
+
+  rig.run(3000);   // between two issues the unit's clock runs on by itself
+  EXPECT_NEAR((double)rig.epochSeconds(), (double)rig.unit->context.epochSeconds(), 1.0);
+
+  rig.position.lat_e7 = 500000000;   // the board moved; the app set the clock
+  rig.setClock(1800000000u);
+  rig.run(unitlink::CONTEXT_MILLIS + 200);
+  EXPECT_EQ(500000000, rig.unit->context.ownPosition().lat_e7);
+  EXPECT_NEAR(1800000005.0, (double)rig.unit->context.epochSeconds(), 1.5);
+}
+
+TEST(LinkContext, WhatTheBoardDoesNotKnowTheUnitDoesNotInvent) {
+  StoreRig rig;   // no position set, clock not set
+  rig.powerUnit();
+  rig.run(6000);
+  EXPECT_FALSE(rig.unit->context.ownPosition().valid);
+  EXPECT_EQ(0u, rig.unit->context.epochSeconds());
+
+  // and what it knew is forgotten when the board is gone
+  rig.position.valid = true;
+  rig.setClock(1796480000u);
+  rig.run(6000);
+  EXPECT_TRUE(rig.unit->context.ownPosition().valid);
+  rig.host_to_unit.cut = true;
+  rig.run(4000);
+  EXPECT_FALSE(rig.unit->context.ownPosition().valid);
+  EXPECT_EQ(0u, rig.unit->context.epochSeconds());
 }
