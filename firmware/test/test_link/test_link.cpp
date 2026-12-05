@@ -8,7 +8,9 @@
 #include <string>
 #include <vector>
 
+#include "../../src/cmd_channel/CommandChannel.h"
 #include "../../src/unit_link/LinkFrame.h"
+#include "../../src/unit_link/LinkNodes.h"
 #include "../../src/unit_link/LinkSession.h"
 #include "../../src/unit_link/LinkStream.h"
 
@@ -780,4 +782,305 @@ TEST(LinkSession, NoiseOnTheLineStartsNoSession) {
   bench.run(5000);
   EXPECT_TRUE(bench.unit_story.empty());
   EXPECT_FALSE(bench.unit->connected());
+}
+
+/* ------------------------- commands, answers and alerts over the link ------------------------- */
+
+namespace {
+
+struct Said {
+  std::string text;
+  bool is_alert;
+};
+
+class ListeningSink : public cmdch::Sink {
+public:
+  std::vector<Said> said;
+  void deliver(const char* message, bool is_alert) override { said.push_back({ message, is_alert }); }
+
+  std::vector<std::string> texts() const {
+    std::vector<std::string> all;
+    for (const Said& entry : said) {
+      all.push_back(entry.text);
+    }
+    return all;
+  }
+};
+
+// Stands for a detection module. The same class is put on the Heltec ("local") and on the
+// unit ("unit"), as the real modules are.
+class DetectStandIn : public cmdch::Module {
+public:
+  explicit DetectStandIn(const char* where) : commands_taken(0), raise_alert(false), _where(where), _alerts(0) { }
+
+  const char* name() const override { return "det"; }
+  void help(cmdch::Reply& reply) override { reply.line("det - drone detection; det list"); }
+
+  bool handleCommand(const char* command, const char* args, cmdch::Reply& reply) override {
+    if (strcmp(command, "det") != 0) {
+      return false;
+    }
+    commands_taken++;
+    if (strcmp(args, "list") == 0) {
+      for (int i = 1; i <= 12; i++) {
+        reply.printf("%d. TEST-DRONE-%04d (RID WiFi) rssi -%d, 1.%d km NE, seen %ds ago", i, i, 40 + i, i, i * 3);
+      }
+    } else if (strncmp(args, "echo ", 5) == 0) {
+      reply.printf("echo: %s", args + 5);
+    } else {
+      reply.printf("detect ON (%s)", _where);
+    }
+    return true;
+  }
+
+  void loop(cmdch::CommandChannel& channel, uint32_t) override {
+    if (raise_alert) {
+      raise_alert = false;
+      _alerts++;
+      channel.alert("DRONE TEST-DRONE-0001 (RID WiFi) rssi -47 (%s)", _where);
+    }
+  }
+
+  uint32_t alertCount() const override { return _alerts; }
+
+  int commands_taken;
+  bool raise_alert;
+
+private:
+  const char* _where;
+  uint32_t _alerts;
+};
+
+class PingModule : public cmdch::Module {
+public:
+  const char* name() const override { return "system"; }
+  void help(cmdch::Reply& reply) override { reply.line("ping - check the channel"); }
+  bool handleCommand(const char* command, const char*, cmdch::Reply& reply) override {
+    if (strcmp(command, "ping") != 0) {
+      return false;
+    }
+    reply.line("pong");
+    return true;
+  }
+};
+
+const char* const HANDED_OVER[] = { "det", "guard" };
+
+// A Heltec with its command channel and a unit with its own, joined by a serial line.
+struct Rig {
+  explicit Rig(uint16_t max_message_len = 154, size_t host_queue_size = 4096)
+      : host_queue(host_queue_size),
+        host_node(host_end, host_queue.data(), host_queue.size(), "0.6.0", max_message_len, 1, user),
+        handed_over(host_node, HANDED_OVER, 2),
+        host_channel(user, max_message_len),
+        unit_node(unit_end, unit_queue, sizeof(unit_queue), "0.6.0"),
+        unit_channel(unit_node.sink(), cmdch::MAX_MESSAGE_LEN) {
+    host_channel.addModule(&ping);
+    host_channel.addModule(&handed_over);   // before the module it stands in for
+    host_channel.addModule(&local_detect);
+    unit_channel.addModule(&unit_detect);
+    unit_node.attach(unit_channel);
+  }
+
+  Wire host_to_unit;
+  Wire unit_to_host;
+  End host_end{ host_to_unit, unit_to_host };
+  End unit_end{ unit_to_host, host_to_unit };
+  ListeningSink user;                    // what the user sees in the app
+  std::vector<uint8_t> host_queue;
+  unitlink::HostNode host_node;
+  unitlink::RemoteCommands handed_over;
+  PingModule ping;
+  DetectStandIn local_detect{ "local" };
+  cmdch::CommandChannel host_channel;
+  uint8_t unit_queue[16384];
+  unitlink::UnitNode unit_node;
+  DetectStandIn unit_detect{ "unit" };
+  cmdch::CommandChannel unit_channel;
+  bool unit_powered = true;
+  Story host_story;
+  Story unit_story;
+  uint32_t now = 9000;
+
+  static void note(Story& story, unitlink::NodeEvent event) {
+    story.push_back(event == unitlink::NODE_CONNECTED ? "connected" : event == unitlink::NODE_LOST ? "lost" : "incompatible");
+  }
+
+  void run(uint32_t millis, uint32_t step = 5) {
+    for (uint32_t passed = 0; passed < millis; passed += step) {
+      now += step;
+      for (unitlink::NodeEvent event = host_node.loop(now); event != unitlink::NODE_NOTHING; event = host_node.loop(now)) {
+        note(host_story, event);
+      }
+      host_channel.loop(now);
+      if (unit_powered) {
+        for (unitlink::NodeEvent event = unit_node.loop(now); event != unitlink::NODE_NOTHING; event = unit_node.loop(now)) {
+          note(unit_story, event);
+        }
+      }
+    }
+  }
+
+  // the user types a command in the app; what came back within half a second
+  std::vector<std::string> type(const std::string& command) {
+    size_t before = user.said.size();
+    host_channel.submit(command.c_str(), command.size());
+    run(500);
+    std::vector<std::string> answers;
+    for (size_t i = before; i < user.said.size(); i++) {
+      answers.push_back(user.said[i].text);
+    }
+    return answers;
+  }
+};
+
+typedef std::vector<std::string> Lines;
+
+}  // namespace
+
+TEST(LinkCommands, WithoutAUnitTheBoardAnswersItself) {
+  Rig rig;
+  rig.unit_powered = false;
+  rig.run(5000);
+  EXPECT_EQ(Lines({ "detect ON (local)" }), rig.type("det"));
+  EXPECT_EQ(Lines({ "pong" }), rig.type("ping"));
+  EXPECT_EQ(1, rig.local_detect.commands_taken);
+  EXPECT_TRUE(rig.host_story.empty());
+}
+
+TEST(LinkCommands, WithAUnitTheUnitAnswers) {
+  Rig rig;
+  rig.run(300);
+  ASSERT_EQ(Story({ "connected" }), rig.host_story);
+  EXPECT_EQ(Lines({ "detect ON (unit)" }), rig.type("det"));
+  EXPECT_EQ(Lines({ "echo: Hello There" }), rig.type("det echo Hello There"));
+  EXPECT_EQ(0, rig.local_detect.commands_taken);
+  EXPECT_EQ(2, rig.unit_detect.commands_taken);
+  EXPECT_FALSE(rig.user.said.back().is_alert);
+
+  // as typed on a phone, and with the prefixes the channel accepts
+  EXPECT_EQ(Lines({ "detect ON (unit)" }), rig.type("Det"));
+  EXPECT_EQ(Lines({ "detect ON (unit)" }), rig.type("/det"));
+  EXPECT_EQ(Lines({ "detect ON (unit)" }), rig.type("  !det  "));
+
+  // what is not the detection's stays on the board
+  EXPECT_EQ(Lines({ "pong" }), rig.type("ping"));
+  EXPECT_EQ(Lines({ "Unknown command 'bogus'. Send 'help'." }), rig.type("bogus"));
+  // 'help' is answered by the board: its modules list the same commands as the unit's
+  Lines help = rig.type("help");
+  ASSERT_EQ(1u, help.size());
+  EXPECT_NE(std::string::npos, help[0].find("det - drone detection; det list"));
+}
+
+TEST(LinkCommands, AnAlertOfTheUnitReachesTheUserAsAnAlert) {
+  Rig rig;
+  rig.run(300);
+  rig.unit_detect.raise_alert = true;
+  rig.run(200);
+  ASSERT_EQ(1u, rig.user.said.size());
+  EXPECT_EQ("DRONE TEST-DRONE-0001 (RID WiFi) rssi -47 (unit)", rig.user.said[0].text);
+  EXPECT_TRUE(rig.user.said[0].is_alert);
+  EXPECT_EQ(1u, rig.host_node.alertsFromUnit());
+  EXPECT_EQ(1u, rig.host_channel.alertCount());   // counted with the board's own, for 'status'
+
+  rig.type("det");
+  EXPECT_FALSE(rig.user.said.back().is_alert);
+  EXPECT_EQ(1u, rig.host_node.alertsFromUnit());
+}
+
+TEST(LinkCommands, ALongAnswerIsPackedForTheHostAndKeepsItsOrder) {
+  for (uint16_t max_len : { (uint16_t)154, (uint16_t)60 }) {
+    Rig rig(max_len);
+    rig.run(300);
+    Lines answer = rig.type("det list");
+    ASSERT_GT(answer.size(), 3u) << max_len;
+    std::string joined;
+    for (const std::string& message : answer) {
+      EXPECT_LE(message.size(), (size_t)max_len);
+      joined += message + "\n";
+    }
+    // what the same module answers on the board itself, packed the same way
+    Rig alone(max_len);
+    alone.unit_powered = false;
+    alone.run(100);
+    Lines local = alone.type("det list");
+    EXPECT_EQ(local, answer) << max_len;
+    EXPECT_NE(std::string::npos, joined.find("12. TEST-DRONE-0012"));
+  }
+}
+
+TEST(LinkCommands, WhenTheUnitGoesTheBoardAnswersAgainAndTheOtherWayRound) {
+  Rig rig;
+  rig.run(300);
+  EXPECT_EQ(Lines({ "detect ON (unit)" }), rig.type("det"));
+
+  rig.unit_powered = false;        // unplugged
+  rig.host_to_unit.cut = true;
+  rig.run(4000);
+  EXPECT_EQ(Story({ "connected", "lost" }), rig.host_story);
+  EXPECT_EQ(Lines({ "detect ON (local)" }), rig.type("det"));
+
+  rig.unit_powered = true;         // plugged in again
+  rig.host_to_unit.cut = false;
+  rig.run(5000);
+  EXPECT_EQ(Story({ "connected", "lost", "connected" }), rig.host_story);
+  EXPECT_EQ(Lines({ "detect ON (unit)" }), rig.type("det"));
+}
+
+TEST(LinkCommands, ACommandTypedJustAsTheUnitGoesIsNotAnsweredTwice) {
+  Rig rig;
+  rig.run(300);
+  rig.unit_powered = false;        // the unit hangs: the board does not know yet
+  Lines answers = rig.type("det");
+  EXPECT_TRUE(answers.empty());    // handed over, no answer
+  rig.run(4000);
+  EXPECT_EQ(Story({ "connected", "lost" }), rig.host_story);
+  // The command is gone with the session (the user sees no answer and sends it again);
+  // it is not carried out later by a unit that comes back, nor by the board on its own.
+  rig.unit_powered = true;
+  rig.run(5000);
+  EXPECT_TRUE(rig.user.said.empty());
+  EXPECT_EQ(0, rig.unit_detect.commands_taken);
+  EXPECT_EQ(0, rig.local_detect.commands_taken);
+}
+
+TEST(LinkCommands, AUnitThatDoesNotTakeCommandsFastEnoughIsToldToTheUser) {
+  Rig rig(154, 64);                // room for only a few commands in the host's queue
+  rig.run(300);
+  rig.unit_powered = false;        // stops taking them
+  int busy = 0;
+  for (int i = 0; i < 12; i++) {
+    rig.host_channel.submit("det echo 0123456789", 19);
+    rig.host_channel.loop(rig.now);
+  }
+  for (const Said& entry : rig.user.said) {
+    busy += entry.text == "Detector unit is busy: send the command again." ? 1 : 0;
+  }
+  EXPECT_GE(busy, 8);
+  EXPECT_LT(busy, 12);             // the first few were queued
+}
+
+TEST(LinkCommands, ABadLineLosesNoCommandAndNoAnswer) {
+  Rig rig;
+  rig.host_to_unit.flip_one_in = 500;
+  rig.unit_to_host.flip_one_in = 500;
+  rig.run(5000);
+  ASSERT_FALSE(rig.host_story.empty());
+  int answered = 0;
+  for (int i = 0; i < 100; i++) {
+    std::string command = "det echo number " + std::to_string(i);
+    Lines answers;
+    rig.host_channel.submit(command.c_str(), command.size());
+    size_t before = rig.user.said.size();
+    for (int waited = 0; waited < 40 && rig.user.said.size() == before; waited++) {
+      rig.run(100);
+    }
+    if (rig.user.said.size() > before) {
+      ASSERT_EQ(before + 1, rig.user.said.size()) << i;
+      EXPECT_EQ("echo: number " + std::to_string(i), rig.user.said.back().text);
+      answered++;
+    }
+  }
+  EXPECT_EQ(100, answered);
+  EXPECT_EQ(100, rig.unit_detect.commands_taken);   // each carried out once
 }

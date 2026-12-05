@@ -103,6 +103,8 @@ public:
 
   bool hasPendingCommands() const { return _pending_count > 0 || _dropped; }
   size_t maxMessageLen() const { return _max_message_len; }
+  // (the detector unit learns the length its host takes only when the two connect)
+  void setMaxMessageLen(size_t max_message_len) { _max_message_len = max_message_len; }
 
   // For alerts of several lines: cmdch::Reply alert(channel.sink(), channel.maxMessageLen(), true);
   Sink& sink() { return _sink; }
