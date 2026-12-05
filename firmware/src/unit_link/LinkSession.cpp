@@ -88,7 +88,7 @@ SessionEvent HostSession::poll(uint32_t now_millis) {
       return SESSION_LOST;
     }
   } else if (_holding) {
-    if (now_millis - _hold_from >= _hold_millis) {
+    if (_hold_millis != HOLD_FOREVER && now_millis - _hold_from >= _hold_millis) {
       _holding = false;
       beginSearch(now_millis);   // a new session: an answer to a call from before the wait is not taken
     }

@@ -31,6 +31,7 @@ const uint32_t HELLO_MILLIS = 1000;      // a host without a unit calls this oft
 const uint32_t LOST_MILLIS = 3000;       // silence that ends a session
 
 const size_t VERSION_TEXT_SIZE = 16;     // version of the other side's program, with its end mark
+const uint32_t HOLD_FOREVER = 0xFFFFFFFFu;   // for HostSession::holdOff(): until it is called again
 
 enum SessionEvent {
   SESSION_NOTHING = 0,
@@ -58,7 +59,8 @@ public:
   const Frame& message() const { return _stream.received(); }
 
   // Without a session: do not call for a unit, and take none, for this long from now. For a
-  // unit that keeps coming and going. Zero ends the wait.
+  // unit that keeps coming and going, and (HOLD_FOREVER) for a board that has none. Zero ends
+  // the wait.
   void holdOff(uint32_t now_millis, uint32_t millis);
   bool holdingOff() const { return _holding; }
 

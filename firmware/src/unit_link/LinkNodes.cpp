@@ -12,7 +12,64 @@ HostNode::HostNode(Port& port, uint8_t* queue, size_t queue_size, const char* ow
     : _session(port, queue, queue_size, own_version, max_message_len, first_session), _sink(sink), _alerts(0),
       _session_alerts(0), _files(NULL), _position(NULL), _clock(NULL), _context_sent(false), _context_at(0),
       _modules(NULL),
-      _module_count(0), _unit_work(0) {
+      _module_count(0), _unit_work(0), _reported(false) {
+  _report.reset_reason = UNIT_RESET_UNKNOWN;
+  _report.faults = 0;
+  _report.psram_kb = 0;
+}
+
+bool unitReportAbnormal(const UnitReport& report) {
+  return report.faults != 0 || report.reset_reason == UNIT_RESET_PANIC ||
+         report.reset_reason == UNIT_RESET_WATCHDOG || report.reset_reason == UNIT_RESET_BROWNOUT;
+}
+
+static const char* resetReasonName(uint8_t reason) {
+  switch (reason) {
+    case UNIT_RESET_POWER_ON:
+      return "power on";
+    case UNIT_RESET_SOFTWARE:
+      return "software";
+    case UNIT_RESET_PANIC:
+      return "crash";
+    case UNIT_RESET_WATCHDOG:
+      return "watchdog";
+    case UNIT_RESET_BROWNOUT:
+      return "brownout";
+    default:
+      return "unknown";
+  }
+}
+
+void describeUnitReport(const UnitReport& report, char* dest, size_t dest_size) {
+  if (report.faults == 0) {
+    snprintf(dest, dest_size, "self-test OK, last restart: %s, psram %u k", resetReasonName(report.reset_reason),
+             (unsigned)report.psram_kb);
+    return;
+  }
+  static const struct {
+    uint8_t fault;
+    const char* name;
+  } FAULTS[] = {
+    { UNIT_FAULT_MEMORY, "memory" },
+    { UNIT_FAULT_WIFI_24, "wifi 2.4 GHz" },
+    { UNIT_FAULT_WIFI_5, "wifi 5 GHz" },
+    { UNIT_FAULT_BLE, "bluetooth" },
+  };
+  char failed[64];
+  size_t used = 0;
+  failed[0] = 0;
+  uint8_t known = 0;
+  for (size_t i = 0; i < sizeof(FAULTS) / sizeof(FAULTS[0]); i++) {
+    known |= FAULTS[i].fault;
+    if ((report.faults & FAULTS[i].fault) != 0 && used < sizeof(failed)) {
+      int written = snprintf(&failed[used], sizeof(failed) - used, "%s%s", used > 0 ? ", " : "", FAULTS[i].name);
+      used += written > 0 ? (size_t)written : 0;
+    }
+  }
+  if ((report.faults & ~known) != 0 && used < sizeof(failed)) {   // a fault a later version of the unit knows
+    snprintf(&failed[used], sizeof(failed) - used, "%sother", used > 0 ? ", " : "");
+  }
+  snprintf(dest, dest_size, "self-test FAILED: %s; last restart: %s", failed, resetReasonName(report.reset_reason));
 }
 
 void HostNode::attachModules(cmdch::Module* const* modules, int count) {
@@ -72,6 +129,7 @@ NodeEvent HostNode::loop(uint32_t now_millis) {
           _modules[i]->pause();
         }
         _unit_work = modules[1];
+        _reported = false;
         _session.send(MSG_MODULES, modules, sizeof(modules));
         if (_files != NULL) {
           _files->begin();
@@ -103,6 +161,16 @@ NodeEvent HostNode::loop(uint32_t now_millis) {
         }
         if (_files != NULL && _files->handle(frame)) {
           break;
+        }
+        if (frame.type == MSG_UNIT_REPORT) {
+          if (frame.len < UNIT_REPORT_SIZE) {
+            break;
+          }
+          _report.reset_reason = frame.payload[0];
+          _report.faults = frame.payload[1];
+          _report.psram_kb = (uint16_t)(frame.payload[2] | (frame.payload[3] << 8));
+          _reported = true;
+          return NODE_REPORT;
         }
         if (frame.type != MSG_TEXT || frame.len < 2) {
           break;   // something of a later version, or nothing to say
@@ -149,12 +217,14 @@ bool RemoteCommands::handleCommand(const char* command, const char* args, cmdch:
 
 /* ------------------------------------ the host's switch ------------------------------------ */
 
-UnitSwitch::UnitSwitch(HostNode& node, const char* const* commands, int command_count)
-    : RemoteCommands(node, commands, command_count), _state(UNIT_NEVER_SEEN), _now(0), _since(0), _connections(0),
-      _losses(0), _failed_in_a_row(0), _hold_millis(0) {
+UnitSwitch::UnitSwitch(HostNode& node, const char* const* commands, int command_count, const UnitPolicy& policy)
+    : RemoteCommands(node, commands, command_count), _policy(policy), _power(NULL), _memory(NULL),
+      _state(UNIT_AWAITED), _started(false), _expected(false), _now(0), _since(0), _attempt_at(0),
+      _restart_due(false), _in_reset(false), _reset_at(0), _connections(0), _losses(0), _restarts(0),
+      _failed_in_a_row(0), _hold_millis(0) {
 }
 
-// How long the Heltec keeps the work after this many failed sessions in a row.
+// (pluggable) How long the Heltec keeps the work after this many short sessions in a row.
 static uint32_t holdAfter(uint8_t failed_in_a_row) {
   if (failed_in_a_row < 2) {
     return 0;
@@ -166,43 +236,214 @@ static uint32_t holdAfter(uint8_t failed_in_a_row) {
   return hold < UNIT_MAX_HOLD_MILLIS ? hold : UNIT_MAX_HOLD_MILLIS;
 }
 
+static bool sameWord(const char* text, const char* word) {
+  while (*text == ' ') {
+    text++;
+  }
+  size_t len = strlen(word);
+  for (size_t i = 0; i < len; i++) {
+    char c = text[i];
+    if (c >= 'A' && c <= 'Z') {
+      c = (char)(c - 'A' + 'a');
+    }
+    if (c != word[i]) {
+      return false;
+    }
+  }
+  text += len;
+  while (*text == ' ') {
+    text++;
+  }
+  return *text == 0;
+}
+
+void UnitSwitch::help(cmdch::Reply& reply) {
+  if (_expected || _connections > 0) {   // a board that never had a unit shows nothing of it
+    reply.line("unit - detector unit state; unit forget");
+  }
+}
+
+bool UnitSwitch::handleCommand(const char* command, const char* args, cmdch::Reply& reply) {
+  if (strcmp(command, "unit") != 0) {
+    return RemoteCommands::handleCommand(command, args, reply);
+  }
+  if (sameWord(args, "")) {
+    char line[120];
+    describe(line, sizeof(line));
+    reply.line(line);
+    if (_state == UNIT_CONNECTED && _node.unitReported()) {
+      describeUnitReport(_node.unitReport(), line, sizeof(line));
+      reply.line(line);
+    }
+  } else if (sameWord(args, "forget")) {
+    if (_state == UNIT_CONNECTED) {
+      reply.line("The detector unit is connected: nothing to forget");
+    } else {
+      _expected = false;
+      if (_memory != NULL) {
+        _memory->rememberUnit(false);
+      }
+      if (_state == UNIT_GIVEN_UP && _connections == 0) {
+        _state = UNIT_ABSENT;
+      }
+      reply.line("Detector unit forgotten: it is not missed at the next start");
+    }
+  } else {
+    reply.line("Usage: unit | unit forget");
+  }
+  return true;
+}
+
+// The unit is restarted by its enable pin, and waited for anew.
+void UnitSwitch::restartUnit(uint32_t now_millis) {
+  _restart_due = false;
+  _attempt_at = now_millis;
+  if (_power != NULL) {
+    _power->enable(false);
+    _in_reset = true;
+    _reset_at = now_millis;
+    _restarts++;
+  }
+}
+
+void UnitSwitch::giveUp(cmdch::CommandChannel& channel, uint32_t now_millis) {
+  _node.holdOff(now_millis, HOLD_FOREVER);
+  if (_power != NULL) {
+    _power->enable(false);   // stays in reset: it neither draws its current nor talks
+  }
+  _restart_due = false;
+  _in_reset = false;
+  _state = UNIT_GIVEN_UP;
+  _since = now_millis;
+  if (_connections > 0) {
+    channel.alert("Detector unit FAILED %u times in a row: switched off until this board restarts, "
+                  "detection continues on this board",
+                  (unsigned)_failed_in_a_row);
+  } else {
+    channel.alert("Detector unit does not answer: detection runs on this board. "
+                  "If the unit was removed: unit forget");
+  }
+}
+
+// The unit did not come (back) in time.
+void UnitSwitch::attemptFailed(cmdch::CommandChannel& channel, uint32_t now_millis) {
+  if (_failed_in_a_row < 0xFF) {
+    _failed_in_a_row++;
+  }
+  if (_policy.give_up_after > 0 && _failed_in_a_row >= _policy.give_up_after) {
+    giveUp(channel, now_millis);
+  } else {
+    restartUnit(now_millis);
+  }
+}
+
+void UnitSwitch::unitLost(cmdch::CommandChannel& channel, uint32_t now_millis) {
+  bool was_stable = now_millis - _since >= UNIT_STABLE_MILLIS;
+  _state = UNIT_LOST;
+  _since = now_millis;
+  _losses++;
+  if (was_stable) {
+    _failed_in_a_row = 0;
+  } else if (_failed_in_a_row < 0xFF) {
+    _failed_in_a_row++;
+  }
+
+  if (_policy.give_up_after == 0) {   // a unit in a socket: held off when it keeps coming and going
+    _hold_millis = holdAfter(_failed_in_a_row);
+    if (_hold_millis > 0) {
+      _node.holdOff(now_millis, _hold_millis);
+      channel.alert("Detector unit lost again: detection continues on this board, the unit is tried again in %u s",
+                    (unsigned)(_hold_millis / 1000));
+    } else {
+      channel.alert("Detector unit lost: detection continues on this board");
+    }
+    return;
+  }
+
+  if (_failed_in_a_row >= _policy.give_up_after) {
+    giveUp(channel, now_millis);
+    return;
+  }
+  _attempt_at = now_millis;
+  _restart_due = _power != NULL;   // after the moment it gets to come back by itself
+  channel.alert("Detector unit lost: detection continues on this board");
+}
+
 void UnitSwitch::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
   _now = now_millis;
+  if (!_started) {
+    _started = true;
+    _since = now_millis;
+    _attempt_at = now_millis;
+    _expected = _memory != NULL && _memory->unitExpected();
+    if (_power != NULL) {
+      _power->enable(true);
+    }
+  }
+
   for (NodeEvent event = _node.loop(now_millis); event != NODE_NOTHING; event = _node.loop(now_millis)) {
     switch (event) {
       case NODE_CONNECTED:
         _state = UNIT_CONNECTED;
         _since = now_millis;
         _connections++;
+        _restart_due = false;
+        if (!_expected) {
+          _expected = true;
+          if (_memory != NULL) {
+            _memory->rememberUnit(true);   // from now on it is missed when it does not answer
+          }
+        }
         channel.alert("Detector unit connected (%s): detection runs on the unit", _node.unitVersion());
         break;
       case NODE_LOST:
-        if (now_millis - _since >= UNIT_STABLE_MILLIS) {
-          _failed_in_a_row = 0;
-        } else if (_failed_in_a_row < 0xFF) {
-          _failed_in_a_row++;
-        }
-        _state = UNIT_LOST;
-        _since = now_millis;
-        _losses++;
-        _hold_millis = holdAfter(_failed_in_a_row);
-        if (_hold_millis > 0) {
-          _node.holdOff(now_millis, _hold_millis);
-          channel.alert("Detector unit lost again: detection continues on this board, the unit is tried again in %u s",
-                        (unsigned)(_hold_millis / 1000));
-        } else {
-          channel.alert("Detector unit lost: detection continues on this board");
-        }
+        unitLost(channel, now_millis);
         break;
       case NODE_INCOMPATIBLE:
         _state = UNIT_INCOMPATIBLE;
         _since = now_millis;
+        if (_policy.search_millis > 0) {
+          _node.holdOff(now_millis, HOLD_FOREVER);   // it is soldered in: no other one will answer
+        }
         channel.alert("Detector unit NOT used: its link version is %u, this board's is %u (unit firmware %s). "
                       "Update the older of the two.",
                       (unsigned)_node.unitLinkVersion(), (unsigned)LINK_VERSION, _node.unitVersion());
         break;
+      case NODE_REPORT:
+        if (unitReportAbnormal(_node.unitReport())) {
+          char report[100];
+          describeUnitReport(_node.unitReport(), report, sizeof(report));
+          channel.alert("Detector unit reports: %s", report);
+        }
+        break;
       case NODE_NOTHING:
         break;
+    }
+  }
+
+  if (_state != UNIT_AWAITED && _state != UNIT_LOST) {
+    return;
+  }
+  // a unit is waited for
+  if (_in_reset) {
+    if (now_millis - _reset_at >= UNIT_RESET_MILLIS) {
+      _in_reset = false;
+      _power->enable(true);
+      _attempt_at = now_millis;
+    }
+    return;
+  }
+  if (_restart_due && now_millis - _since >= UNIT_GRACE_MILLIS) {
+    restartUnit(now_millis);   // it did not come back by itself
+    return;
+  }
+  if (_policy.search_millis > 0 && now_millis - _attempt_at >= _policy.search_millis) {
+    if (_expected) {
+      attemptFailed(channel, now_millis);
+    } else {
+      _node.holdOff(now_millis, HOLD_FOREVER);   // this board has no unit: nothing more to look for
+      _state = UNIT_ABSENT;
+      _since = now_millis;
     }
   }
 }
@@ -211,7 +452,10 @@ void UnitSwitch::describe(char* dest, size_t dest_size) const {
   char since[24];
   det::formatDuration((_now - _since) / 1000, since, sizeof(since));
   switch (_state) {
-    case UNIT_NEVER_SEEN:
+    case UNIT_AWAITED:
+      snprintf(dest, dest_size, "%s", _expected ? "unit: not answering yet" : "unit: none");
+      break;
+    case UNIT_ABSENT:
       snprintf(dest, dest_size, "unit: none");
       break;
     case UNIT_CONNECTED:
@@ -228,6 +472,13 @@ void UnitSwitch::describe(char* dest, size_t dest_size) const {
         snprintf(dest, dest_size, "unit: lost %s ago, losses: %u", since, (unsigned)_losses);
       }
       break;
+    case UNIT_GIVEN_UP:
+      if (_connections > 0) {
+        snprintf(dest, dest_size, "unit: OFF after %u failures in a row", (unsigned)_failed_in_a_row);
+      } else {
+        snprintf(dest, dest_size, "unit: does NOT answer");
+      }
+      break;
     case UNIT_INCOMPATIBLE:
       snprintf(dest, dest_size, "unit: NOT used, link version %u (here %u)", (unsigned)_node.unitLinkVersion(),
                (unsigned)LINK_VERSION);
@@ -240,7 +491,11 @@ void UnitSwitch::describe(char* dest, size_t dest_size) const {
 UnitNode::UnitNode(Port& port, uint8_t* queue, size_t queue_size, const char* own_version)
     : _session(port, queue, queue_size, own_version), _sink(_session), _channel(NULL), _files(NULL),
       _context(NULL), _ready(false), _modules(NULL), _module_count(0), _work_told(false), _work(0),
-      _alerts_at_ready(0), _state_reported(false), _state_work(0), _state_alerts(0), _state_at(0) {
+      _report_set(false), _alerts_at_ready(0), _state_reported(false), _state_work(0), _state_alerts(0),
+      _state_at(0) {
+  _report.reset_reason = UNIT_RESET_UNKNOWN;
+  _report.faults = 0;
+  _report.psram_kb = 0;
 }
 
 void UnitNode::attachModules(cmdch::Module* const* modules, int count) {
@@ -322,6 +577,14 @@ NodeEvent UnitNode::loop(uint32_t now_millis) {
           }
           _alerts_at_ready = _channel != NULL ? _channel->alertCount() : 0;
           _state_reported = false;
+          if (_report_set) {
+            uint8_t report[UNIT_REPORT_SIZE];
+            report[0] = _report.reset_reason;
+            report[1] = _report.faults;
+            report[2] = (uint8_t)(_report.psram_kb & 0xFF);
+            report[3] = (uint8_t)(_report.psram_kb >> 8);
+            _session.send(MSG_UNIT_REPORT, report, sizeof(report));
+          }
           return NODE_CONNECTED;
         }
         if (_files != NULL) {

@@ -33,6 +33,8 @@ const uint8_t MSG_MODULES = RELIABLE_FLAG | 0x22;   // host -> unit, first in a 
 const uint8_t MSG_UNIT_STATE = 0x23;                // unit -> host, sent once: which modules want to work (bits),
                                                     // alerts raised in this session (4 bytes)
 
+const uint8_t MSG_UNIT_REPORT = RELIABLE_FLAG | 0x24;   // unit -> host, when it is ready: what its self-test found
+
 const size_t UNIT_STATE_SIZE = 5;
 const int MAX_SWITCHED_MODULES = 8;                 // one bit each
 const uint32_t UNIT_STATE_MILLIS = 1000;            // the unit reports this often, and at once after a change
@@ -42,7 +44,37 @@ enum NodeEvent {
   NODE_CONNECTED,
   NODE_LOST,
   NODE_INCOMPATIBLE,   // (host only) a unit with another version of the link answered
+  NODE_REPORT,         // (host only) the unit's self-test report has arrived, see HostNode::unitReport()
 };
+
+// What the unit found when it tested itself at its start, before it answered the Heltec.
+enum UnitResetReason : uint8_t {
+  UNIT_RESET_UNKNOWN = 0,
+  UNIT_RESET_POWER_ON,    // power, or its enable pin
+  UNIT_RESET_SOFTWARE,    // its program asked for it
+  UNIT_RESET_PANIC,       // its program crashed
+  UNIT_RESET_WATCHDOG,    // its program hung
+  UNIT_RESET_BROWNOUT,    // its supply gave way
+};
+
+const uint8_t UNIT_FAULT_MEMORY = 0x01;    // the external RAM is missing or too small
+const uint8_t UNIT_FAULT_WIFI_24 = 0x02;   // WiFi does not start in the 2.4 GHz band
+const uint8_t UNIT_FAULT_WIFI_5 = 0x04;    // ... in the 5 GHz band
+const uint8_t UNIT_FAULT_BLE = 0x08;       // Bluetooth does not start
+
+struct UnitReport {
+  uint8_t reset_reason;   // UnitResetReason: why the unit last started
+  uint8_t faults;         // UNIT_FAULT_...
+  uint16_t psram_kb;      // external RAM found
+};
+const size_t UNIT_REPORT_SIZE = 4;
+
+// A report the user has to hear about: something does not work, or the unit restarted for a
+// reason that should not happen.
+bool unitReportAbnormal(const UnitReport& report);
+// "self-test OK, last restart: power on, psram 8192 k" /
+// "self-test FAILED: wifi 5 GHz, bluetooth; last restart: brownout"
+void describeUnitReport(const UnitReport& report, char* dest, size_t dest_size);
 
 // The Heltec's end.
 class HostNode {
@@ -80,6 +112,9 @@ public:
 
   const char* unitVersion() const { return _session.unitVersion(); }
   uint8_t unitLinkVersion() const { return _session.unitLinkVersion(); }
+  // The self-test report of the unit of this session, once NODE_REPORT was returned.
+  bool unitReported() const { return _reported; }
+  const UnitReport& unitReport() const { return _report; }
   // Alerts the unit's modules raised about what they watch for (as cmdch::Module::alertCount()
   // counts them), since this firmware started.
   uint32_t alertsFromUnit() const { return _alerts + _session_alerts; }
@@ -99,6 +134,8 @@ private:
   cmdch::Module* const* _modules;
   int _module_count;
   uint8_t _unit_work;   // which modules work on the unit, as it last said
+  bool _reported;
+  UnitReport _report;
 };
 
 // A module for the Heltec's command channel: while a unit is connected it takes the
@@ -122,22 +159,67 @@ private:
   int _command_count;
 };
 
-// A unit that keeps coming and going (a loose wire, a supply that gives way when its radio
-// starts) would move the work back and forth every few seconds and flood the user with
-// notices. So: a session shorter than UNIT_STABLE_MILLIS counts as a failed one; after the
-// second failed one in a row the Heltec keeps the work for a while before it takes a unit
-// again, and for twice as long after each further one.
+// The unit's enable pin, in the Heltec's hands. Implemented by the firmware glue.
+class UnitPower {
+public:
+  virtual ~UnitPower() { }
+  virtual void enable(bool on) = 0;   // off holds the unit in reset
+};
+
+// What the Heltec keeps across its restarts about the unit. Implemented by the firmware glue.
+class UnitMemory {
+public:
+  virtual ~UnitMemory() { }
+  virtual bool unitExpected() = 0;                // a unit has worked with this board
+  virtual void rememberUnit(bool expected) = 0;
+};
+
+// How the Heltec deals with its unit.
+//
+// A unit that is soldered in (UNIT_FIXED) is there or it is not. The Heltec looks for it
+// for a while after its own start; a board that never had a unit then stops looking and
+// works alone until its next restart. A board that did have one (UnitMemory) tells the user
+// when the unit does not answer. A unit that falls silent while working has hung or
+// restarted: it gets a moment to come back by itself (it then tells why it restarted), after
+// that it is restarted by its enable pin (UnitPower). A session shorter than
+// UNIT_STABLE_MILLIS, and a restart the unit does not come back from, count as failures:
+// after 'give_up_after' of them in a row the unit is switched off until the Heltec restarts.
+//
+// A unit in a socket (UNIT_PLUGGABLE) can come and go at any time: the Heltec looks for it
+// always. One that keeps coming and going (a loose contact) would move the work back and
+// forth every few seconds: after the second short session in a row the Heltec keeps the work
+// for UNIT_FIRST_HOLD_MILLIS before it takes a unit again, and for twice as long after each
+// further one, up to UNIT_MAX_HOLD_MILLIS.
+struct UnitPolicy {
+  uint32_t search_millis;   // how long a unit is looked for after the start and after a restart of it; 0: always
+  uint8_t give_up_after;    // failures in a row that end it; 0: never, the unit is held off instead
+};
+const UnitPolicy UNIT_FIXED = { 15000, 3 };
+const UnitPolicy UNIT_PLUGGABLE = { 0, 0 };
+
 const uint32_t UNIT_STABLE_MILLIS = 5 * 60 * 1000;
+const uint32_t UNIT_GRACE_MILLIS = 2000;    // a silent unit may come back by itself for this long
+const uint32_t UNIT_RESET_MILLIS = 100;     // how long its enable pin is held low
 const uint32_t UNIT_FIRST_HOLD_MILLIS = 30 * 1000;
 const uint32_t UNIT_MAX_HOLD_MILLIS = 5 * 60 * 1000;
 
 // RemoteCommands that also runs the link: add this one to the Heltec's command channel
 // (before the modules it stands in for) and nothing else has to call HostNode::loop().
-// It tells the user when a unit takes over, when it is lost and when it cannot be used.
+// It tells the user when a unit takes over, when it is lost, when it cannot be used and
+// when its self-test found something, and answers:
+//
+//   unit           where the unit is, and what its self-test found
+//   unit forget    the unit was removed for good: do not miss it at the next start
 class UnitSwitch : public RemoteCommands {
 public:
-  UnitSwitch(HostNode& node, const char* const* commands, int command_count);
+  UnitSwitch(HostNode& node, const char* const* commands, int command_count,
+             const UnitPolicy& policy = UNIT_FIXED);
 
+  void attachPower(UnitPower& power) { _power = &power; }
+  void attachMemory(UnitMemory& memory) { _memory = &memory; }
+
+  void help(cmdch::Reply& reply) override;
+  bool handleCommand(const char* command, const char* args, cmdch::Reply& reply) override;
   void loop(cmdch::CommandChannel& channel, uint32_t now_millis) override;
 
   // One line for 'status', e.g. "unit: 0.6.0, connected 2h 10m" or "unit: lost 12s ago, losses: 1".
@@ -145,22 +227,41 @@ public:
 
   uint32_t connections() const { return _connections; }
   uint32_t losses() const { return _losses; }
+  uint32_t restarts() const { return _restarts; }   // of the unit, by its enable pin
+  bool lookingForUnit() const { return _state == UNIT_AWAITED || _state == UNIT_LOST; }
 
 private:
   enum State : uint8_t {
-    UNIT_NEVER_SEEN = 0,
+    UNIT_AWAITED = 0,     // looked for, not seen since this board started
+    UNIT_ABSENT,          // this board has none
     UNIT_CONNECTED,
-    UNIT_LOST,
+    UNIT_LOST,            // was connected; expected back
+    UNIT_GIVEN_UP,        // does not answer, or failed too often: left alone until a restart
     UNIT_INCOMPATIBLE,
   };
 
+  void unitLost(cmdch::CommandChannel& channel, uint32_t now_millis);
+  void attemptFailed(cmdch::CommandChannel& channel, uint32_t now_millis);
+  void restartUnit(uint32_t now_millis);
+  void giveUp(cmdch::CommandChannel& channel, uint32_t now_millis);
+
+  UnitPolicy _policy;
+  UnitPower* _power;
+  UnitMemory* _memory;
   State _state;
+  bool _started;
+  bool _expected;           // this board has (had) a unit
   uint32_t _now;
   uint32_t _since;          // when _state began
+  uint32_t _attempt_at;     // since when the unit is being waited for
+  bool _restart_due;        // the unit gets its moment, then its enable pin
+  bool _in_reset;
+  uint32_t _reset_at;
   uint32_t _connections;
   uint32_t _losses;
+  uint32_t _restarts;
   uint8_t _failed_in_a_row;
-  uint32_t _hold_millis;    // the wait that began with the last loss
+  uint32_t _hold_millis;    // (pluggable) the wait that began with the last loss
 };
 
 // The unit's end.
@@ -178,6 +279,11 @@ public:
   // here and now, resumed when a session is ready and paused again when it is lost. The
   // array must stay valid; at most MAX_SWITCHED_MODULES. Do not call their begin().
   void attachModules(cmdch::Module* const* modules, int count);
+  // What the self-test at the start found: sent to the Heltec whenever a session is ready.
+  void setReport(const UnitReport& report) {
+    _report = report;
+    _report_set = true;
+  }
 
   // Call on every pass of the main loop, again while it does not return NODE_NOTHING.
   // NODE_CONNECTED comes when the session is on AND the files have arrived AND the Heltec
@@ -215,6 +321,8 @@ private:
   int _module_count;
   bool _work_told;      // the Heltec has said who is to work in this session
   uint8_t _work;
+  bool _report_set;
+  UnitReport _report;
   uint32_t _alerts_at_ready;   // what the modules had counted when this session became ready
   bool _state_reported;
   uint8_t _state_work;

@@ -910,7 +910,10 @@ struct Rig {
   uint32_t now = 9000;
 
   static void note(Story& story, unitlink::NodeEvent event) {
-    story.push_back(event == unitlink::NODE_CONNECTED ? "connected" : event == unitlink::NODE_LOST ? "lost" : "incompatible");
+    story.push_back(event == unitlink::NODE_CONNECTED ? "connected"
+                    : event == unitlink::NODE_LOST    ? "lost"
+                    : event == unitlink::NODE_REPORT  ? "report"
+                                                      : "incompatible");
   }
 
   void run(uint32_t millis, uint32_t step = 5) {
@@ -1239,7 +1242,7 @@ struct DetectionModules {
 
 // Everything on the unit's board: built anew when the unit is powered up.
 struct UnitBoard {
-  UnitBoard(unitlink::Port& port, const MirrorList& list)
+  UnitBoard(unitlink::Port& port, const MirrorList& list, const unitlink::UnitReport* self_test = nullptr)
       : memory(2 * det::STORE_RECORD_SIZE + 2 * GUARD_RECORD_SIZE),
         queue(16384),
         mirror(list.files, 4, memory.data(), memory.size()),
@@ -1252,6 +1255,9 @@ struct UnitBoard {
     node.attachFiles(mirror);
     node.attachContext(context);
     node.attachModules(modules.switched, 2);   // paused until the Heltec says who is to work
+    if (self_test != nullptr) {
+      node.setReport(*self_test);   // what it found when it tested itself at its start
+    }
   }
 
   std::vector<uint8_t> memory;
@@ -1589,20 +1595,24 @@ TEST(LinkContext, WhatTheBoardDoesNotKnowTheUnitDoesNotInvent) {
 namespace {
 
 // The Heltec as the firmware builds it - its own detection modules, their files, and the
-// switch in front of them in the command channel - and a unit that can be powered, unplugged
-// and replaced.
-struct SwitchRig : det::PositionSource, det::TimeSource {
-  SwitchRig()
+// switch in front of them in the command channel - and a unit. By default the unit is
+// soldered in and the Heltec holds its enable pin; with UNIT_PLUGGABLE it sits in a socket.
+struct SwitchRig : det::PositionSource, det::TimeSource, unitlink::UnitPower, unitlink::UnitMemory {
+  explicit SwitchRig(const unitlink::UnitPolicy& policy = unitlink::UNIT_FIXED)
       : scratch(det::STORE_RECORD_SIZE),
         host_queue(8192),
         mirror_host(host_files, list.files, 4, scratch.data(), scratch.size()),
         host_node(host_end, host_queue.data(), host_queue.size(), "0.6.0", 154, 1, user),
         board(host_files, *this, *this),
-        unit_switch(host_node, HANDED_OVER, 2),
+        unit_switch(host_node, HANDED_OVER, 2, policy),
         host_channel(user, 154) {
     host_node.attachFiles(mirror_host);
     host_node.attachContext(*this, *this);
     host_node.attachModules(board.switched, 2);
+    if (policy.give_up_after > 0) {
+      unit_switch.attachPower(*this);
+    }
+    unit_switch.attachMemory(*this);
     host_channel.addModule(&unit_switch);   // runs the link; before the modules it stands in for
     host_channel.addModule(&board.detector_module);
     host_channel.addModule(&board.guard_module);
@@ -1620,8 +1630,43 @@ struct SwitchRig : det::PositionSource, det::TimeSource {
     board.guard_module.begin();
   }
 
-  void powerUnit() { unit.reset(new UnitBoard(unit_end, list)); }
+  // the unit's enable pin, as the Heltec drives it
+  void enable(bool on) override {
+    if (on == enabled) {
+      return;
+    }
+    enabled = on;
+    if (!on) {
+      pulled_low++;
+      stopUnit();
+    } else if (fitted && !dead) {
+      startUnit();   // a restart cures a unit that hung
+    }
+  }
+  bool unitExpected() override { return remembered; }
+  void rememberUnit(bool expected) override {
+    remembered = expected;
+    memory_writes++;
+  }
+
+  // a unit is fitted (and starts, when its enable pin lets it), or taken out
+  void powerUnit() {
+    fitted = true;
+    dead = false;
+    if (enabled) {
+      startUnit();
+    }
+  }
   void unplugUnit() {
+    fitted = false;
+    stopUnit();
+  }
+  void startUnit() {
+    unit.reset(new UnitBoard(unit_end, list, self_test_set ? &self_test : nullptr));
+    hung = false;
+    unit_started_at = now;
+  }
+  void stopUnit() {
     unit.reset();
     host_to_unit.bytes.clear();
     unit_to_host.bytes.clear();
@@ -1631,7 +1676,10 @@ struct SwitchRig : det::PositionSource, det::TimeSource {
     for (uint32_t passed = 0; passed < millis; passed += step) {
       now += step;
       host_channel.loop(now);
-      if (unit) {
+      if (unit && hangs_after > 0 && now - unit_started_at >= hangs_after) {
+        hung = true;   // its program stops: it neither works nor talks
+      }
+      if (unit && !hung) {
         while (unit->node.loop(now) != unitlink::NODE_NOTHING) {
         }
       }
@@ -1691,6 +1739,17 @@ struct SwitchRig : det::PositionSource, det::TimeSource {
   unitlink::UnitSwitch unit_switch;
   cmdch::CommandChannel host_channel;
   std::unique_ptr<UnitBoard> unit;
+  bool enabled = true;         // the level of the unit's enable pin (pulled up while nobody drives it)
+  int pulled_low = 0;
+  bool fitted = false;
+  bool hung = false;
+  bool dead = false;           // does not start any more
+  uint32_t hangs_after = 0;    // the unit's program stops this long after each start; 0: it does not
+  uint32_t unit_started_at = 0;
+  bool remembered = false;     // what the Heltec keeps across its restarts
+  int memory_writes = 0;
+  bool self_test_set = false;
+  unitlink::UnitReport self_test = { unitlink::UNIT_RESET_POWER_ON, 0, 8192 };
   det::Position position;
   uint32_t clock_base = 1796480000u;   // the board's clock is set
   uint32_t clock_base_at = 0;
@@ -1728,6 +1787,24 @@ TEST(LinkSwitch, WithoutAUnitTheBoardWorksAsItAlwaysDid) {
   EXPECT_EQ(Lines({ "Detect ON: wifi scanning, ble scanning" }), rig.type("det on"));
   EXPECT_EQ("unit: none", rig.unitLine());
   EXPECT_EQ(0u, rig.unit_switch.connections());
+  EXPECT_TRUE(rig.unit_switch.lookingForUnit());   // so far it has been calling for one
+
+  // ... for a quarter of a minute after its start; then it has none, and that is that
+  rig.run(6000);
+  EXPECT_FALSE(rig.unit_switch.lookingForUnit());
+  size_t called = rig.host_to_unit.bytes.size();
+  rig.run(10000);
+  EXPECT_EQ(called, rig.host_to_unit.bytes.size());   // not a byte goes out any more
+  EXPECT_EQ(1u, rig.alertsSince(0).size());           // and nothing was said about it
+  EXPECT_EQ(0, rig.pulled_low);
+  EXPECT_EQ(0, rig.memory_writes);
+  EXPECT_FALSE(contains(rig.type("help"), "unit"));
+  EXPECT_EQ(Lines({ "unit: none" }), rig.type("unit"));
+
+  rig.powerUnit();   // a unit fitted now is found at the next start of the board
+  rig.run(5000);
+  EXPECT_EQ(0u, rig.unit_switch.connections());
+  EXPECT_TRUE(rig.board.detector_module.isRunning());
 }
 
 TEST(LinkSwitch, AUnitTakesTheWorkOverAndTheBoardTakesItBack) {
@@ -1796,10 +1873,7 @@ TEST(LinkSwitch, WhatWasOffStaysOffAndWhatTheUserDidOnTheUnitCounts) {
   rig.run(3000);
   rig.unplugUnit();
   rig.run(5000);
-  Lines notices = rig.alertsSince(before);
-  ASSERT_EQ(2u, notices.size());
-  EXPECT_EQ(CONNECTED_NOTICE, notices[0]);
-  EXPECT_EQ(0u, notices[1].rfind("Detector unit lost again: ", 0)) << notices[1];   // (the second short session)
+  EXPECT_EQ(Lines({ CONNECTED_NOTICE, LOST_NOTICE }), rig.alertsSince(before));
   EXPECT_FALSE(rig.board.radio.listening());
 }
 
@@ -1924,8 +1998,8 @@ TEST(LinkSwitch, AUnitWhoseRadioFailsSaysSoAndTheBoardStillTakesTheWorkBack) {
   EXPECT_TRUE(rig.board.detector_module.isRunning());
 }
 
-TEST(LinkSwitch, AUnitThatKeepsComingAndGoingIsLeftAloneForAWhile) {
-  SwitchRig rig;
+TEST(LinkSwitch, AUnitInASocketThatKeepsComingAndGoingIsLeftAloneForAWhile) {
+  SwitchRig rig(unitlink::UNIT_PLUGGABLE);
   rig.boot();
   rig.type("det on");
 
@@ -2024,4 +2098,163 @@ TEST(LinkSwitch, ABadLineMovesTheWorkWithoutLosingTheState) {
   EXPECT_FALSE(rig.board.radio.listening());
   rig.run(30000);
   EXPECT_EQ(0u, rig.unit_switch.losses());   // and the session holds
+}
+
+/* ------------------------- a unit that is soldered in: there, missing, hung ------------------------- */
+
+TEST(LinkSwitch, TheFirstUnitIsRememberedOnce) {
+  SwitchRig rig;
+  rig.boot();
+  rig.powerUnit();
+  rig.run(3000);
+  ASSERT_EQ(1u, rig.unit_switch.connections());
+  EXPECT_TRUE(rig.remembered);
+  EXPECT_EQ(1, rig.memory_writes);
+  EXPECT_TRUE(contains(rig.type("help"), "unit - detector unit state; unit forget"));
+  EXPECT_EQ(Lines({ "The detector unit is connected: nothing to forget" }), rig.type("unit forget"));
+  EXPECT_EQ(Lines({ "Usage: unit | unit forget" }), rig.type("unit off"));
+
+  rig.unplugUnit();
+  rig.run(5000);
+  rig.powerUnit();
+  rig.run(3000);
+  ASSERT_EQ(2u, rig.unit_switch.connections());
+  EXPECT_EQ(1, rig.memory_writes);   // nothing is written again
+}
+
+TEST(LinkSwitch, AUnitThatWasThereBeforeAndDoesNotAnswerIsMissed) {
+  SwitchRig rig;
+  rig.remembered = true;   // this board has worked with a unit
+  rig.boot();
+  rig.type("det on");
+  EXPECT_EQ("unit: not answering yet", rig.unitLine());
+
+  rig.run(3 * unitlink::UNIT_FIXED.search_millis + 1000);
+  EXPECT_EQ(Lines({ "Detector unit does not answer: detection runs on this board. "
+                    "If the unit was removed: unit forget" }),
+            rig.alertsSince(0));
+  EXPECT_EQ(2u, rig.unit_switch.restarts());   // it was restarted by its enable pin, twice
+  EXPECT_FALSE(rig.enabled);                   // and is held in reset now
+  EXPECT_FALSE(rig.unit_switch.lookingForUnit());
+  EXPECT_EQ("unit: does NOT answer", rig.unitLine());
+  EXPECT_TRUE(rig.board.detector_module.isRunning());   // the board worked all the while
+
+  // the unit was taken out for good
+  EXPECT_EQ(Lines({ "Detector unit forgotten: it is not missed at the next start" }), rig.type("UNIT Forget"));
+  EXPECT_FALSE(rig.remembered);
+  EXPECT_EQ(Lines({ "unit: none" }), rig.type("unit"));
+}
+
+TEST(LinkSwitch, AUnitThatHangsIsRestartedByItsEnablePinAndTakesTheWorkAgain) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("det on");
+  rig.powerUnit();
+  rig.run(3000);
+  ASSERT_TRUE(rig.unit->modules.detector_module.isRunning());
+
+  size_t before = rig.user.said.size();
+  rig.hung = true;   // its program stops
+  rig.run(4000);
+  EXPECT_TRUE(rig.board.detector_module.isRunning());   // three seconds of silence: the board works
+  EXPECT_EQ(0, rig.pulled_low);                         // the unit still has its moment to come back by itself
+  rig.run(6000);
+  EXPECT_EQ(1, rig.pulled_low);
+  EXPECT_TRUE(rig.enabled);
+  EXPECT_EQ(2u, rig.unit_switch.connections());
+  EXPECT_EQ(Lines({ LOST_NOTICE, DETECT_STARTED, CONNECTED_NOTICE, DETECT_STARTED }), rig.alertsSince(before));
+  EXPECT_TRUE(rig.unit->modules.detector_module.isRunning());
+  EXPECT_FALSE(rig.board.radio.listening());
+}
+
+TEST(LinkSwitch, AUnitThatCrashedAndCameBackByItselfTellsWhy) {
+  SwitchRig rig;
+  rig.self_test_set = true;
+  rig.boot();
+  rig.powerUnit();
+  rig.run(3000);
+  EXPECT_EQ(Lines({ CONNECTED_NOTICE }), rig.alertsSince(0));   // a self-test without findings is no news
+  Lines state = rig.type("unit");
+  ASSERT_EQ(1u, state.size());
+  EXPECT_EQ(0u, state[0].rfind("unit: 0.6.0, connected ", 0)) << state[0];
+  EXPECT_NE(std::string::npos, state[0].find("\nself-test OK, last restart: power on, psram 8192 k")) << state[0];
+
+  size_t before = rig.user.said.size();
+  rig.self_test.reset_reason = unitlink::UNIT_RESET_PANIC;
+  rig.stopUnit();    // its program crashes
+  rig.startUnit();   // and the chip starts it anew
+  rig.run(6000);
+  EXPECT_EQ(Lines({ LOST_NOTICE, CONNECTED_NOTICE,
+                    "Detector unit reports: self-test OK, last restart: crash, psram 8192 k" }),
+            rig.alertsSince(before));
+  EXPECT_EQ(0, rig.pulled_low);   // it was back before the board reached for its enable pin
+}
+
+TEST(LinkSwitch, WhatTheUnitsSelfTestFoundIsToldToTheUser) {
+  SwitchRig rig;
+  rig.self_test_set = true;
+  rig.self_test.reset_reason = unitlink::UNIT_RESET_BROWNOUT;
+  rig.self_test.faults = unitlink::UNIT_FAULT_WIFI_5 | unitlink::UNIT_FAULT_BLE;
+  rig.boot();
+  rig.powerUnit();
+  rig.run(3000);
+  const char found[] = "self-test FAILED: wifi 5 GHz, bluetooth; last restart: brownout";
+  EXPECT_EQ(Lines({ CONNECTED_NOTICE, std::string("Detector unit reports: ") + found }), rig.alertsSince(0));
+  Lines state = rig.type("unit");
+  ASSERT_EQ(1u, state.size());
+  EXPECT_NE(std::string::npos, state[0].find(found)) << state[0];
+
+  // every fault has its name, and one this firmware does not know is not passed over
+  unitlink::UnitReport report = { unitlink::UNIT_RESET_WATCHDOG, 0xFF, 0 };
+  char line[120];
+  unitlink::describeUnitReport(report, line, sizeof(line));
+  EXPECT_STREQ("self-test FAILED: memory, wifi 2.4 GHz, wifi 5 GHz, bluetooth, other; last restart: watchdog", line);
+  EXPECT_TRUE(unitlink::unitReportAbnormal(report));
+  report = { unitlink::UNIT_RESET_SOFTWARE, 0, 8192 };
+  EXPECT_FALSE(unitlink::unitReportAbnormal(report));
+}
+
+TEST(LinkSwitch, AUnitThatFailsThreeTimesInARowIsSwitchedOffUntilTheBoardRestarts) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("det on");
+  rig.hangs_after = 4000;   // its program stops four seconds after every start
+  rig.powerUnit();
+  rig.run(40000);
+  EXPECT_EQ(3u, rig.unit_switch.connections());
+  EXPECT_EQ(3u, rig.unit_switch.losses());
+  EXPECT_EQ(2u, rig.unit_switch.restarts());
+  EXPECT_FALSE(rig.enabled);   // held in reset
+  EXPECT_TRUE(contains(rig.alertsSince(0), "Detector unit FAILED 3 times in a row: switched off until this board "
+                                           "restarts, detection continues on this board"));
+  EXPECT_EQ("unit: OFF after 3 failures in a row", rig.unitLine());
+  EXPECT_TRUE(rig.board.detector_module.isRunning());
+
+  // and that is the end of it: no more notices, however long it takes
+  size_t notices = rig.alertsSince(0).size();
+  rig.hangs_after = 0;
+  rig.run(120000);
+  EXPECT_EQ(notices, rig.alertsSince(0).size());
+  EXPECT_EQ(3u, rig.unit_switch.connections());
+}
+
+TEST(LinkSwitch, AUnitThatDiesAfterWorkingWellIsRestartedThreeTimesAndThenGivenUp) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("det on");
+  rig.powerUnit();
+  rig.run(unitlink::UNIT_STABLE_MILLIS + 5000);
+  ASSERT_EQ(1u, rig.unit_switch.connections());
+
+  size_t before = rig.user.said.size();
+  rig.dead = true;
+  rig.hung = true;
+  rig.run(3000 + unitlink::UNIT_GRACE_MILLIS + 3 * unitlink::UNIT_FIXED.search_millis + 5000);
+  EXPECT_EQ(3u, rig.unit_switch.restarts());
+  EXPECT_FALSE(rig.enabled);
+  EXPECT_EQ(Lines({ LOST_NOTICE, DETECT_STARTED,
+                    "Detector unit FAILED 3 times in a row: switched off until this board restarts, "
+                    "detection continues on this board" }),
+            rig.alertsSince(before));
+  EXPECT_TRUE(rig.board.detector_module.isRunning());
 }

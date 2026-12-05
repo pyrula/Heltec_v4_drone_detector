@@ -20,8 +20,15 @@ All notable changes to this project are listed here. The format follows
   what is not stored yet and leave radio and files alone, and the unit's start in the same state;
   when the unit is lost the Heltec's go on in the state the unit last reported. Each move is told
   with an alert (`Detector unit connected (0.6.0): detection runs on the unit`,
-  `Detector unit lost: detection continues on this board`). A unit that keeps coming and going is
-  left alone for 30 s to 5 minutes. PC tests with the real modules on both sides.
+  `Detector unit lost: detection continues on this board`). PC tests with the real modules on both
+  sides.
+- Detector unit, soldered in: the Heltec looks for the unit only for 15 s after its start; a board
+  that has worked with a unit tells the user when it does not answer (`unit forget` after removing
+  it for good). A unit that hangs is restarted by its enable pin; after three failures in a row it
+  is switched off until the Heltec restarts. The unit reports the result of its self-test (why it
+  last restarted, memory, WiFi in each band, Bluetooth) and a finding is told with an alert. New
+  command `unit`. (A unit in a socket that keeps coming and going is left alone for 30 s to
+  5 minutes instead: an idea for later, requirement C-12.)
 
 ### Changed
 
