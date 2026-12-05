@@ -4404,3 +4404,62 @@ TEST(GuardWatch, ScanAndWatchWorkThroughTheSharedRadioToo) {
   ASSERT_EQ(sink.alerts().size(), 1u);
   EXPECT_NE(sink.alerts()[0].find("evil twin of \"Home\": unknown transmitter 02:BA:D0:00:00:01"), std::string::npos);
 }
+
+/* -------------------- the work moves to another board and back (cmdch::Module) -------------------- */
+
+TEST(GuardHandover, APausedGuardNeitherListensNorStartsByItselfNorTakesCommands) {
+  FakeGuardStore store;
+  store.has_data = true;
+  store.stored.autostart = true;
+  Rig rig(store);
+  EXPECT_TRUE(rig.guard_module.wantsToWork());   // not watching yet, but it is to start: that moves along
+
+  rig.guard_module.pause();
+  rig.advance(60000);
+  EXPECT_FALSE(rig.radio.wifi_on);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  int saves = store.saves;
+  EXPECT_EQ(rig.run("guard autostart off"), "Guard is paused: the detector unit has taken over");
+  EXPECT_EQ(store.saves, saves);   // the files are the other board's now
+
+  rig.guard_module.resume(true);
+  rig.advance(guard::GUARD_RESUME_DELAY_MILLIS - 200);
+  EXPECT_FALSE(rig.radio.wifi_on);   // a moment later, not in the call
+  rig.advance(400);
+  EXPECT_TRUE(rig.radio.wifi_on);
+  EXPECT_TRUE(rig.radio.guard_listening);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "Guard started");   // (no "after reboot")
+}
+
+TEST(GuardHandover, PausingStopsTheRadioAndResumingTakesWhatIsStoredNow) {
+  FakeGuardStore store;
+  Rig rig(store);
+  rig.run("guard on");
+  ASSERT_TRUE(rig.radio.wifi_on);
+  EXPECT_TRUE(rig.guard_module.wantsToWork());
+
+  rig.guard_module.pause();
+  EXPECT_FALSE(rig.radio.wifi_on);
+  EXPECT_FALSE(rig.radio.guard_listening);
+
+  store.has_data = true;   // the other board changed the settings meanwhile, and switched the guard off
+  store.stored.autostart = true;
+  rig.guard_module.resume(false);
+  EXPECT_TRUE(rig.guard_module.settings().autostart);
+  rig.advance(60000);
+  EXPECT_FALSE(rig.radio.wifi_on);   // autostart is about a restart, not about taking the work back
+  EXPECT_FALSE(rig.guard_module.wantsToWork());
+  EXPECT_TRUE(rig.sink.alerts().empty());
+}
+
+TEST(GuardHandover, AFailedStartAfterTakingOverIsToldAndTheWishStays) {
+  Rig rig;
+  rig.guard_module.pause();
+  rig.radio.wifi_can_start = false;
+  rig.guard_module.resume(true);
+  rig.advance(guard::GUARD_RESUME_DELAY_MILLIS + 300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "Guard start FAILED: wifi unavailable (WiFi is used for the app connection)");
+  EXPECT_TRUE(rig.guard_module.wantsToWork());   // another board may be able to
+}

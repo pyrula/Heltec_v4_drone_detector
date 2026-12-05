@@ -57,6 +57,11 @@ public:
   bool send(uint8_t type, const uint8_t* payload, size_t len);   // false without a session, or queue full
   const Frame& message() const { return _stream.received(); }
 
+  // Without a session: do not call for a unit, and take none, for this long from now. For a
+  // unit that keeps coming and going. Zero ends the wait.
+  void holdOff(uint32_t now_millis, uint32_t millis);
+  bool holdingOff() const { return _holding; }
+
   // The unit that answered last (after SESSION_CONNECTED or SESSION_INCOMPATIBLE).
   const char* unitVersion() const { return _unit_version; }
   uint8_t unitLinkVersion() const { return _unit_link_version; }
@@ -77,6 +82,9 @@ private:
   char _unit_version[VERSION_TEXT_SIZE];
   uint8_t _unit_link_version;
   bool _incompatible_told;
+  bool _holding;
+  uint32_t _hold_from;
+  uint32_t _hold_millis;
 };
 
 // The unit's side.

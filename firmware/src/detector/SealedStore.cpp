@@ -45,6 +45,12 @@ SealedStore::SealedStore(BlobFiles& files, uint8_t* work, size_t work_size)
       _damaged_found(false) {
 }
 
+void SealedStore::reopen() {
+  _loaded = false;
+  _damaged_found = false;
+  _record.forget();
+}
+
 bool SealedStore::ensureLoaded() {
   if (!_record.usable()) {
     return false;

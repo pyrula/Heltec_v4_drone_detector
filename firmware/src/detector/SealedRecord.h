@@ -80,6 +80,9 @@ public:
   // Writes the content to the file that does not hold the latest record, and reads it back.
   bool commit();
 
+  // The files may have been changed by someone else: the next load() reads them anew.
+  void forget();
+
   // Spare memory of record size, free for the owner between calls of this class.
   uint8_t* scratch() { return _usable ? _work + _record_size : NULL; }
   size_t scratchSize() const { return _usable ? _record_size : 0; }

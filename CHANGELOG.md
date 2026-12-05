@@ -16,6 +16,17 @@ All notable changes to this project are listed here. The format follows
   copy of the modules' stored files (kept on the Heltec only, written back whole) and the passing
   of position and time – with PC tests; `firmware/unit_c5` and `scripts\unit_build.cmd`, which build the
   module's code for the ESP32-C5. Nothing of it is in the Heltec's firmware yet.
+- Detector unit, moving the work: when a unit connects, the Heltec's `det` and `guard` stop, store
+  what is not stored yet and leave radio and files alone, and the unit's start in the same state;
+  when the unit is lost the Heltec's go on in the state the unit last reported. Each move is told
+  with an alert (`Detector unit connected (0.6.0): detection runs on the unit`,
+  `Detector unit lost: detection continues on this board`). A unit that keeps coming and going is
+  left alone for 30 s to 5 minutes. PC tests with the real modules on both sides.
+
+### Changed
+
+- `det` and `guard` can be paused and resumed by the firmware (for the detector unit). Their
+  behaviour on a Heltec without a unit is unchanged.
 
 ## [0.5.0] - 2026-12-05
 

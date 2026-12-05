@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "../../src/cmd_channel/CommandChannel.h"
+#include "../../src/detector/DetectorModule.h"
+#include "../../src/detector/RemoteIdSamples.h"
 #include "../../src/detector/SealedStore.h"
 #include "../../src/guard/GuardModule.h"
 #include "../../src/guard/GuardStore.h"
@@ -1121,18 +1123,67 @@ public:
   bool remove(const char* path) override { return files.erase(path) > 0; }
 };
 
-// A radio that hears nothing: the modules only need one to exist.
+// A radio that hears nothing but the test drone it is told to hear.
 class QuietRadio : public det::ScanBackend {
 public:
-  bool startWifi() override { return true; }
-  void stopWifi() override { }
-  bool startBle() override { return true; }
-  void stopBle() override { }
-  const char* wifiError() const override { return ""; }
-  const char* bleError() const override { return ""; }
+  bool can_start = true;
+  int wifi_users = 0;   // the detector and the guard each switch it on for themselves
+  bool ble_on = false;
+  std::deque<det::Frame> frames;
+
+  bool listening() const { return wifi_users > 0 || ble_on; }
+
+  bool startWifi() override {
+    if (can_start) {
+      wifi_users++;
+    }
+    return can_start;
+  }
+  void stopWifi() override {
+    if (wifi_users > 0) {
+      wifi_users--;
+    }
+  }
+  bool startBle() override {
+    ble_on = can_start;
+    return can_start;
+  }
+  void stopBle() override { ble_on = false; }
+  const char* wifiError() const override { return can_start ? "" : "no radio"; }
+  const char* bleError() const override { return can_start ? "" : "no radio"; }
   void loop(uint32_t) override { }
   void readCounters(det::ScanCounters& dest) const override { dest = det::ScanCounters(); }
-  bool pollFrame(det::Frame&) override { return false; }
+  bool pollFrame(det::Frame& dest) override {
+    if (wifi_users == 0) {
+      frames.clear();   // a radio that is off hears nothing
+    }
+    if (frames.empty()) {
+      return false;
+    }
+    dest = frames.front();
+    frames.pop_front();
+    return true;
+  }
+
+  // A Remote ID beacon of the sample drone, under another name (20 characters) and address.
+  void hearDrone(const std::string& id, uint8_t last_address_byte) {
+    det::Frame frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.transport = det::TRANSPORT_WIFI;
+    frame.rssi = -58;
+    frame.channel = 6;
+    frame.len = (uint16_t)sizeof(rid_samples::WIFI_BEACON);
+    memcpy(frame.data, rid_samples::WIFI_BEACON, frame.len);
+    for (size_t i = 0; i + 20 <= frame.len; i++) {
+      if (memcmp(&frame.data[i], rid_samples::DRONE_ID, 20) == 0) {
+        memcpy(&frame.data[i], id.data(), 20);
+      }
+    }
+    frame.data[15] = last_address_byte;   // transmitter
+    frame.data[21] = last_address_byte;   // network
+    memcpy(frame.address, &frame.data[10], 6);
+    frames.push_back(frame);
+  }
 };
 
 const size_t GUARD_RECORD_SIZE = det::SEALED_HEADER_SIZE + guard::GUARD_CONTENT_SIZE;
@@ -1147,6 +1198,45 @@ struct MirrorList {
   }
 };
 
+// The detection modules with their radio and their stores, as each of the two boards has
+// them: the same code on both.
+struct DetectionModules {
+  DetectionModules(det::BlobFiles& files, det::PositionSource& position, det::TimeSource& clock)
+      : guard_work(guard::GUARD_STORE_WORK_SIZE),
+        guard_store(files, guard_work.data(), guard_work.size()),
+        guard_module(radio, guard_store),
+        detector_work(det::STORE_WORK_SIZE),
+        detector_store(files, detector_work.data(), detector_work.size()),
+        tracks(det::TRACK_CAPACITY),
+        log(det::LOG_CAPACITY),
+        tracker(tracks.data(), det::TRACK_CAPACITY, log.data(), det::LOG_CAPACITY),
+        detector_module(radio, detector_store, tracker, position, clock) {
+    switched[0] = &detector_module;   // the order both boards agree on
+    switched[1] = &guard_module;
+  }
+
+  // The sample drone transmits for a while; the modules run in between.
+  template <typename RunFunction>
+  void hearDroneFor(uint32_t millis, const std::string& id, uint8_t last_address_byte, RunFunction run) {
+    for (uint32_t passed = 0; passed < millis; passed += 1000) {
+      radio.hearDrone(id, last_address_byte);
+      run(1000);
+    }
+  }
+
+  QuietRadio radio;
+  std::vector<uint8_t> guard_work;
+  guard::SealedGuardStore guard_store;
+  guard::GuardModule guard_module;
+  std::vector<uint8_t> detector_work;
+  det::SealedStore detector_store;
+  std::vector<det::Track> tracks;
+  std::vector<det::LogEntry> log;
+  det::Tracker tracker;
+  det::DetectorModule detector_module;
+  cmdch::Module* switched[2];
+};
+
 // Everything on the unit's board: built anew when the unit is powered up.
 struct UnitBoard {
   UnitBoard(unitlink::Port& port, const MirrorList& list)
@@ -1155,15 +1245,13 @@ struct UnitBoard {
         mirror(list.files, 4, memory.data(), memory.size()),
         node(port, queue.data(), queue.size(), "0.6.0"),
         channel(node.sink(), cmdch::MAX_MESSAGE_LEN),
-        guard_work(guard::GUARD_STORE_WORK_SIZE),
-        guard_store(mirror, guard_work.data(), guard_work.size()),
-        guard_module(radio, guard_store),
-        detector_work(det::STORE_WORK_SIZE),
-        detector_store(mirror, detector_work.data(), detector_work.size()) {
-    channel.addModule(&guard_module);
+        modules(mirror, context, context) {
+    channel.addModule(&modules.detector_module);
+    channel.addModule(&modules.guard_module);
     node.attach(channel);
     node.attachFiles(mirror);
     node.attachContext(context);
+    node.attachModules(modules.switched, 2);   // paused until the Heltec says who is to work
   }
 
   std::vector<uint8_t> memory;
@@ -1172,12 +1260,7 @@ struct UnitBoard {
   unitlink::UnitContext context;
   unitlink::UnitNode node;
   cmdch::CommandChannel channel;
-  QuietRadio radio;
-  std::vector<uint8_t> guard_work;
-  guard::SealedGuardStore guard_store;
-  guard::GuardModule guard_module;
-  std::vector<uint8_t> detector_work;
-  det::SealedStore detector_store;
+  DetectionModules modules;
 };
 
 // The Heltec with its files, its position and its clock, and a unit that can be powered,
@@ -1225,8 +1308,7 @@ struct StoreRig : det::PositionSource, det::TimeSource {
              event = unit->node.loop(now)) {
           Rig::note(unit_story, event);
           if (event == unitlink::NODE_CONNECTED) {
-            unit_synced_when_told = unit->mirror.synced();
-            unit->guard_module.begin();   // the module reads its settings: the files are there
+            unit_synced_when_told = unit->mirror.synced();   // (the modules have read their settings by now)
           }
         }
       }
@@ -1374,14 +1456,14 @@ TEST(LinkFiles, ALargeFileTravelsInPiecesAndIsStoredOnlyWhole) {
   rig.run(2000);
   ASSERT_EQ(Story({ "connected" }), rig.unit_story);
   det::Settings on_unit;
-  ASSERT_TRUE(rig.unit->detector_store.load(on_unit));
+  ASSERT_TRUE(rig.unit->modules.detector_store.load(on_unit));
   EXPECT_EQ(30, on_unit.update_secs);
 
   // the unit saves; the line goes dead after a few pieces
   std::map<std::string, Bytes> before = rig.host_files.files;
   int writes_before = rig.host_files.writes;
   on_unit.update_secs = 120;
-  ASSERT_TRUE(rig.unit->detector_store.save(on_unit));
+  ASSERT_TRUE(rig.unit->modules.detector_store.save(on_unit));
   rig.run(15);
   rig.unit_to_host.cut = true;
   rig.run(5000);
@@ -1393,10 +1475,10 @@ TEST(LinkFiles, ALargeFileTravelsInPiecesAndIsStoredOnlyWhole) {
   rig.unplugUnit();
   rig.powerUnit();
   rig.run(2000);
-  ASSERT_TRUE(rig.unit->detector_store.load(on_unit));
+  ASSERT_TRUE(rig.unit->modules.detector_store.load(on_unit));
   EXPECT_EQ(30, on_unit.update_secs);   // (the save that was cut short is lost, the one before is in use)
   on_unit.update_secs = 600;
-  ASSERT_TRUE(rig.unit->detector_store.save(on_unit));
+  ASSERT_TRUE(rig.unit->modules.detector_store.save(on_unit));
   rig.run(1000);
   EXPECT_EQ(writes_before + 1, rig.host_files.writes);
   std::vector<uint8_t> work(det::STORE_WORK_SIZE);
@@ -1455,7 +1537,9 @@ TEST(LinkFiles, RemovingAFileOnTheUnitRemovesItOnTheBoard) {
     rig.unit->mirror.remove(path);
   }
   rig.run(500);
-  EXPECT_TRUE(rig.host_files.files.empty());
+  for (const char* path : guard::SealedGuardStore::SLOT_PATHS) {
+    EXPECT_EQ(0u, rig.host_files.files.count(path)) << path;
+  }
 }
 
 TEST(LinkContext, PositionAndTimeReachTheUnitAndFollowTheBoard) {
@@ -1498,4 +1582,446 @@ TEST(LinkContext, WhatTheBoardDoesNotKnowTheUnitDoesNotInvent) {
   rig.run(4000);
   EXPECT_FALSE(rig.unit->context.ownPosition().valid);
   EXPECT_EQ(0u, rig.unit->context.epochSeconds());
+}
+
+/* ------------------------------ who works: the board or the unit ------------------------------ */
+
+namespace {
+
+// The Heltec as the firmware builds it - its own detection modules, their files, and the
+// switch in front of them in the command channel - and a unit that can be powered, unplugged
+// and replaced.
+struct SwitchRig : det::PositionSource, det::TimeSource {
+  SwitchRig()
+      : scratch(det::STORE_RECORD_SIZE),
+        host_queue(8192),
+        mirror_host(host_files, list.files, 4, scratch.data(), scratch.size()),
+        host_node(host_end, host_queue.data(), host_queue.size(), "0.6.0", 154, 1, user),
+        board(host_files, *this, *this),
+        unit_switch(host_node, HANDED_OVER, 2),
+        host_channel(user, 154) {
+    host_node.attachFiles(mirror_host);
+    host_node.attachContext(*this, *this);
+    host_node.attachModules(board.switched, 2);
+    host_channel.addModule(&unit_switch);   // runs the link; before the modules it stands in for
+    host_channel.addModule(&board.detector_module);
+    host_channel.addModule(&board.guard_module);
+    position.valid = false;
+    position.lat_e7 = 0;
+    position.lon_e7 = 0;
+  }
+
+  det::Position ownPosition() override { return position; }
+  uint32_t epochSeconds() override { return clock_base + (now - clock_base_at) / 1000; }
+
+  // the firmware starts: the modules read their files
+  void boot() {
+    board.detector_module.begin();
+    board.guard_module.begin();
+  }
+
+  void powerUnit() { unit.reset(new UnitBoard(unit_end, list)); }
+  void unplugUnit() {
+    unit.reset();
+    host_to_unit.bytes.clear();
+    unit_to_host.bytes.clear();
+  }
+
+  void run(uint32_t millis, uint32_t step = 5) {
+    for (uint32_t passed = 0; passed < millis; passed += step) {
+      now += step;
+      host_channel.loop(now);
+      if (unit) {
+        while (unit->node.loop(now) != unitlink::NODE_NOTHING) {
+        }
+      }
+    }
+  }
+
+  Lines type(const std::string& command, uint32_t wait = 500) {
+    size_t before = user.said.size();
+    host_channel.submit(command.c_str(), command.size());
+    run(wait);
+    Lines answers;
+    for (size_t i = before; i < user.said.size(); i++) {
+      if (!user.said[i].is_alert) {
+        answers.push_back(user.said[i].text);
+      }
+    }
+    return answers;
+  }
+
+  // the messages nobody asked for, from the given one on
+  Lines alertsSince(size_t first) const {
+    Lines alerts;
+    for (size_t i = first; i < user.said.size(); i++) {
+      if (user.said[i].is_alert) {
+        alerts.push_back(user.said[i].text);
+      }
+    }
+    return alerts;
+  }
+
+  std::string unitLine() const {
+    char line[120];
+    unit_switch.describe(line, sizeof(line));
+    return line;
+  }
+
+  // one session of the given length, ended by pulling the plug
+  void unitFor(uint32_t millis) {
+    powerUnit();
+    run(millis);
+    unplugUnit();
+    run(4000);
+  }
+
+  MirrorList list;
+  Wire host_to_unit;
+  Wire unit_to_host;
+  End host_end{ host_to_unit, unit_to_host };
+  End unit_end{ unit_to_host, host_to_unit };
+  ListeningSink user;
+  MemoryFiles host_files;
+  std::vector<uint8_t> scratch;
+  std::vector<uint8_t> host_queue;
+  unitlink::MirrorHost mirror_host;
+  unitlink::HostNode host_node;
+  DetectionModules board;
+  unitlink::UnitSwitch unit_switch;
+  cmdch::CommandChannel host_channel;
+  std::unique_ptr<UnitBoard> unit;
+  det::Position position;
+  uint32_t clock_base = 1796480000u;   // the board's clock is set
+  uint32_t clock_base_at = 0;
+  uint32_t now = 30000;
+};
+
+const char CONNECTED_NOTICE[] = "Detector unit connected (0.6.0): detection runs on the unit";
+const char LOST_NOTICE[] = "Detector unit lost: detection continues on this board";
+const char DETECT_STARTED[] = "Detect started: wifi scanning, ble scanning";
+
+bool contains(const Lines& lines, const std::string& part) {
+  for (const std::string& line : lines) {
+    if (line.find(part) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST(LinkSwitch, WithoutAUnitTheBoardWorksAsItAlwaysDid) {
+  SwitchRig rig;
+  {
+    std::vector<uint8_t> work(guard::GUARD_STORE_WORK_SIZE);
+    guard::SealedGuardStore store(rig.host_files, work.data(), work.size());
+    guard::GuardSettings settings;
+    settings.autostart = true;
+    ASSERT_TRUE(store.save(settings));
+  }
+  rig.boot();
+  rig.run(guard::GUARD_AUTOSTART_DELAY_MILLIS + 500);
+  EXPECT_EQ(Lines({ "Guard started after reboot" }), rig.alertsSince(0));
+  EXPECT_TRUE(rig.board.guard_module.isRunning());
+  EXPECT_EQ(Lines({ "Detect ON: wifi scanning, ble scanning" }), rig.type("det on"));
+  EXPECT_EQ("unit: none", rig.unitLine());
+  EXPECT_EQ(0u, rig.unit_switch.connections());
+}
+
+TEST(LinkSwitch, AUnitTakesTheWorkOverAndTheBoardTakesItBack) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("det on");
+  rig.type("guard on");
+  ASSERT_TRUE(rig.board.radio.listening());
+
+  size_t before = rig.user.said.size();
+  rig.powerUnit();
+  rig.run(3000);
+  EXPECT_EQ(Lines({ CONNECTED_NOTICE, DETECT_STARTED, "Guard started" }), rig.alertsSince(before));
+  EXPECT_FALSE(rig.board.radio.listening());   // the board's radio is free
+  EXPECT_TRUE(rig.board.detector_module.isPaused());
+  EXPECT_TRUE(rig.board.guard_module.isPaused());
+  EXPECT_TRUE(rig.unit->modules.detector_module.isRunning());
+  EXPECT_TRUE(rig.unit->modules.guard_module.isRunning());
+  EXPECT_EQ(2, rig.unit->modules.radio.wifi_users);
+
+  // the commands are the unit's now
+  Lines answer = rig.type("det");
+  ASSERT_FALSE(answer.empty());
+  EXPECT_EQ(0u, answer[0].rfind("detect ON, autostart off, running ", 0)) << answer[0];
+  EXPECT_EQ(Lines({ "Detect is already ON" }), rig.type("det on"));
+
+  before = rig.user.said.size();
+  rig.unplugUnit();
+  rig.run(5000);
+  EXPECT_EQ(Lines({ LOST_NOTICE, DETECT_STARTED, "Guard started" }), rig.alertsSince(before));
+  EXPECT_TRUE(rig.board.detector_module.isRunning());
+  EXPECT_TRUE(rig.board.guard_module.isRunning());
+  EXPECT_EQ(2, rig.board.radio.wifi_users);
+  answer = rig.type("guard");
+  ASSERT_FALSE(answer.empty());
+  EXPECT_EQ(0u, answer[0].rfind("guard ON, autostart off, running ", 0)) << answer[0];
+}
+
+TEST(LinkSwitch, WhatWasOffStaysOffAndWhatTheUserDidOnTheUnitCounts) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("guard on");   // the detector stays off
+
+  size_t before = rig.user.said.size();
+  rig.powerUnit();
+  rig.run(3000);
+  EXPECT_EQ(Lines({ CONNECTED_NOTICE, "Guard started" }), rig.alertsSince(before));
+  EXPECT_FALSE(rig.unit->modules.detector_module.isRunning());
+  EXPECT_TRUE(rig.unit->modules.guard_module.isRunning());
+
+  // on the unit the user turns it round
+  EXPECT_EQ(Lines({ "Guard OFF" }), rig.type("guard off"));
+  EXPECT_EQ(Lines({ "Detect ON: wifi scanning, ble scanning" }), rig.type("det on"));
+
+  before = rig.user.said.size();
+  rig.unplugUnit();
+  rig.run(5000);
+  EXPECT_EQ(Lines({ LOST_NOTICE, DETECT_STARTED }), rig.alertsSince(before));
+  EXPECT_TRUE(rig.board.detector_module.isRunning());
+  EXPECT_FALSE(rig.board.guard_module.isRunning());
+
+  // nothing at work at all: the notices come, nothing starts
+  rig.type("det off");
+  before = rig.user.said.size();
+  rig.powerUnit();
+  rig.run(3000);
+  rig.unplugUnit();
+  rig.run(5000);
+  Lines notices = rig.alertsSince(before);
+  ASSERT_EQ(2u, notices.size());
+  EXPECT_EQ(CONNECTED_NOTICE, notices[0]);
+  EXPECT_EQ(0u, notices[1].rfind("Detector unit lost again: ", 0)) << notices[1];   // (the second short session)
+  EXPECT_FALSE(rig.board.radio.listening());
+}
+
+TEST(LinkSwitch, ACommandGivenJustBeforeTheUnitGoesStillCounts) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("det on");
+  rig.powerUnit();
+  rig.run(3000);
+  ASSERT_TRUE(rig.unit->modules.detector_module.isRunning());
+
+  EXPECT_EQ(Lines({ "Detect OFF" }), rig.type("det off", 100));   // the unit says so at once, not a second later
+  rig.unplugUnit();
+  rig.run(5000);
+  EXPECT_FALSE(rig.board.detector_module.isRunning());
+  EXPECT_FALSE(rig.board.radio.listening());
+}
+
+TEST(LinkSwitch, AfterARestartOfTheBoardItsSettingsDecideAndTheUnitStarts) {
+  SwitchRig rig;
+  {
+    std::vector<uint8_t> work(guard::GUARD_STORE_WORK_SIZE);
+    guard::SealedGuardStore store(rig.host_files, work.data(), work.size());
+    guard::GuardSettings settings;
+    settings.autostart = true;
+    ASSERT_TRUE(store.save(settings));
+  }
+  rig.boot();        // the board starts with the unit plugged in:
+  rig.powerUnit();   // the unit is found before the board's own delayed start
+  rig.run(3000);
+  EXPECT_EQ(Lines({ CONNECTED_NOTICE, "Guard started" }), rig.alertsSince(0));
+  EXPECT_TRUE(rig.unit->modules.guard_module.isRunning());
+  EXPECT_FALSE(rig.unit->modules.detector_module.isRunning());   // its autostart is off
+
+  rig.run(2 * guard::GUARD_AUTOSTART_DELAY_MILLIS);   // the board's own start does not come on top
+  EXPECT_EQ(2u, rig.alertsSince(0).size());
+  EXPECT_FALSE(rig.board.radio.listening());
+}
+
+TEST(LinkSwitch, SettingsChangedOnOneBoardAreTheOthersAfterTheSwitch) {
+  SwitchRig rig;
+  rig.boot();
+  rig.powerUnit();
+  rig.run(3000);
+  ASSERT_EQ(1u, rig.type("det update 120").size());
+  ASSERT_EQ(1u, rig.type("guard autostart on").size());
+  EXPECT_NE(120, rig.board.detector_module.settings().update_secs);   // (the board's modules are asleep)
+
+  size_t before = rig.user.said.size();
+  rig.unplugUnit();
+  rig.run(5000);
+  EXPECT_EQ(120, rig.board.detector_module.settings().update_secs);
+  EXPECT_TRUE(rig.board.guard_module.settings().autostart);
+  // autostart is about a restart: taking the work back starts nothing that was not at work
+  EXPECT_EQ(Lines({ LOST_NOTICE }), rig.alertsSince(before));
+  EXPECT_FALSE(rig.board.guard_module.isRunning());
+
+  // and the other way round
+  ASSERT_EQ(1u, rig.type("det update 300").size());
+  ASSERT_EQ(1u, rig.type("guard autostart off").size());
+  rig.powerUnit();
+  rig.run(3000);
+  EXPECT_EQ(300, rig.unit->modules.detector_module.settings().update_secs);
+  EXPECT_FALSE(rig.unit->modules.guard_module.settings().autostart);
+}
+
+TEST(LinkSwitch, TheLogOfDetectionsTravelsWithTheWork) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("det on");
+  auto run = [&rig](uint32_t millis) { rig.run(millis); };
+
+  // a drone heard by the board
+  rig.board.hearDroneFor(4000, "TEST-DRONE-ON-BOARD1", 0x11, run);
+  ASSERT_TRUE(contains(rig.alertsSince(0), "DRONE TEST-DRONE-ON-BOARD1"));
+  ASSERT_EQ(1, rig.board.tracker.logCount());
+  EXPECT_EQ(1u, rig.host_channel.alertCount());
+
+  // The unit takes over. Its log has the board's entry, and has it closed: the board wrote
+  // its log when it handed the work over, although it had written it seconds before.
+  rig.powerUnit();
+  rig.run(3000);
+  Lines log = rig.type("det log");
+  ASSERT_EQ(1u, log.size());
+  EXPECT_NE(std::string::npos, log[0].find("TEST-DRONE-ON-BOARD1 for ")) << log[0];
+  EXPECT_EQ(std::string::npos, log[0].find("still here")) << log[0];
+
+  // a drone heard by the unit: the alert reaches the user, and counts as one
+  size_t before = rig.user.said.size();
+  rig.unit->modules.hearDroneFor(4000, "TEST-DRONE-ON-UNIT-1", 0x22, run);
+  EXPECT_TRUE(contains(rig.alertsSince(before), "DRONE TEST-DRONE-ON-UNIT-1"));
+  EXPECT_EQ(1u, rig.host_node.alertsFromUnit());   // (its "started" notices are no alerts)
+  EXPECT_EQ(2u, rig.host_channel.alertCount());
+
+  // the unit goes: the board's log has both
+  rig.run(3000);
+  rig.unplugUnit();
+  rig.run(5000);
+  log = rig.type("det log");
+  ASSERT_EQ(1u, log.size());
+  EXPECT_NE(std::string::npos, log[0].find("TEST-DRONE-ON-BOARD1")) << log[0];
+  EXPECT_NE(std::string::npos, log[0].find("TEST-DRONE-ON-UNIT-1")) << log[0];
+  EXPECT_EQ(2u, rig.host_channel.alertCount());   // what the unit counted is not forgotten with it
+  EXPECT_EQ(0u, rig.mirror_host.writesFailed());
+}
+
+TEST(LinkSwitch, AUnitWhoseRadioFailsSaysSoAndTheBoardStillTakesTheWorkBack) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("det on");
+  rig.powerUnit();
+  rig.unit->modules.radio.can_start = false;
+  size_t before = rig.user.said.size();
+  rig.run(3000);
+  EXPECT_EQ(Lines({ CONNECTED_NOTICE,
+                    "Detect start FAILED: wifi unavailable (no radio), ble unavailable (no radio)" }),
+            rig.alertsSince(before));
+
+  // the user wanted detection: the board goes on with it
+  rig.unplugUnit();
+  rig.run(5000);
+  EXPECT_TRUE(rig.board.detector_module.isRunning());
+}
+
+TEST(LinkSwitch, AUnitThatKeepsComingAndGoingIsLeftAloneForAWhile) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("det on");
+
+  size_t before = rig.user.said.size();
+  rig.unitFor(2000);   // the first short session: could be a single slip
+  EXPECT_TRUE(contains(rig.alertsSince(before), LOST_NOTICE));
+  rig.powerUnit();
+  rig.run(2000);
+  EXPECT_EQ(2u, rig.unit_switch.connections());   // taken back at once
+
+  before = rig.user.said.size();
+  rig.unplugUnit();    // the second in a row
+  rig.run(4000);
+  EXPECT_TRUE(contains(rig.alertsSince(before),
+                       "Detector unit lost again: detection continues on this board, the unit is tried again in 30 s"));
+  EXPECT_TRUE(rig.board.detector_module.isRunning());   // the board works meanwhile
+  EXPECT_NE(std::string::npos, rig.unitLine().find("tried again in 2")) << rig.unitLine();
+
+  rig.powerUnit();     // it is back, and has to wait
+  rig.run(20000);
+  EXPECT_EQ(2u, rig.unit_switch.connections());
+  EXPECT_TRUE(rig.board.detector_module.isRunning());
+  rig.run(12000);
+  EXPECT_EQ(3u, rig.unit_switch.connections());
+  EXPECT_TRUE(rig.unit->modules.detector_module.isRunning());
+
+  before = rig.user.said.size();
+  rig.unplugUnit();    // the third: twice the wait
+  rig.run(4000);
+  EXPECT_TRUE(contains(rig.alertsSince(before), "the unit is tried again in 60 s"));
+
+  // a session that holds makes it a good unit again
+  rig.powerUnit();
+  rig.run(62000);
+  ASSERT_EQ(4u, rig.unit_switch.connections());
+  rig.run(unitlink::UNIT_STABLE_MILLIS);
+  before = rig.user.said.size();
+  rig.unplugUnit();
+  rig.run(4000);
+  EXPECT_TRUE(contains(rig.alertsSince(before), LOST_NOTICE));
+  rig.powerUnit();
+  rig.run(2000);
+  EXPECT_EQ(5u, rig.unit_switch.connections());
+  EXPECT_EQ(4u, rig.unit_switch.losses());
+}
+
+TEST(LinkSwitch, AUnitOfAnotherLinkVersionIsNamedOnceAndTheBoardGoesOnWorking) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("det on");
+
+  // the answer of a unit that speaks the next version of the link, built by hand
+  uint8_t answer[] = { (uint8_t)(unitlink::LINK_VERSION + 1), 0, '0', '.', '9', '.', '0' };
+  uint8_t frame[unitlink::MAX_ENCODED_FRAME];
+  size_t len = unitlink::encodeFrame(unitlink::MSG_HELLO_ACK, 0, 1, answer, sizeof(answer), frame, sizeof(frame));
+  size_t before = rig.user.said.size();
+  for (int i = 0; i < 5; i++) {
+    rig.unit_to_host.put(frame, len);
+    rig.run(1000);
+  }
+  EXPECT_EQ(Lines({ "Detector unit NOT used: its link version is 2, this board's is 1 (unit firmware 0.9.0). "
+                    "Update the older of the two." }),
+            rig.alertsSince(before));
+  EXPECT_EQ("unit: NOT used, link version 2 (here 1)", rig.unitLine());
+  EXPECT_TRUE(rig.board.detector_module.isRunning());
+  EXPECT_FALSE(rig.board.detector_module.isPaused());
+}
+
+TEST(LinkSwitch, TheLineForStatusTellsWhereTheUnitIs) {
+  SwitchRig rig;
+  rig.boot();
+  EXPECT_EQ("unit: none", rig.unitLine());
+  rig.powerUnit();
+  rig.run(1500);
+  ASSERT_EQ(1u, rig.unit_switch.connections());
+  rig.run(65000);
+  EXPECT_EQ(0u, rig.unitLine().rfind("unit: 0.6.0, connected 1m 0", 0)) << rig.unitLine();
+  rig.unplugUnit();
+  rig.run(13000);
+  EXPECT_EQ(0u, rig.unitLine().rfind("unit: lost 1", 0)) << rig.unitLine();
+  EXPECT_NE(std::string::npos, rig.unitLine().find("s ago, losses: 1")) << rig.unitLine();
+}
+
+TEST(LinkSwitch, ABadLineMovesTheWorkWithoutLosingTheState) {
+  SwitchRig rig;
+  rig.host_to_unit.flip_one_in = 400;
+  rig.unit_to_host.drop_one_in = 500;
+  rig.boot();
+  rig.type("det on");
+  rig.type("guard on");
+  rig.powerUnit();
+  rig.run(8000);
+  ASSERT_EQ(1u, rig.unit_switch.connections());
+  EXPECT_TRUE(rig.unit->modules.detector_module.isRunning());
+  EXPECT_TRUE(rig.unit->modules.guard_module.isRunning());
+  EXPECT_FALSE(rig.board.radio.listening());
+  rig.run(30000);
+  EXPECT_EQ(0u, rig.unit_switch.losses());   // and the session holds
 }

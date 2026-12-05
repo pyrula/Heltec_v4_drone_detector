@@ -31,9 +31,22 @@ HostSession::HostSession(Port& port, uint8_t* queue, size_t queue_size, const ch
                          uint16_t max_message_len, uint8_t first_session)
     : _stream(port, queue, queue_size), _max_message_len(max_message_len),
       _next_session(first_session == 0 ? 1 : first_session), _started(false), _connected(false), _hello_at(0),
-      _unit_link_version(0), _incompatible_told(false) {
+      _unit_link_version(0), _incompatible_told(false), _holding(false), _hold_from(0), _hold_millis(0) {
   copyVersion(_own_version, own_version);
   memset(_unit_version, 0, sizeof(_unit_version));
+}
+
+void HostSession::holdOff(uint32_t now_millis, uint32_t millis) {
+  if (_connected) {
+    return;
+  }
+  bool was_holding = _holding;
+  _holding = millis > 0;
+  _hold_from = now_millis;
+  _hold_millis = millis;
+  if (was_holding && !_holding && _started) {
+    beginSearch(now_millis);
+  }
 }
 
 // Every search is for a new session: whatever is still on its way from an earlier one is
@@ -74,6 +87,11 @@ SessionEvent HostSession::poll(uint32_t now_millis) {
       beginSearch(now_millis);
       return SESSION_LOST;
     }
+  } else if (_holding) {
+    if (now_millis - _hold_from >= _hold_millis) {
+      _holding = false;
+      beginSearch(now_millis);   // a new session: an answer to a call from before the wait is not taken
+    }
   } else if (now_millis - _hello_at >= HELLO_MILLIS) {
     sendHello(now_millis);
   }
@@ -81,7 +99,7 @@ SessionEvent HostSession::poll(uint32_t now_millis) {
   while (_stream.poll(now_millis)) {
     const Frame& frame = _stream.received();
     if (frame.type == MSG_HELLO_ACK) {
-      if (_connected || frame.len < ANSWER_FIXED_SIZE) {
+      if (_connected || _holding || frame.len < ANSWER_FIXED_SIZE) {
         continue;
       }
       uint8_t link_version = frame.payload[0];

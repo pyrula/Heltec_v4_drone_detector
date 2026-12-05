@@ -2292,3 +2292,87 @@ TEST(DetectorGeometry, CompassPoints) {
   EXPECT_STREQ(det::compassPoint(338), "N");
   EXPECT_STREQ(det::compassPoint(359), "N");
 }
+
+/* -------------------- the work moves to another board and back (cmdch::Module) -------------------- */
+
+TEST(DetectorHandover, APausedDetectorNeitherListensNorStartsByItselfNorTakesCommands) {
+  FakeStore store;
+  store.has_data = true;
+  store.stored.autostart = true;
+  Rig rig(store);
+  EXPECT_TRUE(rig.detector.wantsToWork());   // not listening yet, but it is to start: that moves along
+
+  rig.detector.pause();
+  rig.advance(60000);
+  EXPECT_FALSE(rig.backend.wifi_on);
+  EXPECT_TRUE(rig.sink.messages.empty());
+  int saves = store.saves;
+  EXPECT_EQ(rig.run("det autostart off"), "Detect is paused: the detector unit has taken over");
+  EXPECT_EQ(store.saves, saves);   // the files are the other board's now
+
+  rig.detector.resume(true);
+  rig.advance(100);
+  EXPECT_FALSE(rig.backend.wifi_on);   // a moment later, not in the call
+  rig.advance(det::RESUME_DELAY_MILLIS);
+  EXPECT_TRUE(rig.backend.wifi_on);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "Detect started: wifi scanning, ble scanning");   // (no "after reboot")
+}
+
+TEST(DetectorHandover, PausingStopsTheRadioAndWritesTheLogAtOnce) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+  rig.hearBeaconFor(4000);
+  ASSERT_EQ(rig.tracker.logCount(), 1);
+  int log_saves = store.log_saves;
+  EXPECT_TRUE(rig.detector.wantsToWork());
+
+  rig.detector.pause();
+  EXPECT_FALSE(rig.backend.wifi_on);
+  EXPECT_FALSE(rig.backend.ble_on);
+  EXPECT_EQ(store.log_saves, log_saves + 1);   // the entry was closed and written, without the usual delays
+  rig.advance(120000);
+  EXPECT_EQ(store.log_saves, log_saves + 1);   // and nothing is written while paused
+
+  rig.detector.resume(false);   // the other board had it switched off
+  rig.advance(60000);
+  EXPECT_FALSE(rig.detector.isRunning());
+  EXPECT_FALSE(rig.detector.wantsToWork());
+  EXPECT_EQ(rig.tracker.logCount(), 1);   // read back from the store
+  EXPECT_NE(rig.run("det log").find("TEST1234567890ABCDEF for "), std::string::npos);
+}
+
+TEST(DetectorHandover, ResumingTakesWhatIsStoredNowAndAutostartIsOnlyAboutARestart) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det update 120");
+  rig.detector.pause();
+
+  store.stored.update_secs = 300;   // the other board changed the settings meanwhile
+  store.stored.autostart = true;
+  store.stored_log.clear();
+  rig.detector.resume(false);
+  EXPECT_EQ(rig.detector.settings().update_secs, 300);
+  EXPECT_TRUE(rig.detector.settings().autostart);
+  rig.advance(60000);
+  EXPECT_FALSE(rig.detector.isRunning());
+  EXPECT_TRUE(rig.sink.alerts().empty());
+}
+
+TEST(DetectorHandover, AFailedStartAfterTakingOverIsToldAndTheWishStays) {
+  FakeStore store;
+  Rig rig(store);
+  rig.detector.pause();
+  rig.backend.wifi_can_start = false;
+  rig.backend.ble_can_start = false;
+  rig.detector.resume(true);
+  rig.advance(100);
+  rig.advance(det::RESUME_DELAY_MILLIS);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0].rfind("Detect start FAILED: ", 0), 0u);
+  EXPECT_FALSE(rig.detector.isRunning());
+  EXPECT_TRUE(rig.detector.wantsToWork());   // another board may be able to
+  rig.run("det off");
+  EXPECT_FALSE(rig.detector.wantsToWork());
+}

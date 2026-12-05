@@ -167,7 +167,8 @@ DetectorModule::DetectorModule(ScanBackend& backend, SettingsStore& store, Track
       _autostart_pending(false), _autostart_at(0), _rate_sample_at(0), _wifi_rate(0), _ble_rate(0),
       _rid_decoded(0), _rid_rejected(0), _saved_log_revision(0), _log_change_pending(false), _log_changed_at(0),
       _log_saved_before(false), _log_saved_at(0), _log_save_failed(false), _alerts_sent(0),
-      _budget(&_own_budget) {
+      _budget(&_own_budget), _wanted(false), _paused(false), _resumed(false),
+      _start_delay(AUTOSTART_DELAY_MILLIS) {
   memset(_ignored.entries, 0, sizeof(_ignored.entries));
   memset(&_frame, 0, sizeof(_frame));
   memset(_log_blob, 0, sizeof(_log_blob));
@@ -184,6 +185,46 @@ void DetectorModule::begin() {
   }
   _saved_log_revision = _tracker.logRevision();
   _autostart_pending = _settings.autostart;
+  _wanted = _settings.autostart;
+}
+
+void DetectorModule::pause() {
+  if (_paused) {
+    return;
+  }
+  _autostart_pending = false;
+  if (_running) {
+    stop();   // also ends the open entries of the log
+  }
+  uint32_t revision = _tracker.logRevision();
+  if (revision != _saved_log_revision) {
+    saveLog(revision);   // without the usual delays: the other board reads the file next
+  }
+  _paused = true;
+}
+
+void DetectorModule::resume(bool work) {
+  if (_running) {
+    stop();   // (not paused before: start afresh all the same)
+  }
+  _paused = false;
+
+  // Everything that came from the files is read again: the other board may have changed it.
+  _store.reopen();
+  _settings = Settings();
+  _ignored.count = 0;
+  memset(_ignored.entries, 0, sizeof(_ignored.entries));
+  _tracker.clear();
+  _tracker.clearLog();
+  _log_change_pending = false;
+  _log_save_failed = false;
+  begin();
+
+  _wanted = work;
+  _autostart_pending = work;
+  _resumed = true;
+  _start_delay = RESUME_DELAY_MILLIS;
+  _first_loop_done = false;   // the delay counts from the next loop() pass
 }
 
 void DetectorModule::help(cmdch::Reply& reply) {
@@ -604,6 +645,10 @@ void DetectorModule::saveLogWhenDue() {
   if (!settled || !spaced) {
     return;
   }
+  saveLog(revision);
+}
+
+void DetectorModule::saveLog(uint32_t revision) {
   size_t len = _tracker.exportLog(_log_blob, _now, _clock.epochSeconds());
   _log_save_failed = !_store.saveLog(_log_blob, len);
   _saved_log_revision = revision;   // also after a failure: the next change tries again
@@ -760,6 +805,11 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
     return false;
   }
 
+  if (_paused) {   // (the commands go to the other board then: this is not expected to show)
+    reply.line("Detect is paused: the detector unit has taken over");
+    return true;
+  }
+
   char text[64];
   strncpy(text, args, sizeof(text) - 1);
   text[sizeof(text) - 1] = 0;
@@ -773,6 +823,7 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
   }
 
   if (strcmp(sub, "on") == 0) {
+    _wanted = true;   // also when the radio refuses: another board may be able to
     if (_running) {
       reply.line("Detect is already ON");
       return true;
@@ -786,6 +837,7 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
   }
 
   if (strcmp(sub, "off") == 0) {
+    _wanted = false;
     _autostart_pending = false;
     if (_running) {
       stop();
@@ -849,10 +901,13 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
 
 void DetectorModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
   _now = now_millis;
+  if (_paused) {
+    return;
+  }
 
   if (!_first_loop_done) {
     _first_loop_done = true;
-    _autostart_at = now_millis + AUTOSTART_DELAY_MILLIS;
+    _autostart_at = now_millis + _start_delay;
   }
 
   // (int32_t) difference stays correct when millis() wraps around
@@ -862,7 +917,11 @@ void DetectorModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
       char state[200];
       bool started = start();
       describeStart(state, sizeof(state));
-      channel.alert(started ? "Detect started after reboot: %s" : "Detect autostart FAILED: %s", state);
+      if (_resumed) {
+        channel.alert(started ? "Detect started: %s" : "Detect start FAILED: %s", state);
+      } else {
+        channel.alert(started ? "Detect started after reboot: %s" : "Detect autostart FAILED: %s", state);
+      }
     }
   }
 

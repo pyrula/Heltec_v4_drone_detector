@@ -104,6 +104,12 @@ SealedLoad SealedRecord::load() {
   return _load_result;
 }
 
+void SealedRecord::forget() {
+  _loaded = false;
+  _load_result = SEALED_NOTHING;
+  _current_slot = -1;
+}
+
 bool SealedRecord::commit() {
   if (!_usable) {
     return false;

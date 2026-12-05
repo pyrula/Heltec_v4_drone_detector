@@ -81,6 +81,18 @@ public:
   // How many alerts about what it watches for (not notices about itself) this module has
   // raised since the start.
   virtual uint32_t alertCount() const { return 0; }
+
+  // The three below are for modules whose work can move to another board (the detector
+  // unit) and back. Other modules leave them as they are.
+  //
+  // Is the module at work, or is it to start by itself? This state moves with the work.
+  virtual bool wantsToWork() const { return false; }
+  // Another board takes over: stop, store what is not stored yet, and until resume() use
+  // neither the radio nor the stored files.
+  virtual void pause() { }
+  // The work is here (again): read the stored files anew, the other board may have changed
+  // them, and go to work when 'work' says so, whatever the stored settings say.
+  virtual void resume(bool work) { (void)work; }
 };
 
 class CommandChannel {

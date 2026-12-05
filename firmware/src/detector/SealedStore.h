@@ -46,6 +46,7 @@ public:
 
   // Stored data was there but unreadable (both files damaged), so defaults are in use.
   bool damagedDataFound() const override { return _damaged_found; }
+  void reopen() override;
 
   static const char* const SLOT_PATHS[2];
   // the files of firmware from before this store
