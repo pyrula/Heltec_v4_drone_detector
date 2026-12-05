@@ -5,6 +5,13 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [0.5.1] - 2026-12-05
+
+### Changed
+
+- The project is developed on a branch per topic, merged into `main` through pull requests; the
+  rules are in [README.md](README.md#branches-and-pull-requests). No change in the firmware.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
@@ -147,6 +154,7 @@ The first numbered version. Built with MeshCore `companion-v1.19.0` for the Helt
 - The public documentation is in English; `docs/wymagania.md` became `docs/requirements.md` and
   `docs/integracja_meshcore.md` became `docs/meshcore_integration.md`.
 
+[0.5.1]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.5.1
 [0.5.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.5.0
 [0.4.1]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.4.1
 [0.4.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.4.0
