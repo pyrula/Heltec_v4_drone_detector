@@ -115,6 +115,20 @@ While the version is below 1.0.0:
 This is the version of the module. The MeshCore version it is built with is pinned separately in
 `firmware\meshcore\VERSION`.
 
+## Branches and pull requests
+
+- `main` holds what has been released: every commit on it is a version with its tag, built and
+  checked on the hardware it is for.
+- Work happens on a branch per topic – `feature/…` for functions of the firmware, `fix/…`,
+  `docs/…`, `tools/…` – and reaches `main` through a pull request. Topics do not wait for each
+  other: a branch that needs hardware which is not there yet stays open while others are merged.
+- A branch collects its notes under `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md). The version is
+  set in the last commit before the merge (`VERSION`, `ModuleVersion.h`, the heading in the
+  changelog), so that two branches never claim the same number; the tag is put on `main` after the
+  merge.
+- Before a pull request is merged: the unit tests pass (`scripts\test.cmd`), both firmware variants
+  build (`scripts\build.cmd -Variant both`), and a change of the firmware has been tried on a board.
+
 ## Licence
 
 [MIT](LICENSE). MeshCore, with which the module is built, has its own licence (also MIT) and is not
