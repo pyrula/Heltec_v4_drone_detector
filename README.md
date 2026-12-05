@@ -60,7 +60,8 @@ On Linux and macOS: the manual steps from the integration guide and `bash script
 
 | Folder | Contents |
 |---|---|
-| `firmware\src\` | the module's code: `cmd_channel\` (command channel), `detector\` (drones), `guard\` (WiFi attacks) |
+| `firmware\src\` | the module's code: `cmd_channel\` (command channel), `detector\` (drones), `guard\` (WiFi attacks), `unit_link\` (serial link to the detector unit) |
+| `firmware\unit_c5\` | the program of the optional detector unit on an ESP32-C5 (in progress); built with `scripts\unit_build.cmd` |
 | `firmware\test\` | unit tests, run on a PC without MeshCore and without hardware |
 | `firmware\meshcore\` | the joint with MeshCore: pinned version, patch, PlatformIO environments file |
 | `scripts\` | setup, building, flashing, tests |

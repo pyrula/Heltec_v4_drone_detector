@@ -5,6 +5,15 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [Unreleased]
+
+### Added
+
+- Detector unit on an ESP32-C5 (requirements C-01…C-09), first part: the serial link between the
+  Heltec and the unit – frames with byte stuffing and a checksum, and messages that must arrive in
+  order and once – with PC tests; `firmware/unit_c5` and `scripts\unit_build.cmd`, which build the
+  module's code for the ESP32-C5. Nothing of it is in the Heltec's firmware yet.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added

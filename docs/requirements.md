@@ -30,6 +30,7 @@ A requirement enters the project only when it meets at least one of these condit
 | Drone detection | Remote ID over WiFi and Bluetooth, WiFi networks typical of drones | Done; the range measurement in the field waits for battery power |
 | WiFi attack detection | deauthentication flood, flood of fake networks, karma, impersonating a network | In progress: deauthentication flood, flood of fake networks, karma, known attack tools and impersonating a watched network are done |
 | Battery power | a day of work in the field, protection of the battery | Planned |
+| Detector unit | an optional ESP32-C5 board wired to the Heltec takes the detection over and adds the 5 GHz band | In progress: the serial link (frames, messages that must arrive) is done and tested on a PC |
 
 Hardware: Heltec WiFi LoRa 32 V4 (ESP32-S3 with external PSRAM memory). Base: MeshCore
 `companion-v1.19.0`.
@@ -532,9 +533,35 @@ attack. How to use them: [../tools/README.md](../tools/README.md).
 | G-50 | The test transmitter sends test frames of attacks: disconnections, flood of networks, a network with a watched name, "karma" answers | M | Done | Disconnections, flood of networks, "karma" answers (12 `TEST-KARMA-…` names from one made-up address, to a made-up device), the traces of known tools: an announcement like a Pwnagotchi's (named `TEST-HELTEC`), the running numbers and the "rick roll" list of ESP32 Marauder, reason code and pairs of the ESP8266 Deauther; and for watched networks: its own network announced as WPA2 or open, and a second network under the same name from another address (made-up, or a given one). The frames concern only made-up networks nobody is connected to |
 | G-51 | Test network to watch: an access point from a computer | S | Done | `tools/hotspot.ps1`: the Windows mobile hotspot under a test name; used as the real network whose address the test transmitter copies (G-23). Windows switches it off by itself after 5 minutes without a connected device |
 
+## 6. Detector unit: an optional ESP32-C5 (in progress)
+
+The Heltec listens in the 2.4 GHz band only and shares its processor and its Bluetooth radio
+between MeshCore, the phone and the detection. An ESP32-C5 board (WiFi in 2.4 and 5 GHz, Bluetooth)
+wired to the Heltec by a serial line takes the detection over: the same code of the detector and of
+the guard runs on it, and the Heltec is left with MeshCore, LoRa, the phone and the screen. The
+firmware of the Heltec is always ready for the unit and never needs it.
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| C-01 | Without the unit the firmware of the Heltec works exactly as before | M | In progress | Nothing depends on the unit |
+| C-02 | A unit that is wired in is found by itself, also while running; `status` tells where the detection runs and the version of the unit's program | M | Planned | Another version of the link: the Heltec goes on alone and says so |
+| C-03 | With the unit, the logic of detection (decoding, tracking, recognising attacks, the commands) runs on the unit; the Heltec keeps MeshCore, LoRa, the phone and the screen | M | Planned | |
+| C-03a | With the unit every radio is used: WiFi 2.4 GHz – the Heltec; WiFi 5 GHz – the unit; Bluetooth – the unit always, the Heltec while no phone is connected to it | M | Planned | The Heltec counts the frames of its radio itself and passes on the counts and the Remote ID frames, not the raw traffic |
+| C-04 | Commands, answers and alerts look the same with and without the unit | M | Planned | The same code on both sides |
+| C-05 | What has to last (settings, watched networks, ignore list, detection log) is kept once, on the Heltec, with and without the unit; working data (drones followed, counters, tables of networks) lives in the unit's memory | M | Planned | The unit can be unplugged or replaced |
+| C-06 | When the unit falls silent the Heltec goes on alone within seconds and says so with an alert; when it comes back, the other way round | M | Planned | Drones followed and attacks going on start anew, as after a restart |
+| C-07 | The serial link has frames with a checksum and a version; damaged data cannot hang either side | M | In progress | Done: frames (byte stuffing, CRC-16) and messages that must arrive in order and once (acknowledged, sent again). Tested on a PC with a damaged line, lost acknowledgements, noise, a silent and a restarted peer. To do: the session (finding the unit, versions) |
+| C-08 | The unit listens to WiFi in the 5 GHz band (Remote ID, drones' networks, attacks) and to Bluetooth | M | Planned | A scan and the watched networks cover both bands |
+| C-09 | The Heltec can switch the unit off while detection is off | S | Planned | |
+
+The unit's program is in `firmware/unit_c5`; `scripts\unit_build.cmd` builds it. The ESP32-C5 needs
+a newer PlatformIO than MeshCore is built with: the script keeps one of its own in the project's
+`build` folder (several gigabytes of tool chains at the first run) and leaves the other alone.
+For now the program only proves that the module's code builds for the chip.
+
 ## Out of scope
 
-- reception in bands other than 2.4 GHz (5 GHz, 5.8 GHz FPV, ELRS) – needs additional hardware,
+- reception in bands other than WiFi 2.4 and 5 GHz (5.8 GHz FPV video, ELRS) – needs additional hardware,
 - locating the transmitter and any countermeasures,
 - analysis of WiFi data frames,
 - functions the MeshCore app already has (diagnostics of the MeshCore network, contact list etc.).
