@@ -1,12 +1,15 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "../../src/unit_link/LinkFrame.h"
+#include "../../src/unit_link/LinkSession.h"
 #include "../../src/unit_link/LinkStream.h"
 
 using unitlink::Frame;
@@ -19,7 +22,7 @@ typedef std::vector<uint8_t> Bytes;
 
 Bytes encoded(uint8_t type, uint8_t sequence, const Bytes& payload) {
   uint8_t buffer[unitlink::MAX_ENCODED_FRAME];
-  size_t len = unitlink::encodeFrame(type, sequence, payload.data(), payload.size(), buffer, sizeof(buffer));
+  size_t len = unitlink::encodeFrame(type, sequence, 0x5A, payload.data(), payload.size(), buffer, sizeof(buffer));
   return Bytes(buffer, buffer + len);
 }
 
@@ -141,7 +144,7 @@ TEST(LinkFrame, ComesBackAsItWent) {
   uint8_t sequence = 0;
   for (const Bytes& payload : payloads) {
     Bytes bytes = encoded(0x93, sequence, payload);
-    ASSERT_GE(bytes.size(), 6u);
+    ASSERT_GE(bytes.size(), 7u);
     ASSERT_LE(bytes.size(), unitlink::MAX_ENCODED_FRAME);
     EXPECT_EQ(0, bytes.front());
     EXPECT_EQ(0, bytes.back());
@@ -152,6 +155,7 @@ TEST(LinkFrame, ComesBackAsItWent) {
     ASSERT_EQ(1u, frames.size()) << payload.size();
     EXPECT_EQ(0x93, frames[0].type);
     EXPECT_EQ(sequence, frames[0].sequence);
+    EXPECT_EQ(0x5A, frames[0].session);
     EXPECT_EQ(payload, payloadOf(frames[0]));
     sequence++;
   }
@@ -161,9 +165,9 @@ TEST(LinkFrame, ComesBackAsItWent) {
 TEST(LinkFrame, ContentThatIsTooLongIsRefused) {
   uint8_t buffer[unitlink::MAX_ENCODED_FRAME];
   Bytes payload(unitlink::MAX_PAYLOAD + 1, 1);
-  EXPECT_EQ(0u, unitlink::encodeFrame(0x10, 0, payload.data(), payload.size(), buffer, sizeof(buffer)));
+  EXPECT_EQ(0u, unitlink::encodeFrame(0x10, 0, 0, payload.data(), payload.size(), buffer, sizeof(buffer)));
   uint8_t small[16];
-  EXPECT_EQ(0u, unitlink::encodeFrame(0x10, 0, payload.data(), 4, small, sizeof(small)));
+  EXPECT_EQ(0u, unitlink::encodeFrame(0x10, 0, 0, payload.data(), 4, small, sizeof(small)));
 }
 
 TEST(LinkFrame, NoiseBeforeAFrameCostsNothing) {
@@ -328,7 +332,7 @@ TEST(LinkStream, AFullQueueRefusesAndKeepsWhatItHas) {
     accepted++;
     ASSERT_LT(accepted, 100);
   }
-  EXPECT_EQ(7, accepted);                       // 4096 bytes of queue, 515 per message
+  EXPECT_EQ(7, accepted);                       // 4096 bytes of queue, 515 per message of this size
   EXPECT_TRUE(pair.a.send(MUST_ARRIVE, large.data(), 400));   // a smaller one still fits
   EXPECT_FALSE(pair.a.send(MUST_ARRIVE, large.data(), unitlink::MAX_PAYLOAD + 1));
 
@@ -351,8 +355,8 @@ TEST(LinkStream, ASilentPeerStallsTheStreamAfterThreeSeconds) {
   // a new session on both sides: the queue is emptied and the line works again
   pair.a_to_b.cut = false;
   pair.a_to_b.bytes.clear();
-  pair.a.reset();
-  pair.b.reset();
+  pair.a.reset(2);
+  pair.b.reset(2);
   EXPECT_FALSE(pair.a.stalled());
   EXPECT_EQ(0, pair.a.queued());
   pair.a.send(MUST_ARRIVE, text("again").data(), 5);
@@ -369,11 +373,33 @@ TEST(LinkStream, APeerThatStartedAnewIsNotMisunderstood) {
   pair.run(200);
   ASSERT_EQ(5u, pair.got_b.size());
 
-  pair.a.reset();   // a restarted and numbers anew; b still expects number 5
+  pair.a.reset(0);   // a restarted and numbers anew; b still expects number 5
   pair.a.send(MUST_ARRIVE, text("after my restart").data(), 16);
   pair.run(4000);
   EXPECT_EQ(5u, pair.got_b.size());   // not taken as a repetition, not taken out of order
   EXPECT_TRUE(pair.a.stalled());      // ... which is how the session notices
+}
+
+TEST(LinkStream, FramesOfAnotherSessionAreNotTaken) {
+  Pair pair;
+  pair.a.reset(7);
+  pair.b.reset(8);   // b is in another session than a
+  pair.a.send(MUST_ARRIVE, text("for session 7").data(), 13);
+  pair.run(500);
+  EXPECT_TRUE(pair.got_b.empty());
+  EXPECT_EQ(1, pair.a.queued());   // and not acknowledged either
+
+  // messages sent once pass: with them the two sides agree on a session in the first place
+  pair.a.send(NOW_AND_THEN, text("hello").data(), 5);
+  pair.run(100);
+  ASSERT_EQ(1u, pair.got_b.size());
+  EXPECT_EQ(7, pair.got_b[0].session);
+
+  pair.b.reset(7);
+  pair.run(500);
+  ASSERT_EQ(2u, pair.got_b.size());
+  EXPECT_EQ(text("for session 7"), payloadOf(pair.got_b[1]));
+  EXPECT_EQ(0, pair.a.queued());
 }
 
 TEST(LinkStream, KeepAliveTellsThatThePeerIsThere) {
@@ -429,4 +455,329 @@ TEST(LinkStream, RandomBytesOnTheLineDoNoHarm) {
   for (int round = 0; round < 200; round++) {
     EXPECT_EQ("real " + std::to_string(round), real[(size_t)round]);
   }
+}
+
+/* -------------------------------------- the session -------------------------------------- */
+
+namespace {
+
+using unitlink::HostSession;
+using unitlink::SessionEvent;
+using unitlink::UnitSession;
+
+const uint8_t USER_MUST_ARRIVE = unitlink::RELIABLE_FLAG | 0x21;
+const uint8_t USER_NOW_AND_THEN = 0x31;
+
+// What a side went through, in order: "connected", "lost", "incompatible", or "msg:<text>".
+typedef std::vector<std::string> Story;
+
+// A Heltec and a unit on a serial line; either can be switched off, restarted or unplugged.
+struct Bench {
+  Wire host_to_unit;
+  Wire unit_to_host;
+  End host_end{ host_to_unit, unit_to_host };
+  End unit_end{ unit_to_host, host_to_unit };
+  uint8_t host_queue[4096];
+  uint8_t unit_queue[4096];
+  std::unique_ptr<HostSession> host;
+  std::unique_ptr<UnitSession> unit;
+  Story host_story;
+  Story unit_story;
+  uint32_t now = 5000;
+  uint8_t host_first_session = 1;
+
+  void startHost() {
+    host.reset(new HostSession(host_end, host_queue, sizeof(host_queue), "0.6.0", 154, host_first_session));
+  }
+  void startUnit(const char* version = "0.6.0") {
+    unit.reset(new UnitSession(unit_end, unit_queue, sizeof(unit_queue), version));
+  }
+  void unplug(bool unplugged) {
+    host_to_unit.cut = unplugged;
+    unit_to_host.cut = unplugged;
+    if (unplugged) {
+      host_to_unit.bytes.clear();
+      unit_to_host.bytes.clear();
+    }
+  }
+
+  static void note(Story& story, SessionEvent event, const unitlink::Frame& message) {
+    switch (event) {
+      case unitlink::SESSION_CONNECTED:
+        story.push_back("connected");
+        break;
+      case unitlink::SESSION_LOST:
+        story.push_back("lost");
+        break;
+      case unitlink::SESSION_INCOMPATIBLE:
+        story.push_back("incompatible");
+        break;
+      case unitlink::SESSION_MESSAGE:
+        story.push_back("msg:" + std::string((const char*)message.payload, message.len));
+        break;
+      default:
+        break;
+    }
+  }
+
+  void run(uint32_t millis, uint32_t step = 5) {
+    for (uint32_t passed = 0; passed < millis; passed += step) {
+      now += step;
+      if (host) {
+        for (SessionEvent event = host->poll(now); event != unitlink::SESSION_NOTHING; event = host->poll(now)) {
+          note(host_story, event, host->message());
+        }
+      }
+      if (unit) {
+        for (SessionEvent event = unit->poll(now); event != unitlink::SESSION_NOTHING; event = unit->poll(now)) {
+          note(unit_story, event, unit->message());
+        }
+      }
+    }
+  }
+
+  bool hostSends(const std::string& message, uint8_t type = USER_MUST_ARRIVE) {
+    return host->send(type, (const uint8_t*)message.data(), message.size());
+  }
+  bool unitSends(const std::string& message, uint8_t type = USER_MUST_ARRIVE) {
+    return unit->send(type, (const uint8_t*)message.data(), message.size());
+  }
+};
+
+}  // namespace
+
+TEST(LinkSession, AHostWithoutAUnitGoesOnCallingAndNothingElseHappens) {
+  Bench bench;
+  bench.startHost();
+  bench.run(30000);
+  EXPECT_TRUE(bench.host_story.empty());
+  EXPECT_FALSE(bench.host->connected());
+  EXPECT_FALSE(bench.hostSends("det"));   // nobody to send to
+  // one hello a second, each a short frame: the line is not flooded
+  EXPECT_GT(bench.host_to_unit.bytes.size(), 25u * 10u);
+  EXPECT_LT(bench.host_to_unit.bytes.size(), 35u * 20u);
+}
+
+TEST(LinkSession, AUnitIsFoundWhetherItIsThereFirstOrComesLater) {
+  {
+    Bench bench;   // both start together
+    bench.startHost();
+    bench.startUnit("0.6.0-c5");
+    bench.run(200);
+    EXPECT_EQ(Story({ "connected" }), bench.host_story);
+    EXPECT_EQ(Story({ "connected" }), bench.unit_story);
+    EXPECT_STREQ("0.6.0-c5", bench.host->unitVersion());
+    EXPECT_EQ(unitlink::LINK_VERSION, bench.host->unitLinkVersion());
+    EXPECT_STREQ("0.6.0", bench.unit->hostVersion());
+    EXPECT_EQ(154, bench.unit->maxMessageLen());
+  }
+  {
+    Bench bench;   // the unit is plugged in while the host has been running for a while
+    bench.startHost();
+    bench.run(20000);
+    bench.host_to_unit.bytes.clear();   // (nothing was listening)
+    bench.startUnit();
+    bench.run(1200);                    // found with the next hello
+    EXPECT_EQ(Story({ "connected" }), bench.host_story);
+    EXPECT_EQ(Story({ "connected" }), bench.unit_story);
+  }
+}
+
+TEST(LinkSession, MessagesTravelBothWaysWithinASession) {
+  Bench bench;
+  bench.startHost();
+  bench.startUnit();
+  EXPECT_FALSE(bench.unitSends("too early"));   // no session yet
+  bench.run(200);
+  ASSERT_TRUE(bench.hostSends("guard watch 1"));
+  ASSERT_TRUE(bench.unitSends("Watching \"Home\": WPA2, 2 transmitters"));
+  ASSERT_TRUE(bench.hostSends("position", USER_NOW_AND_THEN));
+  bench.run(200);
+  EXPECT_EQ(Story({ "connected", "msg:Watching \"Home\": WPA2, 2 transmitters" }), bench.host_story);
+  // (a message sent once goes out at once and may overtake one that waits its turn in the
+  // queue: order is kept among the messages that must arrive, not between the two kinds)
+  ASSERT_EQ(3u, bench.unit_story.size());
+  EXPECT_EQ("connected", bench.unit_story[0]);
+  EXPECT_EQ(Story({ "msg:guard watch 1", "msg:position" }),
+            Story({ std::min(bench.unit_story[1], bench.unit_story[2]), std::max(bench.unit_story[1], bench.unit_story[2]) }));
+  // the session's own message types are not the user's to send
+  EXPECT_FALSE(bench.host->send(unitlink::MSG_HELLO, NULL, 0));
+  EXPECT_FALSE(bench.unit->send(unitlink::TYPE_ACK, NULL, 0));
+}
+
+TEST(LinkSession, AnUnpluggedUnitIsNoticedWithinSecondsAndFoundAgain) {
+  Bench bench;
+  bench.startHost();
+  bench.startUnit();
+  bench.run(60000);   // a quiet minute: "still here" keeps the session up
+  ASSERT_EQ(Story({ "connected" }), bench.host_story);
+  ASSERT_EQ(Story({ "connected" }), bench.unit_story);
+
+  bench.unplug(true);
+  bench.run(1900);
+  EXPECT_EQ(1u, bench.host_story.size());   // not yet: three seconds since the last word
+  bench.run(1300);
+  EXPECT_EQ(Story({ "connected", "lost" }), bench.host_story);
+  EXPECT_EQ(Story({ "connected", "lost" }), bench.unit_story);
+  EXPECT_FALSE(bench.hostSends("det"));
+
+  bench.unplug(false);
+  bench.run(1500);
+  EXPECT_EQ(Story({ "connected", "lost", "connected" }), bench.host_story);
+  EXPECT_EQ(Story({ "connected", "lost", "connected" }), bench.unit_story);
+  ASSERT_TRUE(bench.hostSends("det"));
+  bench.run(100);
+  EXPECT_EQ("msg:det", bench.unit_story.back());
+}
+
+TEST(LinkSession, AUnitThatRestartsIsTakenBackInAFreshSession) {
+  Bench bench;
+  bench.startHost();
+  bench.startUnit();
+  bench.run(500);
+  for (int i = 0; i < 3; i++) {
+    bench.unitSends("alert " + std::to_string(i));
+  }
+  bench.run(100);
+  ASSERT_EQ(4u, bench.host_story.size());
+
+  bench.startUnit();   // power glitch on the unit: it knows nothing of the session
+  bench.unit_story.clear();
+  bench.hostSends("guard");   // the host does not know yet and goes on sending
+  bench.run(4500);
+  EXPECT_EQ(Story({ "connected", "msg:alert 0", "msg:alert 1", "msg:alert 2", "lost", "connected" }), bench.host_story);
+  EXPECT_EQ(Story({ "connected" }), bench.unit_story);   // "guard" belonged to the old session: dropped
+
+  // the new session numbers anew on both sides and nothing of the old one turns up in it
+  bench.unitSends("alert after the restart");
+  bench.hostSends("det");
+  bench.run(200);
+  EXPECT_EQ("msg:alert after the restart", bench.host_story.back());
+  EXPECT_EQ(Story({ "connected", "msg:det" }), bench.unit_story);
+}
+
+TEST(LinkSession, AHostThatRestartsEndsTheUnitsSessionAndStartsANewOne) {
+  for (uint8_t first_session : { (uint8_t)1, (uint8_t)40 }) {   // also when it names the same session again
+    Bench bench;
+    bench.startHost();
+    bench.startUnit();
+    bench.run(500);
+    bench.unitSends("queued for the old host");
+    bench.host_first_session = first_session;
+    bench.startHost();   // the Heltec restarted
+    bench.host_story.clear();
+    bench.run(1500);
+    EXPECT_EQ(Story({ "connected" }), bench.host_story) << (int)first_session;
+    EXPECT_EQ(Story({ "connected", "lost", "connected" }), bench.unit_story) << (int)first_session;
+    bench.unitSends("for the new host");
+    bench.run(200);
+    EXPECT_EQ(Story({ "connected", "msg:for the new host" }), bench.host_story) << (int)first_session;
+  }
+}
+
+TEST(LinkSession, AUnitOfAnotherLinkVersionIsToldOnceAndNotUsed) {
+  Bench bench;
+  bench.startHost();
+  bench.startUnit("0.9.0");
+  // A hello of another version of the link, built by hand: the unit answers "not accepted",
+  // as it does to a host it would not understand.
+  uint8_t hello[] = { (uint8_t)(unitlink::LINK_VERSION + 1), 154, 0, '9', '.', '9' };
+  uint8_t frame[unitlink::MAX_ENCODED_FRAME];
+  size_t len = unitlink::encodeFrame(unitlink::MSG_HELLO, 0, 9, hello, sizeof(hello), frame, sizeof(frame));
+  bench.host.reset();   // only the hand-made host speaks
+  for (int i = 0; i < 5; i++) {
+    bench.host_to_unit.put(frame, len);
+    bench.run(1000);
+  }
+  EXPECT_TRUE(bench.unit_story.empty());        // the unit joins no session it would not understand
+  EXPECT_FALSE(bench.unit->connected());
+
+  // its answers reach a real host, which tells it once
+  bench.host_to_unit.bytes.clear();
+  Bytes answers(bench.unit_to_host.bytes.begin(), bench.unit_to_host.bytes.end());
+  bench.unit_to_host.bytes.clear();
+  bench.unit.reset();
+  bench.startHost();
+  bench.run(100);
+  for (uint8_t byte : answers) {
+    bench.unit_to_host.bytes.push_back(byte);
+  }
+  bench.run(5000);
+  EXPECT_EQ(Story({ "incompatible" }), bench.host_story);
+  EXPECT_FALSE(bench.host->connected());
+  EXPECT_STREQ("0.9.0", bench.host->unitVersion());
+  EXPECT_EQ(unitlink::LINK_VERSION, bench.host->unitLinkVersion());   // (this unit's own version of the link)
+}
+
+TEST(LinkSession, ABadLineStillGetsASessionAndKeepsIt) {
+  Bench bench;
+  bench.host_to_unit.flip_one_in = 400;
+  bench.unit_to_host.flip_one_in = 400;
+  bench.startHost();
+  bench.startUnit();
+  bench.run(10000);
+  ASSERT_FALSE(bench.host_story.empty());
+  EXPECT_EQ("connected", bench.host_story[0]);
+  int sent = 0;
+  for (int round = 0; round < 600; round++) {
+    if (bench.unit->connected() && bench.unitSends("alert " + std::to_string(sent))) {
+      sent++;
+    }
+    bench.run(100);
+  }
+  // whatever happened to the session on the way, every alert that was handed over within a
+  // session that lasted arrived once and in order
+  std::vector<int> got;
+  for (const std::string& entry : bench.host_story) {
+    if (entry.rfind("msg:alert ", 0) == 0) {
+      got.push_back(std::stoi(entry.substr(10)));
+    }
+  }
+  ASSERT_GT(got.size(), 500u);
+  for (size_t i = 1; i < got.size(); i++) {
+    EXPECT_GT(got[i], got[i - 1]);
+  }
+  size_t losses = 0;
+  for (const std::string& entry : bench.host_story) {
+    losses += entry == "lost" ? 1 : 0;
+  }
+  EXPECT_LE(losses, 2u);   // a line this bad costs resends, not the session
+}
+
+TEST(LinkSession, AFirstMessageThatArrivesWithTheSessionIsNotLost) {
+  Bench bench;
+  bench.startHost();
+  bench.startUnit();
+  // run the two by hand so that the host's "still here" after the answer is lost and its
+  // first message is what tells the unit that the session is on
+  for (int i = 0; i < 40 && bench.host_story.empty(); i++) {
+    bench.now += 5;
+    if (bench.host->poll(bench.now) == unitlink::SESSION_CONNECTED) {
+      bench.host_story.push_back("connected");
+      break;
+    }
+    while (bench.unit->poll(bench.now) != unitlink::SESSION_NOTHING) {
+    }
+  }
+  ASSERT_EQ(Story({ "connected" }), bench.host_story);
+  bench.host_to_unit.bytes.clear();   // the "still here" that followed the answer
+  ASSERT_TRUE(bench.unit_story.empty());
+  ASSERT_TRUE(bench.hostSends("first command"));
+  bench.run(300);
+  EXPECT_EQ(Story({ "connected", "msg:first command" }), bench.unit_story);
+}
+
+TEST(LinkSession, NoiseOnTheLineStartsNoSession) {
+  Bench bench;
+  bench.startUnit();
+  std::mt19937 rng(4242);
+  for (int i = 0; i < 300000; i++) {
+    bench.host_to_unit.bytes.push_back((uint8_t)rng());
+    if (i % 500 == 0) {
+      bench.run(20);
+    }
+  }
+  bench.run(5000);
+  EXPECT_TRUE(bench.unit_story.empty());
+  EXPECT_FALSE(bench.unit->connected());
 }

@@ -7,12 +7,15 @@ namespace unitlink {
 static const size_t RECORD_HEADER_SIZE = 3;
 
 Stream::Stream(Port& port, uint8_t* queue, size_t queue_size)
-    : _port(port), _queue(queue), _queue_size(queue_size), _queue_used(0), _queued_messages(0), _tx_sequence(0),
+    : _port(port), _session(0), _queue(queue), _queue_size(queue_size), _queue_used(0), _queued_messages(0),
+      _tx_sequence(0),
       _head_sent(false), _head_sent_at(0), _head_resends(0), _stalled(false), _resends(0), _rx_expected(0),
-      _rx_any(false), _keep_alive(false), _ever_sent(false), _last_sent_at(0), _ever_heard(false), _last_heard_at(0) {
+      _rx_any(false), _keep_alive(false), _ever_sent(false), _last_sent_at(0), _ever_heard(false), _last_heard_at(0),
+      _heard_in_session(false) {
 }
 
-void Stream::reset() {
+void Stream::reset(uint8_t session) {
+  _session = session;
   _queue_used = 0;
   _queued_messages = 0;
   _tx_sequence = 0;
@@ -21,7 +24,12 @@ void Stream::reset() {
   _stalled = false;
   _rx_expected = 0;
   _rx_any = false;
+  _heard_in_session = false;
   _decoder.reset();
+}
+
+void Stream::sendAlive(uint32_t now_millis) {
+  transmit(TYPE_ALIVE, 0, NULL, 0, now_millis);
 }
 
 bool Stream::heardSince(uint32_t now_millis, uint32_t within_millis) const {
@@ -29,7 +37,7 @@ bool Stream::heardSince(uint32_t now_millis, uint32_t within_millis) const {
 }
 
 void Stream::transmit(uint8_t type, uint8_t sequence, const uint8_t* payload, size_t len, uint32_t now_millis) {
-  size_t encoded = encodeFrame(type, sequence, payload, len, _encoded, sizeof(_encoded));
+  size_t encoded = encodeFrame(type, sequence, _session, payload, len, _encoded, sizeof(_encoded));
   if (encoded == 0) {
     return;
   }
@@ -110,9 +118,12 @@ bool Stream::poll(uint32_t now_millis) {
     _ever_heard = true;
     _last_heard_at = now_millis;
     const Frame& frame = _decoder.frame();
+    if (frame.session == _session && (frame.type < FIRST_MESSAGE_TYPE || (frame.type & RELIABLE_FLAG) != 0)) {
+      _heard_in_session = true;
+    }
 
     if (frame.type == TYPE_ACK) {
-      if (_queued_messages > 0 && _head_sent && frame.sequence == _tx_sequence) {
+      if (frame.session == _session && _queued_messages > 0 && _head_sent && frame.sequence == _tx_sequence) {
         dropHead();
         pushHead(now_millis);   // the next one right away
       }
@@ -122,7 +133,10 @@ bool Stream::poll(uint32_t now_millis) {
       continue;   // "still here", or something of a later version of the stream
     }
     if ((frame.type & RELIABLE_FLAG) == 0) {
-      return true;
+      return true;   // (whatever its session: the session itself is agreed with such messages)
+    }
+    if (frame.session != _session) {
+      continue;      // of another session: not ours to take or to acknowledge
     }
     if (frame.sequence == _rx_expected) {
       transmit(TYPE_ACK, frame.sequence, NULL, 0, now_millis);

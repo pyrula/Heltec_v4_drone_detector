@@ -13,10 +13,14 @@
 //    the other side takes each exactly once and in the order they were queued;
 //  - those whose next issue replaces a lost one (position and time, what the radio counted
 //    in the last moment, "still here"): sent once, no acknowledgement.
-// Which kind a message is shows in its type (RELIABLE_FLAG).
+// Which kind a message is shows in its type (RELIABLE_FLAG). Order is kept among the
+// messages that must arrive; one that is sent once goes out at once and may overtake them.
 //
 // A side that restarts begins numbering anew and would not be understood: noticing that and
-// starting both ends afresh (reset()) is the business of the session above this class.
+// starting both ends afresh (reset()) is the business of the session above this class
+// (LinkSession.h). Every frame says which session its sender is in; messages that must
+// arrive and their acknowledgements are taken only from the session this side is in, so a
+// late frame of an earlier session is not mistaken for one of the new.
 // No hardware dependencies.
 
 namespace unitlink {
@@ -45,7 +49,8 @@ public:
   Stream(Port& port, uint8_t* queue, size_t queue_size);
 
   // A new session: empties the queue and starts the numbering anew, on both counts.
-  void reset();
+  void reset(uint8_t session);
+  uint8_t session() const { return _session; }
 
   // Sends a message. One that must arrive is queued: false when the queue is full or the
   // content is too long (nothing is queued then). Other messages go out at once.
@@ -57,6 +62,11 @@ public:
   const Frame& received() const { return _decoder.frame(); }
 
   void setKeepAlive(bool on) { _keep_alive = on; }
+  void sendAlive(uint32_t now_millis);   // "still here", right now
+
+  // Since the last reset(): has the other side sent anything that shows it is in this
+  // session too (an acknowledgement, "still here", a message that must arrive)?
+  bool heardInSession() const { return _heard_in_session; }
 
   int queued() const { return _queued_messages; }
   bool stalled() const { return _stalled; }   // the other side stopped acknowledging
@@ -71,6 +81,7 @@ private:
   void dropHead();
 
   Port& _port;
+  uint8_t _session;
   uint8_t* _queue;          // records: type, length (2 bytes), content; the first one is under way
   size_t _queue_size;
   size_t _queue_used;
@@ -91,6 +102,7 @@ private:
   uint32_t _last_sent_at;
   bool _ever_heard;
   uint32_t _last_heard_at;
+  bool _heard_in_session;
 
   FrameDecoder _decoder;
   uint8_t _encoded[MAX_ENCODED_FRAME];

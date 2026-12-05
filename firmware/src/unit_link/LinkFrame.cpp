@@ -76,8 +76,8 @@ static bool unstuffInPlace(uint8_t* data, size_t len, size_t& result_len) {
   return true;
 }
 
-size_t encodeFrame(uint8_t type, uint8_t sequence, const uint8_t* payload, size_t len, uint8_t* dest,
-                   size_t dest_size) {
+size_t encodeFrame(uint8_t type, uint8_t sequence, uint8_t session, const uint8_t* payload, size_t len,
+                   uint8_t* dest, size_t dest_size) {
   if (len > MAX_PAYLOAD || dest_size < MAX_ENCODED_FRAME) {
     return 0;
   }
@@ -88,6 +88,8 @@ size_t encodeFrame(uint8_t type, uint8_t sequence, const uint8_t* payload, size_
   checksum = checksumStep(checksum, type);
   stuffer.put(sequence);
   checksum = checksumStep(checksum, sequence);
+  stuffer.put(session);
+  checksum = checksumStep(checksum, session);
   for (size_t i = 0; i < len; i++) {
     stuffer.put(payload[i]);
     checksum = checksumStep(checksum, payload[i]);
@@ -147,6 +149,7 @@ bool FrameDecoder::finish() {
   }
   _frame.type = raw[0];
   _frame.sequence = raw[1];
+  _frame.session = raw[2];
   _frame.len = (uint16_t)(checked - FRAME_HEADER_SIZE);
   if (_frame.len > 0) {
     memcpy(_frame.payload, &raw[FRAME_HEADER_SIZE], _frame.len);

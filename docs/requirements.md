@@ -30,7 +30,7 @@ A requirement enters the project only when it meets at least one of these condit
 | Drone detection | Remote ID over WiFi and Bluetooth, WiFi networks typical of drones | Done; the range measurement in the field waits for battery power |
 | WiFi attack detection | deauthentication flood, flood of fake networks, karma, impersonating a network | In progress: deauthentication flood, flood of fake networks, karma, known attack tools and impersonating a watched network are done |
 | Battery power | a day of work in the field, protection of the battery | Planned |
-| Detector unit | an optional ESP32-C5 board wired to the Heltec takes the detection over and adds the 5 GHz band | In progress: the serial link (frames, messages that must arrive) is done and tested on a PC |
+| Detector unit | an optional ESP32-C5 board wired to the Heltec takes the detection over and adds the 5 GHz band | In progress: the serial link (frames, messages that must arrive, the session) is done and tested on a PC |
 
 Hardware: Heltec WiFi LoRa 32 V4 (ESP32-S3 with external PSRAM memory). Base: MeshCore
 `companion-v1.19.0`.
@@ -550,7 +550,7 @@ firmware of the Heltec is always ready for the unit and never needs it.
 | C-04 | Commands, answers and alerts look the same with and without the unit | M | Planned | The same code on both sides |
 | C-05 | What has to last (settings, watched networks, ignore list, detection log) is kept once, on the Heltec, with and without the unit; working data (drones followed, counters, tables of networks) lives in the unit's memory | M | Planned | The unit can be unplugged or replaced |
 | C-06 | When the unit falls silent the Heltec goes on alone within seconds and says so with an alert; when it comes back, the other way round | M | Planned | Drones followed and attacks going on start anew, as after a restart |
-| C-07 | The serial link has frames with a checksum and a version; damaged data cannot hang either side | M | In progress | Done: frames (byte stuffing, CRC-16) and messages that must arrive in order and once (acknowledged, sent again). Tested on a PC with a damaged line, lost acknowledgements, noise, a silent and a restarted peer. To do: the session (finding the unit, versions) |
+| C-07 | The serial link has frames with a checksum and a version; damaged data cannot hang either side | M | In progress | Done: frames (byte stuffing, CRC-16) and messages that must arrive in order and once (acknowledged, sent again). The session: the Heltec calls once a second, a unit that hears it joins; both say "still here" every second and three seconds of silence end the session; either side starting anew begins a fresh session, and a late frame of an old one is told apart by its session number; a unit that speaks another version of the link is reported once and not used. Tested on a PC with a damaged line, lost acknowledgements, noise, an unplugged, a silent and a restarted peer on either side |
 | C-08 | The unit listens to WiFi in the 5 GHz band (Remote ID, drones' networks, attacks) and to Bluetooth | M | Planned | A scan and the watched networks cover both bands |
 | C-09 | The Heltec can switch the unit off while detection is off | S | Planned | |
 

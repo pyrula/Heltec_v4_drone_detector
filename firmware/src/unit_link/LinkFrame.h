@@ -5,8 +5,8 @@
 
 // Frames on the serial line between the Heltec and the detector unit (ESP32-C5).
 //
-// A frame is: type, sequence number, content, checksum - stuffed so that it holds no zero
-// byte (COBS), with a zero byte before and after it. Whatever happens on the line (noise,
+// A frame is: type, sequence number, session, content, checksum - stuffed so that it holds
+// no zero byte (COBS), with a zero byte before and after it. Whatever happens on the line (noise,
 // the boot messages of a chip, a frame cut short by a restart), the next zero byte starts
 // anew: a damaged frame takes only itself along. Damage is found by the checksum.
 // No hardware dependencies.
@@ -14,7 +14,7 @@
 namespace unitlink {
 
 const size_t MAX_PAYLOAD = 512;                          // content of one frame, bytes
-const size_t FRAME_HEADER_SIZE = 2;                      // type, sequence number
+const size_t FRAME_HEADER_SIZE = 3;                      // type, sequence number, session
 const size_t FRAME_CHECKSUM_SIZE = 2;
 const size_t MAX_RAW_FRAME = FRAME_HEADER_SIZE + MAX_PAYLOAD + FRAME_CHECKSUM_SIZE;
 // stuffing adds one byte per 254, plus one; then the two zero bytes around the frame
@@ -25,12 +25,13 @@ uint16_t frameChecksum(const uint8_t* data, size_t len);
 
 // Builds the bytes to put on the line. Returns their number, 0 when the content is longer
 // than MAX_PAYLOAD or 'dest' is too small (MAX_ENCODED_FRAME always suffices).
-size_t encodeFrame(uint8_t type, uint8_t sequence, const uint8_t* payload, size_t len, uint8_t* dest,
-                   size_t dest_size);
+size_t encodeFrame(uint8_t type, uint8_t sequence, uint8_t session, const uint8_t* payload, size_t len,
+                   uint8_t* dest, size_t dest_size);
 
 struct Frame {
   uint8_t type;
   uint8_t sequence;
+  uint8_t session;   // which session the sender is in: frames of an earlier one are told apart
   uint16_t len;
   uint8_t payload[MAX_PAYLOAD];
 };
