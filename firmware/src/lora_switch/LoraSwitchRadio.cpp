@@ -7,10 +7,26 @@
 
 // A packet being sent is given this long to leave before the radio is put to sleep anyway.
 #define SLEEP_WAIT_MILLIS 5000
-// Something may still talk to the sleeping radio and so wake it (the app setting the
-// transmit power, for one). It is put to sleep again this often; that costs one command.
-#define KEEP_ASLEEP_MILLIS 30000
+// Should anything wake the sleeping radio behind this class's back, it is noticed and put
+// to sleep again within this time. Looking costs nothing: one read of the radio's BUSY pin.
+#define KEEP_ASLEEP_MILLIS 5000
 
+// The SX1262 holds its BUSY pin high while it sleeps. RadioLib waits for that pin before every
+// command, up to a second, and then gives up: a sleeping radio must not be sent anything, and
+// what has to be told to it (new settings from the app) needs it woken first.
+bool LoraSwitchRadio::radioIsAwake() const {
+#ifdef P_LORA_BUSY
+  return digitalRead(P_LORA_BUSY) == LOW;
+#else
+  return false;   // cannot tell: taken as asleep, and left alone
+#endif
+}
+
+void LoraSwitchRadio::wakeForCommand() {
+  _radio->standby();   // RadioLib wakes the chip with its select line, then sets standby
+}
+
+// For a radio that is awake (in standby).
 void LoraSwitchRadio::sleepRadio() {
   ((CustomSX1262*)_radio)->sleep(true);   // keeps its settings: frequency, spreading factor, power
 #ifdef HELTEC_LORA_V4
@@ -63,7 +79,9 @@ void LoraSwitchRadio::service(uint32_t now_millis) {
       fallAsleep(now_millis);
     }
   } else if (_asleep && now_millis - _slept_at >= KEEP_ASLEEP_MILLIS) {
-    sleepRadio();
+    if (radioIsAwake()) {
+      sleepRadio();
+    }
     _slept_at = now_millis;
   }
 }
@@ -101,19 +119,37 @@ void LoraSwitchRadio::resetAGC() {
   }
 }
 
+// New settings from the app reach a sleeping radio too: it is woken for them, takes them,
+// and sleeps on. They hold when it is switched on again.
 void LoraSwitchRadio::setParams(float freq, float bw, uint8_t sf, uint8_t cr) {
-  CustomSX1262Wrapper::setParams(freq, bw, sf, cr);   // the new settings are taken, also by a sleeping radio
   if (_asleep) {
-    sleepRadio();   // setting them woke it
+    wakeForCommand();
+  }
+  CustomSX1262Wrapper::setParams(freq, bw, sf, cr);
+  if (_asleep) {
+    sleepRadio();
   }
 }
 
 bool LoraSwitchRadio::setRxBoostedGainMode(bool en) {
+  if (_asleep) {
+    wakeForCommand();
+  }
   bool done = CustomSX1262Wrapper::setRxBoostedGainMode(en);
   if (_asleep) {
     sleepRadio();
   }
   return done;
+}
+
+void LoraSwitchRadio::setTxPower(int8_t dbm) {
+  if (_asleep) {
+    wakeForCommand();
+  }
+  CustomSX1262Wrapper::setTxPower(dbm);
+  if (_asleep) {
+    sleepRadio();
+  }
 }
 
 bool LoraSwitchRadio::isReceivingPacket() {

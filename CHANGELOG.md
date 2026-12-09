@@ -14,12 +14,22 @@ All notable changes to this project are listed here. The format follows
   the state. With LoRa off the board takes no part in the mesh, while the phone connection, the
   command channel, `det` and `guard` work as before. A message sent from the app meanwhile is not
   kept for later: the app gets an error at once and the command channel a notice.
-  Not yet tried on the hardware.
+  Measured on a Heltec V4.3 at its USB port, with `det` and `guard` running and GNSS off:
+  119 mA with LoRa on, 103 mA with LoRa off.
+- `tools/lora_switch_usb_test.py` tries the `lora` commands over USB: prompt answers while off,
+  the refused message, the notice, and that nothing was transmitted.
 
 ### Changed
 
 - The patch for MeshCore grew by nine lines: one more call from the companion into the module, and
   five lines in `variants/heltec_v4/target.h` that make the radio object one with a switch.
+
+### Fixed
+
+- The USB test tools no longer wait in vain for an answer that the module's USB port holds back.
+  The port keeps data that ends on a full 64-byte packet until more follows, so an answer of
+  exactly that size seemed lost; the tools now ask for the time, which brings it out. The
+  Bluetooth firmware is not concerned.
 
 ## [0.5.1] - 2026-12-05
 

@@ -37,6 +37,7 @@ public:
   void resetAGC() override;
   void setParams(float freq, float bw, uint8_t sf, uint8_t cr) override;
   bool setRxBoostedGainMode(bool en) override;
+  void setTxPower(int8_t dbm);   // not virtual in MeshCore: this one is found first through 'radio_driver'
   bool isReceivingPacket() override;
   float getCurrentRSSI() override;
   float getLastRSSI() const override;
@@ -45,6 +46,8 @@ public:
 private:
   void fallAsleep(uint32_t now_millis);
   void sleepRadio();
+  void wakeForCommand();
+  bool radioIsAwake() const;
 
   bool _want_off;        // what the user asked for
   bool _asleep;          // the radio really sleeps (it may still have to finish sending)
