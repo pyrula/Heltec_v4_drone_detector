@@ -367,6 +367,55 @@ TEST(CmdChannel, TheAlertsOfAllModulesAreCountedTogether) {
   EXPECT_EQ(7u, channel.alertCount());
 }
 
+namespace {
+
+// A module with a state worth a word in 'status'.
+class StatefulModule : public Module {
+public:
+  explicit StatefulModule(const char* state) : state(state) { }
+  const char* name() const override { return "stateful"; }
+  void help(Reply&) override { }
+  bool handleCommand(const char*, const char*, Reply&) override { return false; }
+  bool describeState(char* text, size_t size) const override {
+    snprintf(text, size, "%s", state);
+    return true;
+  }
+  const char* state;
+};
+
+}  // namespace
+
+TEST(CmdChannel, TheStatesOfTheModulesMakeOneLine) {
+  CaptureSink sink;
+  CommandChannel channel(sink, MAX_LEN);
+  char line[64] = "untouched";
+  channel.describeStates(line, sizeof(line));
+  EXPECT_STREQ("", line) << "no module, nothing to say";
+
+  EchoModule echo;   // says nothing of itself
+  StatefulModule detector("det ON");
+  StatefulModule guard("guard OFF");
+  StatefulModule radio("LoRa ON");
+  channel.addModule(&echo);
+  channel.addModule(&detector);
+  channel.addModule(&guard);
+  channel.addModule(&radio);
+  channel.describeStates(line, sizeof(line));
+  EXPECT_STREQ("det ON, guard OFF, LoRa ON", line);
+}
+
+TEST(CmdChannel, AStateThatDoesNotFitIsLeftOutWhole) {
+  CaptureSink sink;
+  CommandChannel channel(sink, MAX_LEN);
+  StatefulModule detector("det ON");
+  StatefulModule guard("guard OFF");
+  channel.addModule(&detector);
+  channel.addModule(&guard);
+  char line[12];   // room for the first state and half of the second
+  channel.describeStates(line, sizeof(line));
+  EXPECT_STREQ("det ON", line);
+}
+
 TEST(RunSummary, SurvivesBeingStored) {
   uint8_t blob[cmdch::RUN_SUMMARY_BLOB_SIZE];
   cmdch::encodeRunSummary(nightRun(), blob);

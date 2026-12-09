@@ -119,6 +119,26 @@ uint32_t CommandChannel::alertCount() const {
   return total;
 }
 
+void CommandChannel::describeStates(char* text, size_t size) const {
+  if (size == 0) {
+    return;
+  }
+  text[0] = 0;
+  size_t used = 0;
+  for (int i = 0; i < _module_count; i++) {
+    char state[32];
+    if (!_modules[i]->describeState(state, sizeof(state))) {
+      continue;
+    }
+    int written = snprintf(text + used, size - used, "%s%s", used > 0 ? ", " : "", state);
+    if (written < 0 || (size_t)written >= size - used) {
+      text[used] = 0;   // the state that does not fit is left out whole
+      return;
+    }
+    used += (size_t)written;
+  }
+}
+
 bool CommandChannel::submit(const char* text, size_t len) {
   if (_pending_count >= MAX_PENDING_COMMANDS) {
     _dropped = true;

@@ -37,7 +37,7 @@ $pinned = Get-PinnedMeshCore
 $meshcore = Resolve-MeshCorePath $MeshCorePath
 $patch = Join-Path $ModuleMeshCoreDir "hooks.patch"
 $hookedFiles = @("examples/companion_radio/MyMesh.cpp", "examples/companion_radio/MyMesh.h",
-                 "examples/companion_radio/DataStore.cpp")
+                 "examples/companion_radio/DataStore.cpp", "variants/heltec_v4/target.h")
 $variantName = "heltec_v4_detector"
 
 # --- 1. MeshCore, in the pinned version ---------------------------------------------

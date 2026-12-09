@@ -227,6 +227,11 @@ void DetectorModule::resume(bool work) {
   _first_loop_done = false;   // the delay counts from the next loop() pass
 }
 
+bool DetectorModule::describeState(char* text, size_t size) const {
+  snprintf(text, size, "det %s", _running ? "ON" : "OFF");
+  return true;
+}
+
 void DetectorModule::help(cmdch::Reply& reply) {
   reply.line("det - detection state; det on|off");
   reply.line("det list [n] - drones heard now");

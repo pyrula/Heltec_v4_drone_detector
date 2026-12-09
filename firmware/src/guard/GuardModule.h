@@ -265,6 +265,7 @@ public:
   const WatchList& watched() const { return _watched; }
   uint32_t alertsSent() const { return _alerts_sent; }
   uint32_t alertCount() const override { return _alerts_sent; }
+  bool describeState(char* text, size_t size) const override;
   uint32_t framesCounted() const { return _frames_total; }
   uint32_t networksHeard() const { return _networks_total; }
 

@@ -72,6 +72,7 @@ public:
   uint32_t rejectedFrames() const { return _rid_rejected; }
   uint32_t alertsSent() const { return _alerts_sent; }
   uint32_t alertCount() const override { return _alerts_sent; }
+  bool describeState(char* text, size_t size) const override;
   const Tracker& tracker() const { return _tracker; }
 
 private:

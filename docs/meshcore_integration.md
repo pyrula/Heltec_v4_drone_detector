@@ -11,12 +11,12 @@ and nothing from this project is copied into it apart from the two things descri
 | Item | Where in this project | What it does |
 |---|---|---|
 | Pinned MeshCore version | `firmware\meshcore\VERSION` | repository address, release tag (`companion-v1.19.0`) and its commit |
-| Patch | `firmware\meshcore\hooks.patch` | 37 lines in `examples/companion_radio/MyMesh.cpp`, `MyMesh.h` and `DataStore.cpp`: three places where the companion calls the module, and the places where it opens its contacts and channels files |
+| Patch | `firmware\meshcore\hooks.patch` | 49 lines in `examples/companion_radio/MyMesh.cpp`, `MyMesh.h`, `DataStore.cpp` and `variants/heltec_v4/target.h`: four places where the companion calls the module, the places where it opens its contacts and channels files, and the type of the radio object |
 | PlatformIO environments | `firmware\meshcore\variants\heltec_v4_detector\platformio.ini` | build definitions; it goes into `variants\` in MeshCore, because MeshCore reads every `variants\*\platformio.ini` by itself |
 | Module code | `firmware\src\` | **stays where it is**; the environments file points at it with a relative path (`module_dir`) |
 
-The whole patch is wrapped in `#ifdef WITH_CMD_CHANNEL`, so the other MeshCore firmwares (repeater,
-plain companion) build from the same tree unchanged.
+The whole patch is wrapped in `#ifdef WITH_CMD_CHANNEL` (in `target.h`: `#ifdef WITH_LORA_SWITCH`),
+so the other MeshCore firmwares (repeater, plain companion) build from the same tree unchanged.
 
 Build environments:
 
@@ -106,8 +106,8 @@ module_dir = ../firmware/src
 
 ## 4. What the patch changes
 
-Three calls and one constant in `MyMesh.cpp`, declarations in `MyMesh.h`, and the file names in
-`DataStore.cpp`.
+Four calls and one constant in `MyMesh.cpp`, declarations in `MyMesh.h`, the file names in
+`DataStore.cpp`, and the class of the radio object in `variants/heltec_v4/target.h`.
 Should the patch not fit a new version of MeshCore, they can be applied by hand:
 
 | Place in `MyMesh.cpp` | Added | What for |
@@ -115,6 +115,7 @@ Should the patch not fit a new version of MeshCore, they can be applied by hand:
 | `MyMesh::begin()`, after `_store->loadChannels(this);` | `setupCmdChannel();` | creating or finding the `NodeCmd` channel, starting the modules |
 | `MyMesh::handleCmdFrame()`, sending text to a channel, the branch after the `txt_type` check | `else if (interceptCmdChannelMsg(channel_idx, text, len - i)) { writeOKFrame(); }` | text typed on the command channel is carried out locally and is **not transmitted** by the radio |
 | `MyMesh::loop()`, after the CLI handling | `loopCmdChannel();` | the modules' work in the main loop |
+| `MyMesh::handleCmdFrame()`, first line | `if (refuseWhileLoraOff(len)) return;` | with LoRa switched off (`lora off`) a request from the app that would transmit is answered with an error at once |
 | top of the file, after `#include "MyMesh.h"` | `extern const size_t MYMESH_SIZE_AS_BUILT = sizeof(MyMesh);` | lets the module notice that it was compiled for another variant (`firmware\src\cmd_channel\BuildCheck.h`) |
 
 `MyMesh.h` gains the declarations of these functions and of `deliverCmdChannelText()` and
@@ -137,6 +138,25 @@ two copies that are written in turn, so that a restart in the middle of a save l
 The files keep MeshCore's format, and the first copy keeps MeshCore's file name, so firmware
 without the module reads it as before (it may be one save behind). Which copy is current is noted
 in the chip's settings area (NVS).
+
+In `variants/heltec_v4/target.h`, after the include of `CustomSX1262Wrapper.h`, five lines make
+the radio object (`radio_driver`) an object of the module's class `LoraSwitchRadio`
+(`firmware\src\lora_switch\LoraSwitchRadio.h`), a subclass of MeshCore's own wrapper for the
+SX1262:
+
+```cpp
+#ifdef WITH_LORA_SWITCH
+  #include "LoraSwitchRadio.h"   // the same wrapper with a switch: 'lora off' puts the radio to sleep
+  #undef WRAPPER_CLASS
+  #define WRAPPER_CLASS LoraSwitchRadio
+#endif
+```
+
+While LoRa is on, the subclass passes every call on unchanged. While it is off, the radio sleeps
+and the subclass answers MeshCore itself: nothing received, nothing sent, and no sign of a stuck
+radio that MeshCore would try to repair. This is the only part of the module tied to one board;
+another board needs the same five lines in its own `target.h` and its own way of switching the
+amplifiers off.
 
 ## 5. Flashing the Heltec
 
@@ -213,7 +233,7 @@ Further checks: `tools\analysis\strict_warnings.sh` (strict compiler warnings),
 3. If the patch does not fit: apply the changes by hand (chapter 4) and save a new patch:
 
    ```
-   git -C meshcore diff -- examples/companion_radio/DataStore.cpp examples/companion_radio/MyMesh.cpp examples/companion_radio/MyMesh.h > firmware/meshcore/hooks.patch
+   git -C meshcore diff -- examples/companion_radio/DataStore.cpp examples/companion_radio/MyMesh.cpp examples/companion_radio/MyMesh.h variants/heltec_v4/target.h > firmware/meshcore/hooks.patch
    ```
 
    (the file must have Unix line ends; in PowerShell use `cmd /c "git ... > ..."` instead of `>`).

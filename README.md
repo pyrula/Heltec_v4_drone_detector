@@ -77,7 +77,7 @@ start).
 | Command | What it does |
 |---|---|
 | `help` | list of commands |
-| `ping`, `status` | check of the channel; versions of the module and of MeshCore, the last restart and the run before it, battery, radio, counters, saves, memory |
+| `ping`, `status` | check of the channel; versions of the module and of MeshCore, what is switched on (LoRa, `det`, `guard`), the last restart and the run before it, battery, radio, counters, saves, memory |
 | `testalert [s]` | a trial alert after the given time |
 | `det`, `det on\|off` | state of drone detection; switching it on and off |
 | `det list [n]`, `det log [all\|clear]` | drones heard now; earlier detections |
@@ -90,9 +90,37 @@ start).
 | `guard scan` | the WiFi networks heard now (the list comes after 10 s) |
 | `guard watch [n]`, `guard unwatch <n>` | watch network `n` of the last scan for somebody pretending to be it; the watched networks; stop watching one |
 | `guard learn <n>` | take watched network `n` in anew (after adding a repeater or replacing the router) |
+| `lora`, `lora on\|off` | state of the LoRa radio; switching it off to save battery (no mesh traffic meanwhile) and on again |
+| `lora autostart on\|off` | LoRa on after a restart (on by default) |
 
 The full description of how it works, the requirements and the known limitations:
 [docs/requirements.md](docs/requirements.md).
+
+## Current drawn
+
+Measured on a Heltec V4.3 with a GNSS module, at the USB port (5.06 V), phone disconnected,
+averages over a few minutes:
+
+| State | Current |
+|---|---|
+| MeshCore companion alone (`det off`, `guard off`) | 109 mA |
+| `det on` | 148 mA |
+| `det on`, `guard on` | 149 mA |
+| the same, GNSS switched off | 123 mA |
+| the same, `lora off` | 108 mA |
+
+What saves the most:
+
+- **GNSS off: 24 mA.** It is switched off in the MeshCore app (the module's settings), not by a
+  command of this module. The detector then shows a drone's position without the distance and
+  direction to it, unless the position of the module was entered by hand.
+- **`lora off`: 15 mA.** For the time when only the detector is needed: the board then takes no
+  part in the mesh, and a message sent from the app is refused at once, with a notice on the
+  command channel. `lora on` brings the radio back without a restart.
+
+Short peaks on top of these: about 570 mA for the half second of a LoRa transmission at 22 dBm,
+5 mA more while the screen is lit, and brief rises while the board advertises itself over
+Bluetooth (they stop when the phone connects, which lowers the average by about 4 mA).
 
 ## State
 

@@ -678,6 +678,11 @@ void GuardModule::resume(bool work) {
   _first_loop_done = false;   // the delay counts from the next loop() pass
 }
 
+bool GuardModule::describeState(char* text, size_t size) const {
+  snprintf(text, size, "guard %s", _running ? "ON" : "OFF");
+  return true;
+}
+
 void GuardModule::help(cmdch::Reply& reply) {
   reply.line("guard - WiFi attack watch; guard on|off");
   reply.line("guard list - attacks going on now, attack tools nearby");
