@@ -14,8 +14,10 @@ All notable changes to this project are listed here. The format follows
   the state. With LoRa off the board takes no part in the mesh, while the phone connection, the
   command channel, `det` and `guard` work as before. A message sent from the app meanwhile is not
   kept for later: the app gets an error at once and the command channel a notice.
-  Measured on a Heltec V4.3 at its USB port, with `det` and `guard` running and GNSS off:
-  119 mA with LoRa on, 103 mA with LoRa off.
+  Measured on a Heltec V4.3 at its USB port, with `det` and `guard` running, GNSS off and the
+  phone disconnected: 123 mA with LoRa on, 108 mA with LoRa off.
+- [README.md](README.md#current-drawn) and [docs/requirements.md](docs/requirements.md) give the
+  current drawn by the board in its modes of work, measured, and what saves the most.
 - `tools/lora_switch_usb_test.py` tries the `lora` commands over USB: prompt answers while off,
   the refused message, the notice, and that nothing was transmitted.
 

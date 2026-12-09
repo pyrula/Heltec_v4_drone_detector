@@ -29,7 +29,7 @@ A requirement enters the project only when it meets at least one of these condit
 | Stored data | contacts and channels survive a restart in the middle of a save | Done |
 | Drone detection | Remote ID over WiFi and Bluetooth, WiFi networks typical of drones | Done; the range measurement in the field waits for battery power |
 | WiFi attack detection | deauthentication flood, flood of fake networks, karma, impersonating a network | In progress: deauthentication flood, flood of fake networks, karma, known attack tools and impersonating a watched network are done |
-| Battery power | a day of work in the field, protection of the battery | Planned |
+| Battery power | a day of work in the field, protection of the battery | Planned; the current is measured, and LoRa can be switched off to save it |
 
 Hardware: Heltec WiFi LoRa 32 V4 (ESP32-S3 with external PSRAM memory). Base: MeshCore
 `companion-v1.19.0`.
@@ -496,13 +496,13 @@ name: one or two of them cause nothing.
 
 The device is meant to be portable: the battery is the basis and a solar panel only an addition.
 The board has a battery connector and a charger of about 0.5 A, but no protection of the cell and
-no cut-off at low voltage. The current drawn by the firmware has not been measured yet; the
-estimate from the data sheet is about 130 mA with detection on.
+no cut-off at low voltage. The current drawn was measured (below): about 150 mA with detection
+on, of which the GNSS module takes 24 mA and the LoRa radio in reception 15 mA.
 
 | ID | Requirement | Prio | Status |
 |---|---|---|---|
 | Z-01 | At least 24 h of continuous work with detection on from one charge, also at −10 °C and after two years of battery use | M | Planned |
-| Z-02 | The current drawn is measured in the modes: detection on, off, with and without GNSS, with and without the screen; the battery capacity follows from the result | M | Planned |
+| Z-02 | The current drawn is measured in the modes: detection on, off, with and without GNSS, with and without the screen; the battery capacity follows from the result | M | Done for the board itself (table below); the battery capacity waits for the measurement of the 5 GHz unit |
 | Z-03 | The battery has its own protection: short circuit, overcurrent, over-discharge and overcharge | M | Planned |
 | Z-04 | Running flat does not end in a loop of restarts or in lost data: below a voltage threshold the module shuts down properly and does not come up until the voltage is back above a higher threshold | M | Planned |
 | Z-05 | Before shutting down the module saves the log and sends an alert about the low battery; it warns earlier at two levels | M | Planned |
@@ -516,6 +516,61 @@ estimate from the data sheet is about 130 mA with detection on.
 
 Z-12 is already met for the drone detection data (checked by disconnecting the power) and for the
 contacts and channels (D-01, checked with resets over USB).
+
+### Current drawn
+
+Measured with a USB meter between the power supply and the board's USB port (5.06 V, about 100
+samples a second, averages over 3 minutes or more), Heltec V4.3 with a GNSS module, Bluetooth
+firmware, LoRa power set to 22 dBm. The figures include the losses of the board's own voltage
+converter; from a battery the current is different, the power about the same.
+
+| State | Current |
+|---|---|
+| MeshCore companion alone, phone disconnected | 109 mA |
+| the same, phone connected | 105 mA |
+| `det on` | 148 mA |
+| `det on`, `guard on` | 149 mA |
+| `det on`, `guard on`, phone connected | 146 mA |
+| companion alone, GNSS off | 85 mA |
+| `det on`, `guard on`, GNSS off | 123 mA |
+| `det on`, `guard on`, GNSS off, LoRa off | 108 mA |
+
+| Part | Current |
+|---|---|
+| Detection (WiFi and Bluetooth listening all the time) | 39 mA |
+| Guard on top of detection | 1 mA |
+| GNSS module | 24 mA |
+| LoRa radio and its amplifiers in reception | 15 mA |
+| Screen lit (about 15 s after a key press or a message) | 5 mA |
+| LoRa transmission at 22 dBm | 565–570 mA for the 0.5 s of a message, 0.06 mAh each |
+
+With the phone disconnected the board advertises itself over Bluetooth, which shows as brief
+rises to 140–200 mA; they stop when the phone connects.
+
+GNSS is switched off in the MeshCore app, in the module's settings; this module adds no command
+for it.
+
+### LoRa switched off
+
+The detector is first of all there to detect. When the communicator is not needed, the LoRa radio
+can be put to sleep, which lengthens the time of work on a battery.
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| L-01 | `lora off` puts the LoRa radio and its amplifiers to sleep; the phone connection, the command channel, `det` and `guard` work as before | M | Done | |
+| L-02 | `lora on` brings reception and transmission back without a restart of the board | M | Done | Tried with a second node: a message each way after `lora on`, also after a start with LoRa off; the transmission draws the same current as before |
+| L-03 | `lora` shows the state: on or off, since when, autostart, how many messages and requests were refused | M | Done | |
+| L-04 | `lora autostart on\|off` decides what holds after a restart; LoRa starts by default | M | Done | |
+| L-05 | A message sent from the app while LoRa is off is not kept for later: the app gets an error at once, and a notice comes on the command channel | M | Done | The app shows that the message could not be sent. The notice `LoRa is OFF: message NOT sent. 'lora on' switches LoRa on` comes on the command channel, not on the channel the message was meant for; at most one every 10 s, several refusals in one |
+| L-06 | Packets that MeshCore sends by itself (advertisements, acknowledgements) are dropped while LoRa is off, without messages and without errors | M | Done | `lora` shows their number |
+| L-07 | `status` shows that LoRa is off in place of the radio figures; after a start with LoRa off one alert reminds of it | S | Done | |
+| L-08 | At least 12 mA less than with LoRa on, measured | M | Done | 15 mA: 122.8 mA with LoRa on, 107.8 mA with LoRa off (Bluetooth firmware, `det` and `guard` on, GNSS off, phone disconnected, 3 minutes each) |
+| L-09 | No changes in MeshCore's core files; the project's patch grows by a few lines in the files it already changes or in the board's variant file | M | Done | nine lines; the radio object of the Heltec V4 variant becomes a subclass with a switch |
+
+Limits: while LoRa is off nothing is received, so messages sent to the module meanwhile are lost
+to it (the mesh does not store them). A packet that is on its way out when `lora off` arrives is
+let out first (up to 5 s). New radio settings from the app reach the sleeping radio and hold when
+it is switched on.
 
 ## 5. Test tools
 
