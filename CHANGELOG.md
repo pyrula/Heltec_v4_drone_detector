@@ -5,6 +5,22 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [Unreleased]
+
+### Added
+
+- `lora off` switches the LoRa radio off to save battery; `lora on` switches it on again without a
+  restart; `lora autostart on|off` decides what holds after a restart (on by default); `lora` shows
+  the state. With LoRa off the board takes no part in the mesh, while the phone connection, the
+  command channel, `det` and `guard` work as before. A message sent from the app meanwhile is not
+  kept for later: the app gets an error at once and the command channel a notice.
+  Not yet tried on the hardware.
+
+### Changed
+
+- The patch for MeshCore grew by nine lines: one more call from the companion into the module, and
+  five lines in `variants/heltec_v4/target.h` that make the radio object one with a switch.
+
 ## [0.5.1] - 2026-12-05
 
 ### Changed

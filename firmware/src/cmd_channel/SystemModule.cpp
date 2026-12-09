@@ -233,8 +233,15 @@ void SystemModule::status(cmdch::Reply& reply) {
     cmdch::describePreviousRun(_previous, previous, sizeof(previous));
     reply.line(previous);
   }
-  reply.printf("noise %d dBm, last rx %d dBm / snr %.1f", (int)radio_driver.getNoiseFloor(),
-               (int)radio_driver.getLastRSSI(), radio_driver.getLastSNR());
+#ifdef WITH_LORA_SWITCH
+  if (radio_driver.isOff()) {
+    reply.line("LoRa OFF: no mesh traffic ('lora on' switches it on)");
+  } else
+#endif
+  {
+    reply.printf("noise %d dBm, last rx %d dBm / snr %.1f", (int)radio_driver.getNoiseFloor(),
+                 (int)radio_driver.getLastRSSI(), radio_driver.getLastSNR());
+  }
   reply.printf("rx %u (err %u), tx %u, tx air %u s", (unsigned)radio_driver.getPacketsRecv(),
                (unsigned)radio_driver.getPacketsRecvErrors(), (unsigned)radio_driver.getPacketsSent(),
                (unsigned)(the_mesh.getTotalAirTime() / 1000));
