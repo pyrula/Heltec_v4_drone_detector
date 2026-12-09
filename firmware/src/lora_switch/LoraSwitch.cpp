@@ -92,6 +92,12 @@ void LoraModule::switchOff() {
   _radio.switchOff();
   _off = true;
   _off_since = _now;
+  _start_notice_due = false;   // the user has just been told the state, or is about to be
+}
+
+bool LoraModule::describeState(char* text, size_t size) const {
+  snprintf(text, size, "LoRa %s", _off ? "OFF" : "ON");
+  return true;
 }
 
 void LoraModule::switchOn() {
@@ -218,8 +224,8 @@ void LoraModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     if (_off_at_start) {
       // Only now: the firmware has set the radio up for good, and setting it up wakes it.
       switchOff();
-      _start_notice_due = true;
     }
+    _start_notice_due = true;   // said in both states, like the start of 'det' and 'guard'
   }
 
   _radio.service(now_millis);
@@ -228,6 +234,8 @@ void LoraModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     _start_notice_due = false;
     if (_off) {
       channel.alert("LoRa is OFF (lora autostart off): no mesh traffic. 'lora on' switches it on");
+    } else {
+      channel.alert("LoRa started after reboot");
     }
   }
 

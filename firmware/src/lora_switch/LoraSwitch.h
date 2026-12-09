@@ -21,7 +21,7 @@
 
 namespace lora {
 
-// A stored "off" is announced after the rest of the firmware has started.
+// The state after a restart is announced once the rest of the firmware has started.
 const uint32_t START_NOTICE_DELAY_MILLIS = 10000;
 // At most one notice about refused messages in this time; the ones in between are counted
 // and told in the next notice.
@@ -68,6 +68,7 @@ public:
   void help(cmdch::Reply& reply) override;
   bool handleCommand(const char* command, const char* args, cmdch::Reply& reply) override;
   void loop(cmdch::CommandChannel& channel, uint32_t now_millis) override;
+  bool describeState(char* text, size_t size) const override;
 
   bool isOff() const { return _off; }
   bool autostart() const { return _autostart; }

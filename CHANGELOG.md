@@ -20,6 +20,9 @@ All notable changes to this project are listed here. The format follows
   phone disconnected: 123 mA with LoRa on, 108 mA with LoRa off.
 - [README.md](README.md#current-drawn) and [docs/requirements.md](docs/requirements.md) give the
   current drawn by the board in its modes of work, measured, and what saves the most.
+- `status` shows what is switched on at the moment, in one line: `LoRa ON, det ON, guard ON`.
+- After a restart the module tells the state of LoRa (`LoRa started after reboot`, or that it is
+  off), next to the messages about `det` and `guard`.
 - `tools/lora_switch_usb_test.py` tries the `lora` commands over USB: prompt answers while off,
   the refused message, the notice, and that nothing was transmitted.
 

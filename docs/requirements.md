@@ -52,6 +52,7 @@ needs no changes.
 | K-09 | `status` shows the version of the module next to the version of MeshCore | Done |
 | K-10 | The module notices when its files were compiled for another firmware variant (Bluetooth or USB) than the one they are in, and stays switched off instead of reading MeshCore's data at wrong places | Done; the check itself was not tried on the hardware |
 | K-11 | `status` shows how the run before the last restart went: how long it lasted, the least free memory and stack, the number of alerts. A restart resets the counters, so without this a night of work that ended in a restart leaves nothing to look at | Done |
+| K-12 | `status` shows what is switched on at the moment, in one line: `LoRa ON, det ON, guard ON` | Done |
 
 ### Stored data
 
@@ -563,7 +564,7 @@ can be put to sleep, which lengthens the time of work on a battery.
 | L-04 | `lora autostart on\|off` decides what holds after a restart; LoRa starts by default | M | Done | |
 | L-05 | A message sent from the app while LoRa is off is not kept for later: the app gets an error at once, and a notice comes on the command channel | M | Done | The app shows that the message could not be sent. The notice `LoRa is OFF: message NOT sent. 'lora on' switches LoRa on` comes on the command channel, not on the channel the message was meant for; at most one every 10 s, several refusals in one |
 | L-06 | Packets that MeshCore sends by itself (advertisements, acknowledgements) are dropped while LoRa is off, without messages and without errors | M | Done | `lora` shows their number |
-| L-07 | `status` shows that LoRa is off in place of the radio figures; after a start with LoRa off one alert reminds of it | S | Done | |
+| L-07 | `status` shows that LoRa is off in place of the radio figures; after a restart one message tells the state of LoRa, as `det` and `guard` tell theirs | S | Done | `LoRa started after reboot`, or `LoRa is OFF (lora autostart off): no mesh traffic. 'lora on' switches it on` |
 | L-08 | At least 12 mA less than with LoRa on, measured | M | Done | 15 mA: 122.8 mA with LoRa on, 107.8 mA with LoRa off (Bluetooth firmware, `det` and `guard` on, GNSS off, phone disconnected, 3 minutes each) |
 | L-09 | No changes in MeshCore's core files; the project's patch grows by a few lines in the files it already changes or in the board's variant file | M | Done | nine lines; the radio object of the Heltec V4 variant becomes a subclass with a switch |
 

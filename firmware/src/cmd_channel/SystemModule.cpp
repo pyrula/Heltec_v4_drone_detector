@@ -149,6 +149,7 @@ bool SystemModule::handleCommand(const char* command, const char* args, cmdch::R
 }
 
 void SystemModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
+  _channel = &channel;
   // unsigned subtraction stays correct when millis() wraps around
   if (_test_alert_armed && now_millis - _test_alert_start >= _test_alert_delay_secs * 1000UL) {
     _test_alert_armed = false;
@@ -222,6 +223,13 @@ void SystemModule::status(cmdch::Reply& reply) {
     // (this file alone was compiled for another variant: what it would read from MeshCore is not there)
     reply.line("BUILD ERROR: status was built for another firmware variant; build again with scripts/build.cmd");
     return;
+  }
+  if (_channel) {
+    char states[96];   // "LoRa ON, det ON, guard ON": what is switched on at the moment
+    _channel->describeStates(states, sizeof(states));
+    if (states[0]) {
+      reply.line(states);
+    }
   }
   reply.printf("up %ud %02u:%02u, bat %.2f V", (unsigned)days, (unsigned)hours, (unsigned)minutes,
                board.getBattMilliVolts() / 1000.0f);

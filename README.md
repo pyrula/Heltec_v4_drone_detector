@@ -76,7 +76,7 @@ start).
 | Command | What it does |
 |---|---|
 | `help` | list of commands |
-| `ping`, `status` | check of the channel; versions of the module and of MeshCore, the last restart and the run before it, battery, radio, counters, saves, memory |
+| `ping`, `status` | check of the channel; versions of the module and of MeshCore, what is switched on (LoRa, `det`, `guard`), the last restart and the run before it, battery, radio, counters, saves, memory |
 | `testalert [s]` | a trial alert after the given time |
 | `det`, `det on\|off` | state of drone detection; switching it on and off |
 | `det list [n]`, `det log [all\|clear]` | drones heard now; earlier detections |

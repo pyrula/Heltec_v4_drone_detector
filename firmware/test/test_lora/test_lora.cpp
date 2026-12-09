@@ -192,6 +192,42 @@ TEST_F(LoraFixture, StoredOffIsAppliedInTheFirstLoopAndAnnouncedLater) {
   EXPECT_EQ(sink.messages.size(), 1u) << "said once";
 }
 
+TEST_F(LoraFixture, AStartWithLoraOnIsAnnouncedToo) {
+  module.begin();
+  channel.addModule(&module);
+  channel.loop(now);
+  EXPECT_FALSE(module.isOff());
+  pass(lora::START_NOTICE_DELAY_MILLIS - 1);
+  EXPECT_TRUE(sink.messages.empty());
+  pass(1);
+  ASSERT_EQ(sink.messages.size(), 1u);
+  EXPECT_TRUE(sink.messages[0].is_alert);
+  EXPECT_EQ(sink.messages[0].text, "LoRa started after reboot");
+
+  pass(60000);
+  EXPECT_EQ(sink.messages.size(), 1u) << "said once";
+}
+
+TEST_F(LoraFixture, NoStartNoticeWhenSwitchedOffByCommandBeforeItIsDue) {
+  module.begin();
+  channel.addModule(&module);
+  channel.loop(now);
+  command("lora off");
+  sink.messages.clear();
+  pass(lora::START_NOTICE_DELAY_MILLIS + 1000);
+  EXPECT_TRUE(sink.messages.empty()) << "the answer to the command has told the state";
+}
+
+TEST_F(LoraFixture, TheStateForStatusFollowsTheSwitch) {
+  start();
+  char state[16];
+  ASSERT_TRUE(module.describeState(state, sizeof(state)));
+  EXPECT_STREQ(state, "LoRa ON");
+  command("lora off");
+  ASSERT_TRUE(module.describeState(state, sizeof(state)));
+  EXPECT_STREQ(state, "LoRa OFF");
+}
+
 TEST_F(LoraFixture, NoStartNoticeWhenSwitchedOnBeforeItIsDue) {
   settings.has_value = true;
   settings.value = false;
