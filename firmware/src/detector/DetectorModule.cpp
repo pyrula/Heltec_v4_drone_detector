@@ -186,6 +186,11 @@ void DetectorModule::begin() {
   _autostart_pending = _settings.autostart;
 }
 
+bool DetectorModule::describeState(char* text, size_t size) const {
+  snprintf(text, size, "det %s", _running ? "ON" : "OFF");
+  return true;
+}
+
 void DetectorModule::help(cmdch::Reply& reply) {
   reply.line("det - detection state; det on|off");
   reply.line("det list [n] - drones heard now");

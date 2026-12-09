@@ -647,6 +647,11 @@ void GuardModule::begin() {
   _autostart_pending = _settings.autostart;
 }
 
+bool GuardModule::describeState(char* text, size_t size) const {
+  snprintf(text, size, "guard %s", _running ? "ON" : "OFF");
+  return true;
+}
+
 void GuardModule::help(cmdch::Reply& reply) {
   reply.line("guard - WiFi attack watch; guard on|off");
   reply.line("guard list - attacks going on now, attack tools nearby");

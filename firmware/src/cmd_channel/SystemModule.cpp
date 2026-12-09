@@ -149,6 +149,7 @@ bool SystemModule::handleCommand(const char* command, const char* args, cmdch::R
 }
 
 void SystemModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
+  _channel = &channel;
   // unsigned subtraction stays correct when millis() wraps around
   if (_test_alert_armed && now_millis - _test_alert_start >= _test_alert_delay_secs * 1000UL) {
     _test_alert_armed = false;
@@ -223,6 +224,13 @@ void SystemModule::status(cmdch::Reply& reply) {
     reply.line("BUILD ERROR: status was built for another firmware variant; build again with scripts/build.cmd");
     return;
   }
+  if (_channel) {
+    char states[96];   // "LoRa ON, det ON, guard ON": what is switched on at the moment
+    _channel->describeStates(states, sizeof(states));
+    if (states[0]) {
+      reply.line(states);
+    }
+  }
   reply.printf("up %ud %02u:%02u, bat %.2f V", (unsigned)days, (unsigned)hours, (unsigned)minutes,
                board.getBattMilliVolts() / 1000.0f);
   bool unusual;
@@ -233,8 +241,15 @@ void SystemModule::status(cmdch::Reply& reply) {
     cmdch::describePreviousRun(_previous, previous, sizeof(previous));
     reply.line(previous);
   }
-  reply.printf("noise %d dBm, last rx %d dBm / snr %.1f", (int)radio_driver.getNoiseFloor(),
-               (int)radio_driver.getLastRSSI(), radio_driver.getLastSNR());
+#ifdef WITH_LORA_SWITCH
+  if (radio_driver.isOff()) {
+    reply.line("LoRa OFF: no mesh traffic ('lora on' switches it on)");
+  } else
+#endif
+  {
+    reply.printf("noise %d dBm, last rx %d dBm / snr %.1f", (int)radio_driver.getNoiseFloor(),
+                 (int)radio_driver.getLastRSSI(), radio_driver.getLastSNR());
+  }
   reply.printf("rx %u (err %u), tx %u, tx air %u s", (unsigned)radio_driver.getPacketsRecv(),
                (unsigned)radio_driver.getPacketsRecvErrors(), (unsigned)radio_driver.getPacketsSent(),
                (unsigned)(the_mesh.getTotalAirTime() / 1000));

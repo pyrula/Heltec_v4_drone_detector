@@ -20,7 +20,7 @@ class SystemModule : public cmdch::Module {
 public:
   SystemModule()
       : _test_alert_armed(false), _test_alert_start(0), _test_alert_delay_secs(0), _restart_reported(false),
-        _previous_looked_up(false), _previous_known(false) { }
+        _previous_looked_up(false), _previous_known(false), _channel(NULL) { }
 
   const char* name() const override { return "system"; }
   void help(cmdch::Reply& reply) override;
@@ -42,4 +42,5 @@ private:
   bool _previous_looked_up;
   bool _previous_known;
   cmdch::RunSummary _previous;   // the run before this one, as it last noted itself
+  cmdch::CommandChannel* _channel;   // known from the first loop(); 'status' asks it for the modules' states
 };

@@ -17,6 +17,7 @@ import serial
 
 CMD_APP_START = 1
 CMD_SEND_CHANNEL_TXT_MSG = 3
+CMD_GET_DEVICE_TIME = 5
 CMD_SET_DEVICE_TIME = 6
 CMD_SYNC_NEXT_MESSAGE = 10
 CMD_REBOOT = 19
@@ -26,6 +27,7 @@ CMD_GET_CHANNEL = 31
 RESP_OK = 0
 RESP_ERR = 1
 RESP_SELF_INFO = 5
+RESP_CURR_TIME = 9
 RESP_NO_MORE_MESSAGES = 10
 RESP_DEVICE_INFO = 13
 RESP_CHANNEL_MSG_RECV = 8      # older layout, used until the app has introduced itself
@@ -38,6 +40,16 @@ MESSAGE_RESPONSES = {7, RESP_CHANNEL_MSG_RECV, RESP_NO_MORE_MESSAGES, 16, RESP_C
 
 APP_PROTOCOL_VERSION = 3
 CHANNEL_NAME = "NodeCmd"
+
+# The module's USB port holds back data that ends on a full 64-byte packet until it sends
+# something more (the firmware writes a frame's 3-byte header and its body separately, and no
+# empty packet follows a full one). A body of exactly 64 bytes, or 61 when both go out
+# together, therefore stays in the module: seen on 2026-12-09 with the answer to "app start",
+# which is 64 bytes long for some node names. Asking for the time is harmless and makes the
+# module send a short frame, which brings the held data along.
+NUDGE_AFTER_SILENCE = 0.6     # seconds without any frame while one is awaited
+NUDGE_AFTER_STUMP = 0.3       # seconds a frame has stayed incomplete
+CUT_FRAME_AFTER = 1.5         # seconds after which an incomplete frame is given up
 SENDER_PREFIX = "node: "
 
 
@@ -58,6 +70,7 @@ class Companion:
         # puts every later request out of step.
         self.default_timeout = 8.0
         self.cut_frames = 0          # frames the module did not finish
+        self.nudges = 0              # times held-back data had to be asked out
         self.flush_stale_input()
 
     def flush_stale_input(self):
@@ -99,28 +112,44 @@ class Companion:
                 return None
             frame = self.buffer[3:3 + length]
             self.buffer = self.buffer[3 + length:]
+            if frame[0] == RESP_CURR_TIME:    # the answer to a nudge, of no interest to anyone
+                continue
             return frame
 
+    def nudge(self):
+        """Makes the module send a short frame, which brings out data its USB port held back."""
+        self.nudges += 1
+        self.send([CMD_GET_DEVICE_TIME])
+
     def read_frame(self, timeout):
-        deadline = time.time() + timeout
+        started = time.time()
+        deadline = started + timeout
         incomplete_since = None
+        nudged = False
         while True:
             frame = self.take_frame()
             if frame is not None:
                 return frame
-            # The module sends a frame in one go. A header whose body does not follow
-            # within a moment was not a header, or the module cut the frame short.
+            now = time.time()
+            # A header whose body does not follow within a moment is held back by the USB
+            # port; if asking it out does not help, it was not a header or the frame was cut.
             if self.buffer:
                 if incomplete_since is None:
-                    incomplete_since = time.time()
-                elif time.time() - incomplete_since > 0.5:
+                    incomplete_since = now
+                elif now - incomplete_since > CUT_FRAME_AFTER:
                     self.buffer = self.buffer[1:]
                     self.cut_frames += 1
                     incomplete_since = None
                     continue
+                elif now - incomplete_since > NUDGE_AFTER_STUMP and not nudged:
+                    self.nudge()
+                    nudged = True
             else:
                 incomplete_since = None
-            if time.time() > deadline:
+                if not nudged and now - started > NUDGE_AFTER_SILENCE and now < deadline:
+                    self.nudge()
+                    nudged = True
+            if now > deadline:
                 return None
             self.buffer += self.serial.read(512)
 
@@ -130,10 +159,12 @@ class Companion:
         Over USB the module now and then cuts a frame short (seen on 2026-12-02 with the
         large packet-log pushes). Left in the buffer, such a stump would take the first
         bytes of the next answer for its missing end and that answer would be lost. So a
-        frame that is still incomplete after a moment is discarded here, before anything
-        new is asked. Pushes are kept; stale answers are dropped.
+        frame that is still incomplete after a moment is asked out (see NUDGE_AFTER_STUMP)
+        and, if that does not complete it, discarded here, before anything new is asked.
+        Pushes are kept; stale answers are dropped.
         """
-        deadline = time.time() + 0.3
+        incomplete_since = time.time()
+        nudged = False
         while True:
             waiting = self.serial.in_waiting
             if waiting:
@@ -145,11 +176,15 @@ class Companion:
                 continue
             if not self.buffer:
                 return
-            if time.time() > deadline:
+            waited = time.time() - incomplete_since
+            if waited > CUT_FRAME_AFTER:
                 self.buffer = self.buffer[1:]   # give up on this header
                 self.cut_frames += 1
-                deadline = time.time() + 0.3
+                incomplete_since = time.time()
                 continue
+            if waited > NUDGE_AFTER_STUMP and not nudged:
+                self.nudge()
+                nudged = True
             time.sleep(0.02)
 
     def read_response(self, timeout=None, expected=None):

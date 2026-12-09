@@ -5,6 +5,39 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [Unreleased]
+
+## [0.6.0] - 2026-12-09
+
+### Added
+
+- `lora off` switches the LoRa radio off to save battery; `lora on` switches it on again without a
+  restart; `lora autostart on|off` decides what holds after a restart (on by default); `lora` shows
+  the state. With LoRa off the board takes no part in the mesh, while the phone connection, the
+  command channel, `det` and `guard` work as before. A message sent from the app meanwhile is not
+  kept for later: the app gets an error at once and the command channel a notice.
+  Measured on a Heltec V4.3 at its USB port, with `det` and `guard` running, GNSS off and the
+  phone disconnected: 123 mA with LoRa on, 108 mA with LoRa off.
+- [README.md](README.md#current-drawn) and [docs/requirements.md](docs/requirements.md) give the
+  current drawn by the board in its modes of work, measured, and what saves the most.
+- `status` shows what is switched on at the moment, in one line: `LoRa ON, det ON, guard ON`.
+- After a restart the module tells the state of LoRa (`LoRa started after reboot`, or that it is
+  off), next to the messages about `det` and `guard`.
+- `tools/lora_switch_usb_test.py` tries the `lora` commands over USB: prompt answers while off,
+  the refused message, the notice, and that nothing was transmitted.
+
+### Changed
+
+- The patch for MeshCore grew by nine lines: one more call from the companion into the module, and
+  five lines in `variants/heltec_v4/target.h` that make the radio object one with a switch.
+
+### Fixed
+
+- The USB test tools no longer wait in vain for an answer that the module's USB port holds back.
+  The port keeps data that ends on a full 64-byte packet until more follows, so an answer of
+  exactly that size seemed lost; the tools now ask for the time, which brings it out. The
+  Bluetooth firmware is not concerned.
+
 ## [0.5.1] - 2026-12-05
 
 ### Changed
@@ -154,6 +187,7 @@ The first numbered version. Built with MeshCore `companion-v1.19.0` for the Helt
 - The public documentation is in English; `docs/wymagania.md` became `docs/requirements.md` and
   `docs/integracja_meshcore.md` became `docs/meshcore_integration.md`.
 
+[0.6.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.6.0
 [0.5.1]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.5.1
 [0.5.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.5.0
 [0.4.1]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.4.1

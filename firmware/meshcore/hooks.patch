@@ -67,7 +67,7 @@ index 06c56a7..5701e92 100644
  }
  
 diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
-index 2ca0c97..388c165 100644
+index 2ca0c97..34f6c42 100644
 --- a/examples/companion_radio/MyMesh.cpp
 +++ b/examples/companion_radio/MyMesh.cpp
 @@ -1,4 +1,7 @@
@@ -88,7 +88,17 @@ index 2ca0c97..388c165 100644
  
    radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
    radio_driver.setTxPower(_prefs.tx_power_dbm);
-@@ -1177,6 +1183,10 @@ void MyMesh::handleCmdFrame(size_t len) {
+@@ -1042,6 +1048,9 @@ void MyMesh::startInterface(BaseSerialInterface &serial) {
+ }
+ 
+ void MyMesh::handleCmdFrame(size_t len) {
++#ifdef WITH_CMD_CHANNEL
++  if (refuseWhileLoraOff(len)) return;   // 'lora off': the app is told at once that nothing goes out
++#endif
+   if (cmd_frame[0] == CMD_DEVICE_QUERY && len >= 2) { // sent when app establishes connection
+     app_target_ver = cmd_frame[1];                    // which version of protocol does app understand
+ 
+@@ -1177,6 +1186,10 @@ void MyMesh::handleCmdFrame(size_t len) {
  
      if (txt_type != TXT_TYPE_PLAIN) {
        writeErrFrame(ERR_CODE_UNSUPPORTED_CMD);
@@ -99,7 +109,7 @@ index 2ca0c97..388c165 100644
      } else {
        ChannelDetails channel;
        bool success = getChannel(channel_idx, channel);
-@@ -2604,6 +2614,9 @@ void MyMesh::loop() {
+@@ -2604,6 +2617,9 @@ void MyMesh::loop() {
      checkCLIRescueCmd();
  #endif
    }
@@ -110,10 +120,10 @@ index 2ca0c97..388c165 100644
    // is there are pending dirty contacts write needed?
    if (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) {
 diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
-index 28694b8..f4f16e9 100644
+index 28694b8..8da42cd 100644
 --- a/examples/companion_radio/MyMesh.h
 +++ b/examples/companion_radio/MyMesh.h
-@@ -191,6 +191,19 @@ public:
+@@ -191,6 +191,20 @@ public:
    // To check if there is pending work
    bool hasPendingWork() const;
  
@@ -126,6 +136,7 @@ index 28694b8..f4f16e9 100644
 +  void setupCmdChannel();
 +  void loopCmdChannel();
 +  bool interceptCmdChannelMsg(uint8_t channel_idx, const char* text, int len);
++  bool refuseWhileLoraOff(size_t len);
 +  int findCmdChannelIdx();
 +  int createCmdChannel();
 +#endif
@@ -133,3 +144,19 @@ index 28694b8..f4f16e9 100644
  private:
    void writeOKFrame();
    void writeErrFrame(uint8_t err_code);
+diff --git a/variants/heltec_v4/target.h b/variants/heltec_v4/target.h
+index 9e3defb..481b806 100644
+--- a/variants/heltec_v4/target.h
++++ b/variants/heltec_v4/target.h
+@@ -5,6 +5,11 @@
+ #include <helpers/radiolib/RadioLibWrappers.h>
+ #include <HeltecV4Board.h>
+ #include <helpers/radiolib/CustomSX1262Wrapper.h>
++#ifdef WITH_LORA_SWITCH
++  #include "LoraSwitchRadio.h"   // the same wrapper with a switch: 'lora off' puts the radio to sleep
++  #undef WRAPPER_CLASS
++  #define WRAPPER_CLASS LoraSwitchRadio
++#endif
+ #include <helpers/AutoDiscoverRTCClock.h>
+ #include <helpers/SensorManager.h>
+ #include <helpers/sensors/EnvironmentSensorManager.h>

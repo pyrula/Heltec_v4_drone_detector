@@ -22,6 +22,7 @@ Python has it:
 | `alert_watch.py` | commands, then listening to everything the module sends |
 | `watch_masked.ps1` | the same, with the names and addresses of other people's networks hidden (for `guard scan` in notes and reports) |
 | `cmd_channel_usb_test.py`, `detector_usb_test.py` | hardware tests of the command channel and of the scanning engine |
+| `lora_switch_usb_test.py` | hardware test of `lora off` and `lora on`: prompt answers while off, a message from the app refused with a notice, nothing transmitted. It sends its test message only after the module confirmed that LoRa is off |
 | `alert_latency.py`, `detect_latency.py`, `latency_watch.py`, `response_times.py`, `time_commands.py` | timing measurements: from transmission to alert, answer time, pauses of the main loop |
 | `serial_probe.py`, `enter_bootloader.py` | diagnostics of the USB port and entering the flashing mode |
 

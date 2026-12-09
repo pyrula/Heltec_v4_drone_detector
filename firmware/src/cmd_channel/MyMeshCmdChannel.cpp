@@ -19,6 +19,9 @@
 #ifdef WITH_DETECTOR
   #include "../detector/DetectorSetup.h"
 #endif
+#ifdef WITH_LORA_SWITCH
+  #include "../lora_switch/LoraSetup.h"
+#endif
 
 #ifndef CMD_CHANNEL_NAME
   #define CMD_CHANNEL_NAME "NodeCmd"
@@ -31,6 +34,8 @@
 #define CC_RESP_CODE_CHANNEL_MSG_RECV      8
 #define CC_RESP_CODE_CHANNEL_MSG_RECV_V3  17
 #define CC_PUSH_CODE_MSG_WAITING        0x83
+#define CC_CMD_SEND_CHANNEL_TXT_MSG        3
+#define CC_ERR_CODE_BAD_STATE              4
 
 #define CC_SENDER_PREFIX      CMD_CHANNEL_SENDER ": "
 #define CC_SENDER_PREFIX_LEN  (sizeof(CC_SENDER_PREFIX) - 1)
@@ -89,6 +94,9 @@ void MyMesh::setupCmdChannel() {
     createCmdChannel();
   }
   command_channel.addModule(&system_module);
+#ifdef WITH_LORA_SWITCH
+  command_channel.addModule(setupLoraModule());
+#endif
 #ifdef WITH_DETECTOR
   command_channel.addModule(setupDetectorModule());   // NULL (unsupported platform) is ignored
   command_channel.addModule(setupGuardModule());
@@ -117,6 +125,32 @@ bool MyMesh::interceptCmdChannelMsg(uint8_t channel_idx, const char* text, int l
     command_channel.submit(text, len);
   }
   return true;   // handled here, must not be transmitted
+}
+
+// Called with every command frame of the app, before MeshCore looks at it. With LoRa switched
+// off ('lora off') a frame that asks for something to be sent is answered with an error at
+// once, so the app does not show a message as sent that never left; the user is told on the
+// command channel as well. Text for the command channel itself is not sent anyway.
+bool MyMesh::refuseWhileLoraOff(size_t len) {
+#ifdef WITH_LORA_SWITCH
+  if (!builtForThisFirmware() || len < 1) {
+    return false;
+  }
+  bool to_command_channel = false;
+  if (cmd_frame[0] == CC_CMD_SEND_CHANNEL_TXT_MSG && len >= 3) {
+    ChannelDetails details;
+    to_command_channel = getChannel(cmd_frame[2], details) &&
+                         strncmp(details.name, CMD_CHANNEL_NAME, sizeof(details.name)) == 0;
+  }
+  if (!loraRefuses(cmd_frame[0], len, to_command_channel)) {
+    return false;
+  }
+  writeErrFrame(CC_ERR_CODE_BAD_STATE);
+  return true;
+#else
+  (void)len;
+  return false;
+#endif
 }
 
 void MyMesh::deliverCmdChannelText(const char* text, bool notify_ui) {

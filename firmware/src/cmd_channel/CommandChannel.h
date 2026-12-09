@@ -81,6 +81,10 @@ public:
   // How many alerts about what it watches for (not notices about itself) this module has
   // raised since the start.
   virtual uint32_t alertCount() const { return 0; }
+
+  // What 'status' says of this module, in a word or two: "det ON". False when it has
+  // nothing to say.
+  virtual bool describeState(char* text, size_t size) const { return false; }
 };
 
 class CommandChannel {
@@ -100,6 +104,10 @@ public:
 
   // The alerts of all modules together, see Module::alertCount().
   uint32_t alertCount() const;
+
+  // The states of all modules in one line, see Module::describeState(): "det ON, guard OFF".
+  // An empty text when no module has anything to say.
+  void describeStates(char* text, size_t size) const;
 
   bool hasPendingCommands() const { return _pending_count > 0 || _dropped; }
   size_t maxMessageLen() const { return _max_message_len; }
