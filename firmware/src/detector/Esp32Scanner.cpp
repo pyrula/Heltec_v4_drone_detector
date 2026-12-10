@@ -5,6 +5,15 @@
 #ifdef SCANNER_BLE_BLUEDROID
   #include <BLEDevice.h>
 #endif
+#ifdef SCANNER_BLE_NIMBLE
+  #include <host/ble_hs.h>
+  #include <host/util/util.h>
+  #include <nimble/nimble_port.h>
+  #include <nimble/nimble_port_freertos.h>
+  #if __has_include(<esp32-hal-bt-mem.h>)
+    #include <esp32-hal-bt-mem.h>   // tells the Arduino core to keep the memory of the Bluetooth controller
+  #endif
+#endif
 #include <WiFi.h>
 #include <esp_event.h>
 #include <esp_heap_caps.h>
@@ -47,6 +56,10 @@ static const uint8_t OTHER_CHANNELS[] = { 1,  36,  2,   40,  3,   44,  4,   48, 
 #define BLE_SCAN_INTERVAL 160
 #define BLE_SCAN_WINDOW   32
 
+// NimBLE only: a Bluetooth scan that is wanted and has not been running for this long is
+// reported and asked for again.
+#define BLE_SILENT_MILLIS 5000
+
 // Receive buffers of the WiFi driver. The static ones (1.6 kB each, internal heap) take
 // frames straight from the radio; the count is the one Arduino uses.
 #define WIFI_STATIC_RX_BUFFERS  4
@@ -85,6 +98,10 @@ Esp32Scanner::Esp32Scanner()
       _queue_capacity(0),
       _queue_enabled(false), _queue_head(0), _queue_count(0), _queue_peak(0), _guard(NULL), _guard_listening(false),
       _network_table(NULL), _network_capacity(0), _scan_table(NULL) {
+#ifdef SCANNER_BLE_NIMBLE
+  _ble_stack_started = false;
+  _ble_silent_since = 0;
+#endif
   portMUX_INITIALIZE(&_queue_lock);
   void* guard_memory = heap_caps_malloc(sizeof(GuardCounting), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (guard_memory == NULL) {
@@ -544,7 +561,24 @@ void Esp32Scanner::stopWifi() {
 }
 
 void Esp32Scanner::loop(uint32_t now_millis) {
+#ifdef SCANNER_BLE_NIMBLE
+  // Receiving does not depend on this. It is a look from outside: a scan that is wanted but
+  // has not been running for a while is said so and asked for again.
+  if (!_ble_wanted || !_ble_stack_started || ble_gap_disc_active()) {
+    _ble_silent_since = 0;
+  } else if (_ble_silent_since == 0) {
+    _ble_silent_since = now_millis | 1;
+  } else if (now_millis - _ble_silent_since >= BLE_SILENT_MILLIS) {
+    _ble_silent_since = now_millis | 1;
+    if (ble_hs_synced()) {
+      beginBleScan();
+    } else {
+      setBleError("stack not ready", 0);
+    }
+  }
+#else
   (void)now_millis;   // nothing here needs the main loop: see the note in the header
+#endif
 }
 
 /* ---------------------------------- Bluetooth ---------------------------------- */
@@ -659,10 +693,142 @@ void Esp32Scanner::stopBle() {
   esp_ble_gap_stop_scanning();
 }
 
-#else   // no Bluedroid: the Bluetooth part for the other stack (NimBLE) is not written yet
+#elif defined(SCANNER_BLE_NIMBLE)
+
+// The scan is asked of the stack itself (ble_gap_disc) and every report is looked at right
+// in the stack's task. Arduino's BLEScan is not used: it keeps every advertiser it hears and
+// adds each repeat to a stored copy, which uses up the heap within minutes.
+//
+// The stack is brought up at the first start and then stays up; it tells in a task of its
+// own when it is ready, and the scan begins there. Nothing here waits for it.
+
+void Esp32Scanner::bleHostTask(void* unused) {
+  (void)unused;
+  nimble_port_run();   // returns only when the stack is stopped, which this program never does
+  nimble_port_freertos_deinit();
+}
+
+// Called from the stack's task: the stack is ready (again).
+void Esp32Scanner::onBleReady() {
+  Esp32Scanner* self = _instance;
+  if (self != NULL && self->_ble_wanted) {
+    self->beginBleScan();
+  }
+}
+
+// Called from the stack's task: the controller was restarted. onBleReady() follows when it is back.
+void Esp32Scanner::onBleRestart(int reason) {
+  Esp32Scanner* self = _instance;
+  if (self != NULL) {
+    self->setBleError("stack restarted", reason);
+  }
+}
+
+// Called from the stack's task and from the main loop; the stack takes its own lock.
+void Esp32Scanner::beginBleScan() {
+  uint8_t own_address_type = BLE_OWN_ADDR_PUBLIC;   // asked for by the call, never sent: the scan is passive
+  int result = ble_hs_util_ensure_addr(0);
+  if (result == 0) {
+    result = ble_hs_id_infer_auto(0, &own_address_type);
+  }
+  if (result != 0) {
+    setBleError("no address", result);
+    return;
+  }
+
+  struct ble_gap_disc_params params;
+  memset(&params, 0, sizeof(params));
+  params.itvl = BLE_SCAN_INTERVAL;
+  params.window = BLE_SCAN_WINDOW;
+  params.passive = 1;             // passive: no scan requests are sent
+  params.filter_duplicates = 0;   // Remote ID repeats from one address
+
+  result = ble_gap_disc(own_address_type, BLE_HS_FOREVER, &params, &Esp32Scanner::onBleEvent, NULL);
+  if (result == 0 || result == BLE_HS_EALREADY) {
+    setBleError("", 0);
+  } else {
+    setBleError("scan start failed", result);
+  }
+}
+
+int Esp32Scanner::onBleEvent(struct ble_gap_event* event, void* unused) {
+  (void)unused;
+  Esp32Scanner* self = _instance;
+  if (self == NULL) {
+    return 0;
+  }
+
+  switch (event->type) {
+    case BLE_GAP_EVENT_DISC: {
+      self->_ble_adverts++;
+      const struct ble_gap_disc_desc& heard = event->disc;
+      if (rid::isBleRemoteId(heard.data, heard.length_data)) {
+        uint8_t address[6];
+        for (int i = 0; i < 6; i++) {
+          address[i] = heard.addr.val[5 - i];   // this stack keeps addresses last byte first
+        }
+        self->enqueue(det::TRANSPORT_BLE, heard.rssi, 0, address, heard.data, heard.length_data);
+      }
+      break;
+    }
+
+    case BLE_GAP_EVENT_DISC_COMPLETE:
+      if (self->_ble_wanted) {
+        self->beginBleScan();   // the scan ended by itself: keep listening
+      }
+      break;
+
+    default:
+      break;
+  }
+  return 0;
+}
 
 bool Esp32Scanner::startBle() {
-  setBleError("not in this build yet", 0);
+  if (_ble_wanted) {
+    return true;
+  }
+  if (!allocateQueue()) {
+    setBleError("out of memory", 0);
+    return false;
+  }
+  setBleError("", 0);
+
+  if (!_ble_stack_started) {
+    esp_err_t result = nimble_port_init();   // the controller and the stack's host
+    if (result != ESP_OK) {
+      setBleError("stack start failed", result);
+      return false;
+    }
+    ble_hs_cfg.sync_cb = &Esp32Scanner::onBleReady;
+    ble_hs_cfg.reset_cb = &Esp32Scanner::onBleRestart;
+    _ble_stack_started = true;
+    _ble_wanted = true;                                    // before the task runs: it starts the scan
+    nimble_port_freertos_init(&Esp32Scanner::bleHostTask);
+    return true;
+  }
+
+  _ble_wanted = true;
+  if (ble_hs_synced()) {
+    beginBleScan();   // otherwise onBleReady() does it
+  }
+  return true;
+}
+
+void Esp32Scanner::stopBle() {
+  if (!_ble_wanted) {
+    return;
+  }
+  _ble_wanted = false;
+  if (ble_gap_disc_active()) {
+    ble_gap_disc_cancel();
+  }
+}
+
+#else   // a build without a Bluetooth stack
+
+bool Esp32Scanner::startBle() {
+  setBleError("no Bluetooth in this build", 0);
   return false;
 }
 

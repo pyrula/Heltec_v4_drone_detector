@@ -13,6 +13,9 @@
 #if defined(CONFIG_BT_BLUEDROID_ENABLED) && CONFIG_BT_BLUEDROID_ENABLED
   #define SCANNER_BLE_BLUEDROID 1
   #include <esp_gap_ble_api.h>
+#elif defined(CONFIG_BT_NIMBLE_ENABLED) && CONFIG_BT_NIMBLE_ENABLED
+  #define SCANNER_BLE_NIMBLE 1
+  struct ble_gap_event;
 #endif
 // A chip with a radio for both WiFi bands (ESP32-C5) listens in both.
 #if defined(SOC_WIFI_SUPPORT_5G) && SOC_WIFI_SUPPORT_5G
@@ -70,6 +73,13 @@ private:
 #ifdef SCANNER_BLE_BLUEDROID
   static void onGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param);
 #endif
+#ifdef SCANNER_BLE_NIMBLE
+  static int onBleEvent(struct ble_gap_event* event, void* unused);
+  static void onBleReady();
+  static void onBleRestart(int reason);
+  static void bleHostTask(void* unused);
+  void beginBleScan();
+#endif
   uint8_t nextChannel();
   void tune(uint8_t channel);
   static void onHopTimer(void* self);
@@ -91,6 +101,10 @@ private:
   esp_timer_handle_t _hop_timer;
 
   volatile bool _ble_wanted;
+#ifdef SCANNER_BLE_NIMBLE
+  bool _ble_stack_started;        // the Bluetooth stack was brought up (once, and it stays up)
+  uint32_t _ble_silent_since;     // main loop: since when the scan is wanted but not running, 0 = it runs
+#endif
   static const size_t BLE_ERROR_SIZE = 48;
   char _ble_error[BLE_ERROR_SIZE];                 // written by the Bluetooth task, under the lock
   mutable char _ble_error_shown[BLE_ERROR_SIZE];   // the main loop's own copy, handed out by bleError()

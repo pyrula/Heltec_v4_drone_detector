@@ -4,7 +4,7 @@
 // board's radio; the Heltec reaches them over the serial link (unit_link). What has to last
 // is kept on the Heltec: the modules here work on a copy of their stored files.
 //
-// The radio: WiFi in both bands (detector/Esp32Scanner). Bluetooth is not listened to yet.
+// The radio: WiFi in both bands and Bluetooth advertisements (detector/Esp32Scanner).
 
 #include <Arduino.h>
 #include <esp_system.h>
@@ -245,10 +245,10 @@ void loop() {
         (unsigned long)sessions, (unsigned long)losses, (unsigned long)(ESP.getFreeHeap() / 1024),
         (unsigned long)(ESP.getMinFreeHeap() / 1024), (unsigned long)(ESP.getFreePsram() / 1024),
         (unsigned long)(node != NULL ? node->textsDropped() : 0), (unsigned long)link_port.frames_dropped);
-    say("   wifi %lu frames, of them 5 GHz %lu, hops refused %lu, queue peak %u of %u, dropped %lu",
+    say("   wifi %lu frames, of them 5 GHz %lu, hops refused %lu, ble %lu adverts, queue peak %u of %u, dropped %lu",
         (unsigned long)heard.wifi_frames, (unsigned long)heard.wifi_frames_5ghz,
-        (unsigned long)(scanner != NULL ? scanner->hopsRefused() : 0), (unsigned)heard.queue_peak,
-        (unsigned)heard.queue_capacity, (unsigned long)heard.dropped_frames);
+        (unsigned long)(scanner != NULL ? scanner->hopsRefused() : 0), (unsigned long)heard.ble_adverts,
+        (unsigned)heard.queue_peak, (unsigned)heard.queue_capacity, (unsigned long)heard.dropped_frames);
   }
   delay(1);
 }
