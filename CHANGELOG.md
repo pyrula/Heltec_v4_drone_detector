@@ -50,6 +50,9 @@ All notable changes to this project are listed here. The format follows
   Bluetooth on the unit is not written yet (`ble: unavailable`). On the Heltec itself nothing
   changes. Tried on the wired boards: frames from both bands, no refused channel, and a Heltec
   whose unit does not answer works alone and says so after three restarts of the unit.
+  A network that was put under watch by a Heltec alone is known by its 2.4 GHz transmitters
+  only: with a unit its 5 GHz transmitters are reported as an evil twin until the network is
+  taken in anew with `guard learn <n>`, once, after the unit was added.
 - The link sits out the pauses of the Heltec's main loop: MeshCore's rewriting of the contact
   file stops it for 5 to 7 s, which ended every session (and, three times in a row, switched
   the unit off). Now the host does not count its own standstill as silence of the unit, the
