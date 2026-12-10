@@ -4,8 +4,7 @@
 // board's radio; the Heltec reaches them over the serial link (unit_link). What has to last
 // is kept on the Heltec: the modules here work on a copy of their stored files.
 //
-// For now the radio is a stand-in that hears nothing: this step brings up the link, the
-// commands, the files and the moving of the work.
+// The radio: WiFi in both bands (detector/Esp32Scanner). Bluetooth is not listened to yet.
 
 #include <Arduino.h>
 #include <esp_system.h>
@@ -16,6 +15,7 @@
 #include "cmd_channel/CommandChannel.h"
 #include "cmd_channel/ModuleVersion.h"
 #include "detector/DetectorModule.h"
+#include "detector/Esp32Scanner.h"
 #include "detector/RadioShare.h"
 #include "detector/SealedStore.h"
 #include "detector/Tracker.h"
@@ -53,20 +53,6 @@ public:
   uint32_t frames_dropped = 0;
 };
 
-// A radio that starts and hears nothing, until the real one is written.
-class QuietScanner : public det::ScanBackend {
-public:
-  bool startWifi() override { return true; }
-  void stopWifi() override { }
-  bool startBle() override { return true; }
-  void stopBle() override { }
-  const char* wifiError() const override { return ""; }
-  const char* bleError() const override { return ""; }
-  void loop(uint32_t) override { }
-  void readCounters(det::ScanCounters& dest) const override { dest = det::ScanCounters(); }
-  bool pollFrame(det::Frame&) override { return false; }
-};
-
 // External RAM when the board has it.
 void* allocateForGood(size_t size) {
   void* memory = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -102,10 +88,7 @@ uint8_t resetReason() {
 }
 
 LinkSerialPort link_port;
-QuietScanner scanner;
-det::RadioShare radio_share(scanner);
-det::RadioUser detector_radio(radio_share, 0x01, true);
-det::RadioUser guard_radio(radio_share, 0x02, false);
+Esp32Scanner* scanner = NULL;
 cmdch::AlertBudget alert_budget;
 unitlink::UnitContext context;
 
@@ -123,7 +106,7 @@ size_t console_len = 0;
 // Heltec took the unit for lost.
 void say(const char* format, ...) __attribute__((format(printf, 1, 2)));
 void say(const char* format, ...) {
-  char text[200];
+  char text[160];
   va_list args;
   va_start(args, format);
   int len = vsnprintf(text, sizeof(text) - 1, format, args);
@@ -174,6 +157,13 @@ bool build(unitlink::UnitReport& report) {
     return false;
   }
 
+  // The radio is one; the drone detector and the WiFi guard share it.
+  static Esp32Scanner the_scanner;
+  static det::RadioShare radio_share(the_scanner);
+  static det::RadioUser detector_radio(radio_share, 0x01, true);
+  static det::RadioUser guard_radio(radio_share, 0x02, false);   // counts in the radio task, fetches no frames
+  scanner = &the_scanner;
+
   static unitlink::MirrorUnit mirror(unitlink::mirroredFiles(), unitlink::MIRRORED_FILE_COUNT, files_memory,
                                      unitlink::MIRRORED_TOTAL);
   static unitlink::UnitNode unit_node(link_port, queue, LINK_QUEUE_SIZE, MODULE_VERSION);
@@ -214,8 +204,8 @@ void setup() {
   link_serial.setTxBufferSize(LINK_TX_BUFFER);
   link_serial.begin(unitlink::LINK_BAUD, SERIAL_8N1, PIN_LINK_RX, PIN_LINK_TX);
 
-  // The self-test: what can be told before the Heltec is answered. The radio is not looked
-  // at yet (it is a stand-in).
+  // The self-test: what can be told before the Heltec is answered. (The radio is not tried
+  // here yet: a start that fails shows in the answers of 'det' and 'guard'.)
   unitlink::UnitReport report;
   report.reset_reason = resetReason();
   report.faults = 0;
@@ -245,11 +235,20 @@ void loop() {
   }
   if ((int32_t)(now - next_console_at) >= 0) {
     next_console_at = now + CONSOLE_MILLIS;
-    say("%lu ms: %s, sessions %lu, lost %lu, heap free %lu k (min %lu k), texts dropped %lu, frames dropped %lu",
+    det::ScanCounters heard;
+    if (scanner != NULL) {
+      scanner->readCounters(heard);
+    }
+    // (two short lines: one long line does not fit the port's buffer and would be dropped whole)
+    say("%lu ms: %s, sessions %lu, lost %lu, heap %lu k (min %lu k), psram free %lu k, link drops: texts %lu, frames %lu",
         (unsigned long)now, node != NULL && node->connected() ? "connected" : "waiting for the Heltec",
         (unsigned long)sessions, (unsigned long)losses, (unsigned long)(ESP.getFreeHeap() / 1024),
-        (unsigned long)(ESP.getMinFreeHeap() / 1024), (unsigned long)(node != NULL ? node->textsDropped() : 0),
-        (unsigned long)link_port.frames_dropped);
+        (unsigned long)(ESP.getMinFreeHeap() / 1024), (unsigned long)(ESP.getFreePsram() / 1024),
+        (unsigned long)(node != NULL ? node->textsDropped() : 0), (unsigned long)link_port.frames_dropped);
+    say("   wifi %lu frames, of them 5 GHz %lu, hops refused %lu, queue peak %u of %u, dropped %lu",
+        (unsigned long)heard.wifi_frames, (unsigned long)heard.wifi_frames_5ghz,
+        (unsigned long)(scanner != NULL ? scanner->hopsRefused() : 0), (unsigned)heard.queue_peak,
+        (unsigned)heard.queue_capacity, (unsigned long)heard.dropped_frames);
   }
   delay(1);
 }

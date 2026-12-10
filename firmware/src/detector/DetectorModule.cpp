@@ -324,6 +324,9 @@ void DetectorModule::showStatus(cmdch::Reply& reply) {
   if (_wifi_active) {
     reply.printf("wifi: %u frames, %u beacons, %u/s", (unsigned)counters.wifi_frames,
                  (unsigned)counters.wifi_beacons, (unsigned)_wifi_rate);
+    if (counters.wifi_5ghz) {   // a radio for both bands: how much of that came from 5 GHz
+      reply.printf("wifi 5 GHz: %u frames", (unsigned)counters.wifi_frames_5ghz);
+    }
   } else if (!_settings.wifi_enabled) {
     reply.line("wifi: off");
   } else {

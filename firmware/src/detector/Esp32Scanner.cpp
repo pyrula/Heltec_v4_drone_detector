@@ -2,7 +2,9 @@
 
 #include "Esp32Scanner.h"
 
-#include <BLEDevice.h>
+#ifdef SCANNER_BLE_BLUEDROID
+  #include <BLEDevice.h>
+#endif
 #include <WiFi.h>
 #include <esp_event.h>
 #include <esp_heap_caps.h>
@@ -23,6 +25,20 @@
 // channel it has to send five a second, so a shorter share is enough to catch one.
 static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 6, 3, 4, 6, 5, 7, 6, 8, 9, 6, 10, 11, 6, 12, 13 };
 #define HOP_SEQUENCE_LEN (sizeof(HOP_SEQUENCE) / sizeof(HOP_SEQUENCE[0]))
+
+#ifdef SCANNER_WIFI_5GHZ
+// One radio for both bands has 37 channels to visit. Channel 6 keeps its share (every third
+// step); channel 149, where Remote ID is sent in the 5 GHz band, gets every sixth; the other
+// 35 channels of both bands share the rest, one band after the other in turns. A round of
+// all of them takes 70 steps, about 8.4 s.
+static const uint8_t OTHER_CHANNELS[] = { 1,  36,  2,   40,  3,   44,  4,   48,  5,   52,  7,   56,
+                                          8,  60,  9,   64,  10,  100, 11,  104, 12,  108, 13,  112,
+                                          116, 120, 124, 128, 132, 136, 140, 153, 157, 161, 165 };
+#define OTHER_CHANNEL_COUNT (sizeof(OTHER_CHANNELS) / sizeof(OTHER_CHANNELS[0]))
+#define REMOTE_ID_CHANNEL_24 6
+#define REMOTE_ID_CHANNEL_5  149
+#define HOP_ROUND_STEPS (2 * OTHER_CHANNEL_COUNT)   // every other step is one of the two above
+#endif
 
 // Bluetooth scan timing, in units of 0.625 ms: listen 20 ms out of every 100 ms.
 // One radio serves WiFi and Bluetooth in turns. Bluetooth Remote ID repeats several
@@ -64,8 +80,9 @@ static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 6, 3, 4, 6, 5, 7, 6, 8, 9, 6, 1
 Esp32Scanner* Esp32Scanner::_instance = NULL;
 
 Esp32Scanner::Esp32Scanner()
-    : _wifi_running(false), _wifi_error(""), _hop_index(0), _hop_timer(NULL), _ble_wanted(false),
-      _wifi_frames(0), _wifi_beacons(0), _ble_adverts(0), _dropped_frames(0), _queue(NULL), _queue_capacity(0),
+    : _wifi_running(false), _wifi_error(""), _hop_index(0), _hops_refused(0), _hop_timer(NULL), _ble_wanted(false),
+      _wifi_frames(0), _wifi_beacons(0), _wifi_frames_5ghz(0), _ble_adverts(0), _dropped_frames(0), _queue(NULL),
+      _queue_capacity(0),
       _queue_enabled(false), _queue_head(0), _queue_count(0), _queue_peak(0), _guard(NULL), _guard_listening(false),
       _network_table(NULL), _network_capacity(0), _scan_table(NULL) {
   portMUX_INITIALIZE(&_queue_lock);
@@ -295,6 +312,8 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
   uint8_t channel = packet->rx_ctrl.channel;
   if (channel >= 1 && channel <= det::WIFI_CHANNEL_COUNT) {
     self->_wifi_per_channel[channel - 1]++;
+  } else if (channel > 14) {
+    self->_wifi_frames_5ghz++;
   }
 
   if (self->_guard_listening) {
@@ -418,12 +437,21 @@ bool Esp32Scanner::startWifi() {
     return false;
   }
 
+#ifdef SCANNER_WIFI_5GHZ
+  esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);   // both bands: the channel alone says which
+#endif
   wifi_country_t country;
   memset(&country, 0, sizeof(country));
   memcpy(country.cc, "01", 2);   // world-safe domain, only to make channels 12 and 13 receivable
   country.schan = 1;
   country.nchan = det::WIFI_CHANNEL_COUNT;
   country.policy = WIFI_COUNTRY_POLICY_MANUAL;
+#ifdef SCANNER_WIFI_5GHZ
+  // ... and every 20 MHz channel from 36 to 165 (one bit each, channel 36 is bit 1). Left at
+  // zero the driver allows the few channels of its world-safe domain only and refuses to tune
+  // to the others: four hops out of ten, seen on 2026-12-10.
+  country.wifi_5g_channel_mask = 0x03FFFFFE;
+#endif
   esp_wifi_set_country(&country);
 
   wifi_promiscuous_filter_t filter;
@@ -454,13 +482,38 @@ bool Esp32Scanner::startWifi() {
     }
   }
 
-  _hop_index = esp_random() % HOP_SEQUENCE_LEN;   // no fixed starting point either
-  esp_wifi_set_channel(HOP_SEQUENCE[_hop_index], WIFI_SECOND_CHAN_NONE);
+#ifdef SCANNER_WIFI_5GHZ
+  _hop_index = (uint16_t)(esp_random() % HOP_ROUND_STEPS);   // no fixed starting point either
+#else
+  _hop_index = (uint16_t)(esp_random() % HOP_SEQUENCE_LEN);   // no fixed starting point either
+#endif
+  tune(nextChannel());
 
   _wifi_error = "";
   _wifi_running = true;
   armHopTimer();
   return true;
+}
+
+// The channel of the next step.
+uint8_t Esp32Scanner::nextChannel() {
+#ifdef SCANNER_WIFI_5GHZ
+  _hop_index = (uint16_t)((_hop_index + 1) % HOP_ROUND_STEPS);
+  if (_hop_index % 2 == 1) {
+    return OTHER_CHANNELS[_hop_index / 2];
+  }
+  // the even steps: 6, 149, 6, 6, 149, 6 ... - two out of three for channel 6
+  return (_hop_index / 2) % 3 == 1 ? REMOTE_ID_CHANNEL_5 : REMOTE_ID_CHANNEL_24;
+#else
+  _hop_index = (uint16_t)((_hop_index + 1) % HOP_SEQUENCE_LEN);
+  return HOP_SEQUENCE[_hop_index];
+#endif
+}
+
+void Esp32Scanner::tune(uint8_t channel) {
+  if (esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
+    _hops_refused = _hops_refused + 1;   // the radio stays where it was until the next step
+  }
 }
 
 // The next channel change, after a stay of random length on the current one.
@@ -475,8 +528,7 @@ void Esp32Scanner::onHopTimer(void* self_pointer) {
   if (!self->_wifi_running) {
     return;   // stopped in the meantime
   }
-  self->_hop_index = (uint8_t)((self->_hop_index + 1) % HOP_SEQUENCE_LEN);
-  esp_wifi_set_channel(HOP_SEQUENCE[self->_hop_index], WIFI_SECOND_CHAN_NONE);
+  self->tune(self->nextChannel());
   self->armHopTimer();
 }
 
@@ -518,6 +570,8 @@ const char* Esp32Scanner::bleError() const {
   _ble_error_shown[sizeof(_ble_error_shown) - 1] = 0;
   return _ble_error_shown;
 }
+
+#ifdef SCANNER_BLE_BLUEDROID
 
 void Esp32Scanner::onGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
   Esp32Scanner* self = _instance;
@@ -605,6 +659,18 @@ void Esp32Scanner::stopBle() {
   esp_ble_gap_stop_scanning();
 }
 
+#else   // no Bluedroid: the Bluetooth part for the other stack (NimBLE) is not written yet
+
+bool Esp32Scanner::startBle() {
+  setBleError("not in this build yet", 0);
+  return false;
+}
+
+void Esp32Scanner::stopBle() {
+}
+
+#endif
+
 /* ----------------------------------- counters ----------------------------------- */
 
 void Esp32Scanner::readCounters(det::ScanCounters& dest) const {
@@ -612,6 +678,10 @@ void Esp32Scanner::readCounters(det::ScanCounters& dest) const {
   dest.wifi_beacons = _wifi_beacons;
   dest.ble_adverts = _ble_adverts;
   dest.dropped_frames = _dropped_frames;
+#ifdef SCANNER_WIFI_5GHZ
+  dest.wifi_5ghz = true;
+#endif
+  dest.wifi_frames_5ghz = _wifi_frames_5ghz;
   dest.queue_capacity = _queue_capacity;
   dest.queue_peak = _queue_peak;
   for (int i = 0; i < det::WIFI_CHANNEL_COUNT; i++) {

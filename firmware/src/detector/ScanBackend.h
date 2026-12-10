@@ -19,6 +19,8 @@ struct ScanCounters {
   uint32_t wifi_beacons = 0;   // ... of which beacons
   uint32_t ble_adverts = 0;    // Bluetooth advertisements received
   uint32_t wifi_per_channel[WIFI_CHANNEL_COUNT] = { 0 };   // frames by channel, index 0 = channel 1
+  bool wifi_5ghz = false;      // this radio listens in the 5 GHz band as well
+  uint32_t wifi_frames_5ghz = 0;   // ... and this many of the WiFi frames came from there
   uint32_t dropped_frames = 0; // interesting frames lost: queue full or frame too long
   uint16_t queue_capacity = 0; // frames the radio side can hold for the main loop; 0 = not reported
   uint16_t queue_peak = 0;     // the most it has held at once

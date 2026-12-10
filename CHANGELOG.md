@@ -42,6 +42,14 @@ All notable changes to this project are listed here. The format follows
   its start and the work moves to it, `det` and `guard` are answered by the unit, a unit that
   hangs is restarted by its enable pin and takes the work back (about 6 s in all, the Heltec
   detecting meanwhile).
+- Detector unit, its radio, first part: WiFi in both bands. The scanner of the Heltec
+  (`detector/Esp32Scanner`) now also builds for the ESP32-C5 and there visits the 13 channels of
+  2.4 GHz and the 24 channels 36 to 165 of 5 GHz with one radio: channel 6 every third step as
+  before, channel 149 every sixth, the others in turn (a round takes about 8 s). `det` on such a
+  radio adds a line `wifi 5 GHz: N frames`; `guard scan` lists the networks of both bands.
+  Bluetooth on the unit is not written yet (`ble: unavailable`). On the Heltec itself nothing
+  changes. Tried on the wired boards: frames from both bands, no refused channel, and a Heltec
+  whose unit does not answer works alone and says so after three restarts of the unit.
 - The link sits out the pauses of the Heltec's main loop: MeshCore's rewriting of the contact
   file stops it for 5 to 7 s, which ended every session (and, three times in a row, switched
   the unit off). Now the host does not count its own standstill as silence of the unit, the

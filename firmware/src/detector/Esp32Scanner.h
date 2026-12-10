@@ -3,13 +3,26 @@
 #if defined(ESP32) && defined(WITH_DETECTOR)
 
 #include <Arduino.h>
-#include <esp_gap_ble_api.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
+#include <sdkconfig.h>
+#include <soc/soc_caps.h>
+
+// The Bluetooth stack differs between the chips: Bluedroid on the ESP32-S3 (Heltec), NimBLE on
+// the ESP32-C5 (detector unit).
+#if defined(CONFIG_BT_BLUEDROID_ENABLED) && CONFIG_BT_BLUEDROID_ENABLED
+  #define SCANNER_BLE_BLUEDROID 1
+  #include <esp_gap_ble_api.h>
+#endif
+// A chip with a radio for both WiFi bands (ESP32-C5) listens in both.
+#if defined(SOC_WIFI_SUPPORT_5G) && SOC_WIFI_SUPPORT_5G
+  #define SCANNER_WIFI_5GHZ 1
+#endif
 
 #include "ScanBackend.h"
 
-// Listens on the ESP32's 2.4 GHz radio: WiFi management frames on channels 1..13 and
+// Listens on the ESP32's radio: WiFi management frames on channels 1..13 of the 2.4 GHz band
+// (on a chip with a radio for it, also on the 20 MHz channels 36..165 of the 5 GHz band) and
 // Bluetooth advertisements. Receive only: no WiFi frame and no Bluetooth scan request
 // is ever sent.
 //
@@ -49,9 +62,16 @@ public:
   bool takeWatch(guard::WatchReport& dest) override;
   void newNetworkCrowd(bool was_a_flood) override;
 
+  // Channel changes the driver refused since the start: a channel it does not allow.
+  uint32_t hopsRefused() const { return _hops_refused; }
+
 private:
   static void onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type);
+#ifdef SCANNER_BLE_BLUEDROID
   static void onGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param);
+#endif
+  uint8_t nextChannel();
+  void tune(uint8_t channel);
   static void onHopTimer(void* self);
   void armHopTimer();
   void setBleError(const char* what, int code);
@@ -66,7 +86,8 @@ private:
 
   volatile bool _wifi_running;
   const char* _wifi_error;
-  uint8_t _hop_index;             // used by the hop timer only, once it runs
+  uint16_t _hop_index;            // used by the hop timer only, once it runs
+  volatile uint32_t _hops_refused;
   esp_timer_handle_t _hop_timer;
 
   volatile bool _ble_wanted;
@@ -77,6 +98,7 @@ private:
   volatile uint32_t _wifi_frames;
   volatile uint32_t _wifi_beacons;
   volatile uint32_t _wifi_per_channel[det::WIFI_CHANNEL_COUNT];
+  volatile uint32_t _wifi_frames_5ghz;
   volatile uint32_t _ble_adverts;
   volatile uint32_t _dropped_frames;
 

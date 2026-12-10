@@ -593,6 +593,19 @@ TEST(Detector, StatusShowsCountersAndRates) {
   EXPECT_GT(rig.backend.loops, 0);
 }
 
+TEST(Detector, ARadioForBothBandsTellsHowMuchCameFromTheUpperOne) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+  rig.backend.counters.wifi_frames = 1500;
+  rig.backend.counters.wifi_beacons = 900;
+  EXPECT_EQ(rig.run("det").find("5 GHz"), std::string::npos) << "a radio for 2.4 GHz only says nothing of it";
+
+  rig.backend.counters.wifi_5ghz = true;
+  rig.backend.counters.wifi_frames_5ghz = 120;
+  EXPECT_NE(rig.run("det").find("wifi: 1500 frames, 900 beacons, 0/s\nwifi 5 GHz: 120 frames\n"), std::string::npos);
+}
+
 TEST(Detector, LateBluetoothErrorShowsInStatus) {
   FakeStore store;
   Rig rig(store);
