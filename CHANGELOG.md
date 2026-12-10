@@ -58,8 +58,10 @@ All notable changes to this project are listed here. The format follows
   is asked of the stack itself and the stack is never waited for. Tried on the wired boards:
   about 19 advertisements a second next to WiFi in both bands, `det ble off` and `det ble on`
   stop and resume it, WiFi hears about a sixth less while Bluetooth listens (its share of the
-  one radio), 140 kB of heap stay free on the unit. Remote ID over Bluetooth 5 Long Range
-  (extended advertising) is not received: the prebuilt stack has no extended scan.
+  one radio), 140 kB of heap stay free on the unit. With the test transmitter: a drone sending
+  over Bluetooth only is reported about 3 s after it starts, with position and operator (46 of
+  about 300 advertisements heard, all of them decoded). Remote ID over Bluetooth 5 Long Range
+  (extended advertising) is not received yet: the prebuilt stack has no extended scan.
 - The link sits out the pauses of the Heltec's main loop: MeshCore's rewriting of the contact
   file stops it for 5 to 7 s, which ended every session (and, three times in a row, switched
   the unit off). Now the host does not count its own standstill as silence of the unit, the
