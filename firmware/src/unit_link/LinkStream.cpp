@@ -9,9 +9,9 @@ static const size_t RECORD_HEADER_SIZE = 3;
 Stream::Stream(Port& port, uint8_t* queue, size_t queue_size)
     : _port(port), _session(0), _queue(queue), _queue_size(queue_size), _queue_used(0), _queued_messages(0),
       _tx_sequence(0),
-      _head_sent(false), _head_sent_at(0), _head_resends(0), _stalled(false), _resends(0), _rx_expected(0),
-      _rx_any(false), _keep_alive(false), _ever_sent(false), _last_sent_at(0), _ever_heard(false), _last_heard_at(0),
-      _heard_in_session(false) {
+      _head_sent(false), _head_sent_at(0), _head_resends(0), _resend_limit(RESEND_LIMIT), _stalled(false),
+      _resends(0), _rx_expected(0), _rx_any(false), _keep_alive(false), _ever_sent(false), _last_sent_at(0),
+      _ever_heard(false), _last_heard_at(0), _heard_in_session(false), _passed(false), _last_pass_at(0) {
 }
 
 void Stream::reset(uint8_t session) {
@@ -26,6 +26,20 @@ void Stream::reset(uint8_t session) {
   _rx_any = false;
   _heard_in_session = false;
   _decoder.reset();
+}
+
+uint32_t Stream::notePass(uint32_t now_millis, bool forgive) {
+  uint32_t gap = _passed ? now_millis - _last_pass_at : 0;
+  if (forgive && gap > OWN_PAUSE_MILLIS) {
+    // This side stood still: whatever the other side sent meanwhile is still waiting to be
+    // read (or was lost in the port's buffer). The clocks of silence and of the
+    // acknowledgement under way go on from here.
+    _last_heard_at += gap;
+    _head_sent_at += gap;
+  }
+  _passed = true;
+  _last_pass_at = now_millis;
+  return gap;
 }
 
 void Stream::sendAlive(uint32_t now_millis) {
@@ -78,7 +92,7 @@ void Stream::pushHead(uint32_t now_millis) {
     if (now_millis - _head_sent_at < RESEND_MILLIS) {
       return;
     }
-    if (_head_resends >= RESEND_LIMIT) {
+    if (_head_resends >= _resend_limit) {
       _stalled = true;
       return;
     }

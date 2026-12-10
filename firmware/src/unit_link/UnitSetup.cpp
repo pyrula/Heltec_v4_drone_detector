@@ -14,9 +14,7 @@
 
 #include "../cmd_channel/ModuleVersion.h"
 #include "../detector/DetectorSetup.h"
-#include "../detector/SealedStore.h"
-#include "../guard/GuardStore.h"
-#include "LinkFiles.h"
+#include "LinkModules.h"
 #include "LinkNodes.h"
 #include "LinkWiring.h"
 
@@ -105,7 +103,6 @@ static void* allocateForGood(size_t size) {
   return memory != NULL ? memory : malloc(size);
 }
 
-static const char* const HANDED_OVER[] = { "det", "guard" };   // in the order of the modules below
 static unitlink::UnitSwitch* unit_switch = NULL;
 
 cmdch::Module* setupUnitSwitch(cmdch::Module* detector, cmdch::Module* guard, cmdch::Sink& sink,
@@ -117,17 +114,7 @@ cmdch::Module* setupUnitSwitch(cmdch::Module* detector, cmdch::Module* guard, cm
     return NULL;   // the unit has the same two modules: without both of them here there is nothing to hand over
   }
 
-  // The stored files of the two modules, which the unit gets a copy of. Both boards know
-  // them by their place in this list.
-  static const size_t GUARD_RECORD_SIZE = det::SEALED_HEADER_SIZE + guard::GUARD_CONTENT_SIZE;
-  static const unitlink::MirroredFile MIRRORED[] = {
-    { det::SealedStore::SLOT_PATHS[0], det::STORE_RECORD_SIZE },
-    { det::SealedStore::SLOT_PATHS[1], det::STORE_RECORD_SIZE },
-    { guard::SealedGuardStore::SLOT_PATHS[0], GUARD_RECORD_SIZE },
-    { guard::SealedGuardStore::SLOT_PATHS[1], GUARD_RECORD_SIZE },
-  };
-  static const int MIRRORED_COUNT = sizeof(MIRRORED) / sizeof(MIRRORED[0]);
-  size_t scratch_size = det::STORE_RECORD_SIZE > GUARD_RECORD_SIZE ? det::STORE_RECORD_SIZE : GUARD_RECORD_SIZE;
+  size_t scratch_size = unitlink::MIRRORED_LARGEST;   // one stored file of the modules at a time
 
   uint8_t* queue = (uint8_t*)allocateForGood(UNIT_QUEUE_SIZE);
   uint8_t* scratch = (uint8_t*)allocateForGood(scratch_size);
@@ -146,7 +133,7 @@ cmdch::Module* setupUnitSwitch(cmdch::Module* detector, cmdch::Module* guard, cm
   static UnitSerialPort port;
   static UnitEnablePin enable_pin;
   static StoredUnitMemory memory;
-  static cmdch::Module* switched[2];
+  static cmdch::Module* switched[unitlink::SWITCHED_MODULE_COUNT];   // in the order of LinkModules.h
   switched[0] = detector;
   switched[1] = guard;
 
@@ -154,14 +141,16 @@ cmdch::Module* setupUnitSwitch(cmdch::Module* detector, cmdch::Module* guard, cm
   uint8_t first_session = (uint8_t)(1 + esp_random() % 255);
 
   unitlink::MirrorHost* mirror =
-      new (mirror_memory) unitlink::MirrorHost(*files, MIRRORED, MIRRORED_COUNT, scratch, scratch_size);
+      new (mirror_memory) unitlink::MirrorHost(*files, unitlink::mirroredFiles(), unitlink::MIRRORED_FILE_COUNT,
+                                               scratch, scratch_size);
   unitlink::HostNode* node = new (node_memory)
       unitlink::HostNode(port, queue, UNIT_QUEUE_SIZE, MODULE_VERSION, max_message_len, first_session, sink);
   node->attachFiles(*mirror);
   node->attachContext(*position, *clock);
-  node->attachModules(switched, 2);
+  node->attachModules(switched, unitlink::SWITCHED_MODULE_COUNT);
 
-  unit_switch = new (switch_memory) unitlink::UnitSwitch(*node, HANDED_OVER, 2, unitlink::UNIT_FIXED);
+  unit_switch = new (switch_memory) unitlink::UnitSwitch(*node, unitlink::SWITCHED_COMMANDS,
+                                                         unitlink::SWITCHED_MODULE_COUNT, unitlink::UNIT_FIXED);
   unit_switch->attachPower(enable_pin);
   unit_switch->attachMemory(memory);
   return unit_switch;

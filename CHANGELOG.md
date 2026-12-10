@@ -35,7 +35,19 @@ All notable changes to this project are listed here. The format follows
   states shows `det` and `guard` as they are on the unit while the unit does their work. A board
   without a unit calls for one for 15 s after its start and then behaves as before. Tried on the
   hardware so far: the wires (no error in 500 frames each at up to 4000000 b/s, restart by the
-  enable pin) and the calls of a Heltec without a unit; the unit's own program is not there yet.
+  enable pin) and the calls of a Heltec without a unit.
+- Detector unit, its program (`firmware/unit_c5`): the session with the Heltec, the self-test
+  report, the two modules on a copy of their stored files, with a stand-in for the radio that
+  hears nothing yet. Tried on the two wired boards: the Heltec finds the unit a few seconds after
+  its start and the work moves to it, `det` and `guard` are answered by the unit, a unit that
+  hangs is restarted by its enable pin and takes the work back (about 6 s in all, the Heltec
+  detecting meanwhile).
+- The link sits out the pauses of the Heltec's main loop: MeshCore's rewriting of the contact
+  file stops it for 5 to 7 s, which ended every session (and, three times in a row, switched
+  the unit off). Now the host does not count its own standstill as silence of the unit, the
+  unit waits 20 s for a silent host and goes on working meanwhile, and a side that stood still
+  for longer than the other waits leaves the session by itself. Tried: a save of 350 contacts
+  (6.7 s) with the session staying up.
 
 ### Changed
 

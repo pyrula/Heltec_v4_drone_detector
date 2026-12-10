@@ -1,19 +1,255 @@
-// The detector unit (ESP32-C5): start of the program.
+// The detector unit (ESP32-C5): the program.
 //
-// For now only a check that the module's hardware-independent code builds for this chip;
-// the link to the Heltec and the radio come next.
+// The same detection modules as on the Heltec, behind the same command channel, fed by this
+// board's radio; the Heltec reaches them over the serial link (unit_link). What has to last
+// is kept on the Heltec: the modules here work on a copy of their stored files.
+//
+// For now the radio is a stand-in that hears nothing: this step brings up the link, the
+// commands, the files and the moving of the work.
 
 #include <Arduino.h>
+#include <esp_system.h>
+#include <new>
+#include <stdarg.h>
 
+#include "cmd_channel/AlertBudget.h"
 #include "cmd_channel/CommandChannel.h"
 #include "cmd_channel/ModuleVersion.h"
-#include "unit_link/LinkStream.h"
+#include "detector/DetectorModule.h"
+#include "detector/RadioShare.h"
+#include "detector/SealedStore.h"
+#include "detector/Tracker.h"
+#include "guard/GuardModule.h"
+#include "guard/GuardStore.h"
+#include "unit_link/LinkModules.h"
+#include "unit_link/LinkNodes.h"
+#include "unit_link/LinkWiring.h"
+
+namespace {
+
+// The wires to the Heltec (Waveshare ESP32-C5-WIFI6-KIT: header P2, pins 8 and 9).
+const int PIN_LINK_RX = 4;
+const int PIN_LINK_TX = 5;
+
+const size_t LINK_QUEUE_SIZE = 16384;   // answers and alerts that wait for the Heltec's acknowledgement
+const size_t LINK_RX_BUFFER = 4096;
+const size_t LINK_TX_BUFFER = 2048;
+const uint32_t CONSOLE_MILLIS = 10000;
+
+HardwareSerial link_serial(1);
+
+class LinkSerialPort : public unitlink::Port {
+public:
+  void write(const uint8_t* data, size_t len) override {
+    // Never waits: a frame that does not fit into the driver's buffer is lost, and the link
+    // deals with lost frames.
+    if ((size_t)link_serial.availableForWrite() >= len) {
+      link_serial.write(data, len);
+    } else {
+      frames_dropped++;
+    }
+  }
+  int read() override { return link_serial.read(); }
+  uint32_t frames_dropped = 0;
+};
+
+// A radio that starts and hears nothing, until the real one is written.
+class QuietScanner : public det::ScanBackend {
+public:
+  bool startWifi() override { return true; }
+  void stopWifi() override { }
+  bool startBle() override { return true; }
+  void stopBle() override { }
+  const char* wifiError() const override { return ""; }
+  const char* bleError() const override { return ""; }
+  void loop(uint32_t) override { }
+  void readCounters(det::ScanCounters& dest) const override { dest = det::ScanCounters(); }
+  bool pollFrame(det::Frame&) override { return false; }
+};
+
+// External RAM when the board has it.
+void* allocateForGood(size_t size) {
+  void* memory = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return memory != NULL ? memory : malloc(size);
+}
+
+template <typename T, typename... Args>
+T* createForGood(Args&... args) {
+  void* memory = allocateForGood(sizeof(T));
+  return memory != NULL ? new (memory) T(args...) : NULL;
+}
+
+uint8_t resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:
+    case ESP_RST_EXT:
+      return unitlink::UNIT_RESET_POWER_ON;   // power, the enable pin, the reset button
+    case ESP_RST_SW:
+    case ESP_RST_USB:
+    case ESP_RST_JTAG:
+      return unitlink::UNIT_RESET_SOFTWARE;   // the program itself, or a firmware upload
+    case ESP_RST_PANIC:
+      return unitlink::UNIT_RESET_PANIC;
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:
+      return unitlink::UNIT_RESET_WATCHDOG;
+    case ESP_RST_BROWNOUT:
+      return unitlink::UNIT_RESET_BROWNOUT;
+    default:
+      return unitlink::UNIT_RESET_UNKNOWN;
+  }
+}
+
+LinkSerialPort link_port;
+QuietScanner scanner;
+det::RadioShare radio_share(scanner);
+det::RadioUser detector_radio(radio_share, 0x01, true);
+det::RadioUser guard_radio(radio_share, 0x02, false);
+cmdch::AlertBudget alert_budget;
+unitlink::UnitContext context;
+
+unitlink::UnitNode* node = NULL;
+cmdch::Module* switched[unitlink::SWITCHED_MODULE_COUNT];
+uint32_t next_console_at = 0;
+uint32_t sessions = 0;
+uint32_t losses = 0;
+char console_line[16];
+size_t console_len = 0;
+
+// A line for the console (the board's USB port), for whoever is watching. It is dropped when
+// the port cannot take it whole right now: with a cable in the socket and nobody reading, a
+// plain print stood still until somebody opened the port (4.6 s, seen on 2026-12-10) and the
+// Heltec took the unit for lost.
+void say(const char* format, ...) __attribute__((format(printf, 1, 2)));
+void say(const char* format, ...) {
+  char text[200];
+  va_list args;
+  va_start(args, format);
+  int len = vsnprintf(text, sizeof(text) - 1, format, args);
+  va_end(args);
+  if (len <= 0) {
+    return;
+  }
+  if (len > (int)sizeof(text) - 2) {
+    len = sizeof(text) - 2;
+  }
+  text[len++] = '\n';
+  if (Serial.availableForWrite() >= len) {
+    Serial.write((const uint8_t*)text, (size_t)len);
+  }
+}
+
+// The console, for trials on the bench: "hang" stops the program for good, as a fault would,
+// so that the Heltec's way of dealing with a silent unit can be watched.
+void readConsole() {
+  while (Serial.available()) {
+    int c = Serial.read();
+    if (c != '\r' && c != '\n') {
+      if (console_len < sizeof(console_line) - 1) {
+        console_line[console_len++] = (char)c;
+      }
+      continue;
+    }
+    console_line[console_len] = 0;
+    console_len = 0;
+    if (strcmp(console_line, "hang") == 0) {
+      say("hanging on request");
+      for (;;) {
+      }
+    }
+  }
+}
+
+// Everything is built once and stays. False: no memory for it.
+bool build(unitlink::UnitReport& report) {
+  uint8_t* queue = (uint8_t*)allocateForGood(LINK_QUEUE_SIZE);
+  uint8_t* files_memory = (uint8_t*)allocateForGood(unitlink::MIRRORED_TOTAL);
+  uint8_t* detector_work = (uint8_t*)allocateForGood(det::STORE_WORK_SIZE);
+  uint8_t* guard_work = (uint8_t*)allocateForGood(guard::GUARD_STORE_WORK_SIZE);
+  det::Track* tracks = (det::Track*)allocateForGood(sizeof(det::Track) * det::TRACK_CAPACITY);
+  det::LogEntry* log = (det::LogEntry*)allocateForGood(sizeof(det::LogEntry) * det::LOG_CAPACITY);
+  if (queue == NULL || files_memory == NULL || detector_work == NULL || guard_work == NULL || tracks == NULL ||
+      log == NULL) {
+    return false;
+  }
+
+  static unitlink::MirrorUnit mirror(unitlink::mirroredFiles(), unitlink::MIRRORED_FILE_COUNT, files_memory,
+                                     unitlink::MIRRORED_TOTAL);
+  static unitlink::UnitNode unit_node(link_port, queue, LINK_QUEUE_SIZE, MODULE_VERSION);
+  static cmdch::CommandChannel channel(unit_node.sink(), cmdch::MAX_MESSAGE_LEN);
+  static det::SealedStore detector_store(mirror, detector_work, det::STORE_WORK_SIZE);
+  static guard::SealedGuardStore guard_store(mirror, guard_work, guard::GUARD_STORE_WORK_SIZE);
+  static det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
+  det::DetectorModule* detector_module =
+      createForGood<det::DetectorModule>(detector_radio, detector_store, tracker, context, context);
+  guard::GuardModule* guard_module = createForGood<guard::GuardModule>(guard_radio, guard_store);
+  if (!mirror.usable() || detector_module == NULL || guard_module == NULL) {
+    return false;
+  }
+  detector_module->shareAlertBudget(alert_budget);
+  guard_module->shareAlertBudget(alert_budget);
+
+  channel.addModule(detector_module);
+  channel.addModule(guard_module);
+  switched[0] = detector_module;   // the order of unit_link/LinkModules.h
+  switched[1] = guard_module;
+
+  unit_node.attach(channel);
+  unit_node.attachFiles(mirror);
+  unit_node.attachContext(context);
+  unit_node.attachModules(switched, unitlink::SWITCHED_MODULE_COUNT);   // paused until the Heltec says who works
+  unit_node.setReport(report);
+  node = &unit_node;
+  return true;
+}
+
+}  // namespace
 
 void setup() {
   Serial.begin(115200);
-  Serial.printf("detector unit %s\n", MODULE_VERSION);
+  Serial.setTxTimeoutMs(0);   // the console must never hold the program up when nobody listens
+
+  link_serial.setRxBufferSize(LINK_RX_BUFFER);
+  link_serial.setTxBufferSize(LINK_TX_BUFFER);
+  link_serial.begin(unitlink::LINK_BAUD, SERIAL_8N1, PIN_LINK_RX, PIN_LINK_TX);
+
+  // The self-test: what can be told before the Heltec is answered. The radio is not looked
+  // at yet (it is a stand-in).
+  unitlink::UnitReport report;
+  report.reset_reason = resetReason();
+  report.faults = 0;
+  report.psram_kb = (uint16_t)(ESP.getPsramSize() / 1024);
+
+  if (!build(report)) {
+    say("detector unit: NOT ENOUGH MEMORY, the unit stays silent");
+  }
+  say("detector unit %s, reset reason %d, heap free %lu k, psram %lu k", MODULE_VERSION, (int)esp_reset_reason(),
+      (unsigned long)(ESP.getFreeHeap() / 1024), (unsigned long)(ESP.getPsramSize() / 1024));
 }
 
 void loop() {
-  delay(1000);
+  uint32_t now = millis();
+  readConsole();
+  if (node != NULL) {
+    for (unitlink::NodeEvent event = node->loop(now); event != unitlink::NODE_NOTHING; event = node->loop(now)) {
+      if (event == unitlink::NODE_CONNECTED) {
+        sessions++;
+        say("%lu ms: session with the Heltec (%s), messages of up to %u characters", (unsigned long)now,
+            node->hostVersion(), (unsigned)node->hostMaxMessageLen());
+      } else if (event == unitlink::NODE_LOST) {
+        losses++;
+        say("%lu ms: session lost", (unsigned long)now);
+      }
+    }
+  }
+  if ((int32_t)(now - next_console_at) >= 0) {
+    next_console_at = now + CONSOLE_MILLIS;
+    say("%lu ms: %s, sessions %lu, lost %lu, heap free %lu k (min %lu k), texts dropped %lu, frames dropped %lu",
+        (unsigned long)now, node != NULL && node->connected() ? "connected" : "waiting for the Heltec",
+        (unsigned long)sessions, (unsigned long)losses, (unsigned long)(ESP.getFreeHeap() / 1024),
+        (unsigned long)(ESP.getMinFreeHeap() / 1024), (unsigned long)(node != NULL ? node->textsDropped() : 0),
+        (unsigned long)link_port.frames_dropped);
+  }
+  delay(1);
 }

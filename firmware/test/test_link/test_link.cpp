@@ -627,7 +627,7 @@ TEST(LinkSession, AnUnpluggedUnitIsNoticedWithinSecondsAndFoundAgain) {
   EXPECT_EQ(1u, bench.host_story.size());   // not yet: three seconds since the last word
   bench.run(1300);
   EXPECT_EQ(Story({ "connected", "lost" }), bench.host_story);
-  EXPECT_EQ(Story({ "connected", "lost" }), bench.unit_story);
+  EXPECT_EQ(Story({ "connected" }), bench.unit_story) << "the unit sits out a longer silence of the host";
   EXPECT_FALSE(bench.hostSends("det"));
 
   bench.unplug(false);
@@ -637,6 +637,67 @@ TEST(LinkSession, AnUnpluggedUnitIsNoticedWithinSecondsAndFoundAgain) {
   ASSERT_TRUE(bench.hostSends("det"));
   bench.run(100);
   EXPECT_EQ("msg:det", bench.unit_story.back());
+}
+
+TEST(LinkSession, AHostThatStoodStillForSecondsKeepsItsUnit) {
+  Bench bench;
+  bench.startHost();
+  bench.startUnit();
+  bench.run(2000);
+  ASSERT_EQ(Story({ "connected" }), bench.host_story);
+
+  // The host rewrites its contact file: seven seconds in which only the unit runs. It has
+  // something to say meanwhile.
+  std::unique_ptr<HostSession> busy_host = std::move(bench.host);
+  bench.run(3000);
+  ASSERT_TRUE(bench.unitSends("DRONE heard while the board was busy"));
+  bench.run(4000);
+  EXPECT_EQ(Story({ "connected" }), bench.unit_story) << "the unit waits";
+
+  bench.host = std::move(busy_host);
+  bench.run(1000);
+  EXPECT_EQ(Story({ "connected", "msg:DRONE heard while the board was busy" }), bench.host_story);
+  EXPECT_EQ(Story({ "connected" }), bench.unit_story);
+  ASSERT_TRUE(bench.hostSends("det"));
+  bench.run(100);
+  EXPECT_EQ("msg:det", bench.unit_story.back());
+
+  // a unit that really fell silent during such a pause is still noticed, three seconds after it
+  busy_host = std::move(bench.host);
+  bench.unit.reset();
+  bench.unit_to_host.bytes.clear();
+  bench.run(7000);
+  bench.host = std::move(busy_host);
+  bench.run(2500);
+  EXPECT_EQ(2u, bench.host_story.size()) << "not yet";
+  bench.run(1000);
+  EXPECT_EQ("lost", bench.host_story.back());
+}
+
+TEST(LinkSession, AUnitGivesTheSessionUpAfterALongSilenceOfTheHost) {
+  Bench bench;
+  bench.startHost();
+  bench.startUnit();
+  bench.run(2000);
+  bench.host_to_unit.cut = true;   // the wire from the host broke
+  bench.run(unitlink::HOST_SILENCE_MILLIS - 1500);
+  EXPECT_EQ(Story({ "connected" }), bench.unit_story);
+  bench.run(2500);
+  EXPECT_EQ(Story({ "connected", "lost" }), bench.unit_story);
+}
+
+TEST(LinkSession, AHostThatStoodStillLongerThanTheUnitWaitsStartsAnew) {
+  Bench bench;
+  bench.startHost();
+  bench.startUnit();
+  bench.run(2000);
+  std::unique_ptr<HostSession> busy_host = std::move(bench.host);
+  bench.run(unitlink::HOST_SILENCE_MILLIS + 2000);
+  EXPECT_EQ(Story({ "connected", "lost" }), bench.unit_story);
+  bench.host = std::move(busy_host);
+  bench.run(2500);
+  EXPECT_EQ(Story({ "connected", "lost", "connected" }), bench.host_story);
+  EXPECT_EQ(Story({ "connected", "lost", "connected" }), bench.unit_story);
 }
 
 TEST(LinkSession, AUnitThatRestartsIsTakenBackInAFreshSession) {
@@ -1585,7 +1646,7 @@ TEST(LinkContext, WhatTheBoardDoesNotKnowTheUnitDoesNotInvent) {
   rig.run(6000);
   EXPECT_TRUE(rig.unit->context.ownPosition().valid);
   rig.host_to_unit.cut = true;
-  rig.run(4000);
+  rig.run(unitlink::HOST_SILENCE_MILLIS + 1000);   // the unit waits that long for a silent board
   EXPECT_FALSE(rig.unit->context.ownPosition().valid);
   EXPECT_EQ(0u, rig.unit->context.epochSeconds());
 }

@@ -28,7 +28,17 @@ const uint8_t MSG_HELLO_ACK = 0x11;      // unit -> host
 const uint8_t FIRST_USER_TYPE = 0x20;    // the user's messages: this and above (with RELIABLE_FLAG: must arrive)
 
 const uint32_t HELLO_MILLIS = 1000;      // a host without a unit calls this often
-const uint32_t LOST_MILLIS = 3000;       // silence that ends a session
+// Who waits how long. The Heltec's main loop stands still for 5 to 7 s whenever MeshCore
+// rewrites its contact file; the unit's never does. So:
+//  - the host takes a unit that is silent for LOST_MILLIS for lost, not counting the time the
+//    host itself stood still;
+//  - the unit sits out HOST_SILENCE_MILLIS of the host's silence and goes on working
+//    meanwhile (a host that restarted calls with a new session at once: that is not waited
+//    for);
+//  - a side that stood still for longer than the other side waits knows that the session
+//    is over and leaves it at once.
+const uint32_t LOST_MILLIS = 3000;
+const uint32_t HOST_SILENCE_MILLIS = 20000;
 
 const size_t VERSION_TEXT_SIZE = 16;     // version of the other side's program, with its end mark
 const uint32_t HOLD_FOREVER = 0xFFFFFFFFu;   // for HostSession::holdOff(): until it is called again

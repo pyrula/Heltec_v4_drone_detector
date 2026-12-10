@@ -78,12 +78,14 @@ bool HostSession::send(uint8_t type, const uint8_t* payload, size_t len) {
 }
 
 SessionEvent HostSession::poll(uint32_t now_millis) {
+  uint32_t own_pause = _stream.notePass(now_millis, true);
   if (!_started) {
     _started = true;
     beginSearch(now_millis);
   }
   if (_connected) {
-    if (_stream.stalled() || !_stream.heardSince(now_millis, LOST_MILLIS)) {
+    // (after a pause of this board longer than the unit waits, the unit has left)
+    if (own_pause >= HOST_SILENCE_MILLIS || _stream.stalled() || !_stream.heardSince(now_millis, LOST_MILLIS)) {
       beginSearch(now_millis);
       return SESSION_LOST;
     }
@@ -145,6 +147,8 @@ SessionEvent HostSession::poll(uint32_t now_millis) {
 UnitSession::UnitSession(Port& port, uint8_t* queue, size_t queue_size, const char* own_version)
     : _stream(port, queue, queue_size), _state(STATE_WAITING), _joined_at(0), _message_held(false),
       _max_message_len(0) {
+  // what the unit has to say waits as long as the unit itself does
+  _stream.setResendLimit((int)(HOST_SILENCE_MILLIS / RESEND_MILLIS));
   copyVersion(_own_version, own_version);
   memset(_host_version, 0, sizeof(_host_version));
 }
@@ -173,11 +177,21 @@ bool UnitSession::send(uint8_t type, const uint8_t* payload, size_t len) {
 }
 
 SessionEvent UnitSession::poll(uint32_t now_millis) {
+  uint32_t own_pause = _stream.notePass(now_millis, false);
+  if (_state != STATE_WAITING && own_pause >= LOST_MILLIS) {
+    // This board stood still for longer than the host waits: the host has given the session
+    // up, and what it sent before that is not to be carried out now.
+    bool was_connected = _state == STATE_CONNECTED;
+    leave();
+    if (was_connected) {
+      return SESSION_LOST;
+    }
+  }
   if (_message_held) {   // the message that came in together with the beginning of the session
     _message_held = false;
     return SESSION_MESSAGE;
   }
-  if (_state == STATE_CONNECTED && (_stream.stalled() || !_stream.heardSince(now_millis, LOST_MILLIS))) {
+  if (_state == STATE_CONNECTED && (_stream.stalled() || !_stream.heardSince(now_millis, HOST_SILENCE_MILLIS))) {
     leave();
     return SESSION_LOST;
   }

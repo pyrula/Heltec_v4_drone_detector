@@ -39,7 +39,10 @@ const uint8_t FIRST_MESSAGE_TYPE = 0x10;  // below: used by the stream itself
 const uint8_t RELIABLE_FLAG = 0x80;       // types with this bit must arrive
 
 const uint32_t RESEND_MILLIS = 150;       // no acknowledgement for this long: send again
-const int RESEND_LIMIT = 20;              // ... and after this many times the stream is stalled
+const int RESEND_LIMIT = 20;              // ... and after this many times the stream is stalled (see setResendLimit())
+// A main loop that stood still for longer than this (the Heltec while it rewrites its contact
+// file: 5 to 7 s) was not listening in that time: see Stream::notePass().
+const uint32_t OWN_PAUSE_MILLIS = 300;
 const uint32_t ALIVE_MILLIS = 1000;       // with keep-alive on: a frame goes out at least this often
 const int MAX_BYTES_PER_POLL = 2048;      // one poll() does not keep the main loop longer than this
 
@@ -60,6 +63,16 @@ public:
   // a message for the caller is in received(); call again, there may be more.
   bool poll(uint32_t now_millis);
   const Frame& received() const { return _decoder.frame(); }
+
+  // Call first in every pass of the main loop, before heardSince() is asked. Returns how long
+  // ago the pass before this one was (0 for the first). With 'forgive' a pause of this side
+  // (longer than OWN_PAUSE_MILLIS) does not count as silence of the other side, nor as time
+  // an acknowledgement is overdue: nobody was listening here.
+  uint32_t notePass(uint32_t now_millis, bool forgive);
+
+  // How often a message is sent again before the stream counts as stalled. A side that
+  // has to sit out long pauses of the other raises it.
+  void setResendLimit(int limit) { _resend_limit = limit; }
 
   void setKeepAlive(bool on) { _keep_alive = on; }
   void sendAlive(uint32_t now_millis);   // "still here", right now
@@ -91,6 +104,7 @@ private:
   bool _head_sent;
   uint32_t _head_sent_at;
   int _head_resends;
+  int _resend_limit;
   bool _stalled;
   uint32_t _resends;
 
@@ -103,6 +117,8 @@ private:
   bool _ever_heard;
   uint32_t _last_heard_at;
   bool _heard_in_session;
+  bool _passed;             // notePass() was called at least once
+  uint32_t _last_pass_at;
 
   FrameDecoder _decoder;
   uint8_t _encoded[MAX_ENCODED_FRAME];
