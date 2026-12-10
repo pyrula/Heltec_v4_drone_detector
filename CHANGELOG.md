@@ -62,6 +62,23 @@ All notable changes to this project are listed here. The format follows
   over Bluetooth only is reported about 3 s after it starts, with position and operator (46 of
   about 300 advertisements heard, all of them decoded). Remote ID over Bluetooth 5 Long Range
   (extended advertising) is not received yet: the prebuilt stack has no extended scan.
+- Detector unit, its program written by the Heltec: the Heltec's firmware now carries the
+  unit's program (`scripts\unit_build.cmd` packs it, the firmware build takes it in when it
+  is there; about 0.9 MB) and writes it into the unit over three more wires (GPIO43 and GPIO44
+  to the unit's first serial port, GPIO15 to its BOOT pin, 1 kOhm in each) through the
+  bootloader in the unit's ROM: no USB cable to the unit is needed, also not for a board
+  that holds nothing yet. The unit says which build of its program it runs (a digest, in its
+  answer to the Heltec's call; version 2 of the link); a unit with another build, or one
+  that does not answer on the link for 15 s but answers as a bootloader, gets the carried
+  program, checked after writing, and is started. At most three tries per run of the
+  Heltec (the third at the bootloader's own speed), each told with an alert; meanwhile and
+  after three failures the Heltec detects alone. A Heltec without a unit calls the
+  bootloader once (1.6 s) and says nothing. `unit` and `status` show the progress. PC tests
+  against a stand-in for the bootloader. Tried on the wired boards: a unit with an older
+  program replaced in 22 s; an erased unit programmed and at work 40 s after the Heltec's
+  start; a unit restarted in the middle of the writing: second try succeeds; a pause of the
+  Heltec's main loop of 7 s in the middle of the writing only delays it; the same program
+  on both sides: no writing, session at once.
 - The link sits out the pauses of the Heltec's main loop: MeshCore's rewriting of the contact
   file stops it for 5 to 7 s, which ended every session (and, three times in a row, switched
   the unit off). Now the host does not count its own standstill as silence of the unit, the

@@ -7,6 +7,7 @@
 // The radio: WiFi in both bands and Bluetooth advertisements (detector/Esp32Scanner).
 
 #include <Arduino.h>
+#include <esp_app_desc.h>
 #include <esp_system.h>
 #include <new>
 #include <stdarg.h>
@@ -190,6 +191,9 @@ bool build(unitlink::UnitReport& report) {
   unit_node.attachContext(context);
   unit_node.attachModules(switched, unitlink::SWITCHED_MODULE_COUNT);   // paused until the Heltec says who works
   unit_node.setReport(report);
+  // which build of this program runs: the Heltec takes only the one it carries, and writes
+  // that one into a unit that says another (the digest the build put into the application)
+  unit_node.setBuild(esp_app_get_description()->app_elf_sha256);
   node = &unit_node;
   return true;
 }
@@ -214,8 +218,11 @@ void setup() {
   if (!build(report)) {
     say("detector unit: NOT ENOUGH MEMORY, the unit stays silent");
   }
-  say("detector unit %s, reset reason %d, heap free %lu k, psram %lu k", MODULE_VERSION, (int)esp_reset_reason(),
-      (unsigned long)(ESP.getFreeHeap() / 1024), (unsigned long)(ESP.getPsramSize() / 1024));
+  const uint8_t* build_id = esp_app_get_description()->app_elf_sha256;
+  say("detector unit %s, build %02x%02x%02x%02x%02x%02x%02x%02x, reset reason %d, heap free %lu k, psram %lu k",
+      MODULE_VERSION, build_id[0], build_id[1], build_id[2], build_id[3], build_id[4], build_id[5], build_id[6],
+      build_id[7], (int)esp_reset_reason(), (unsigned long)(ESP.getFreeHeap() / 1024),
+      (unsigned long)(ESP.getPsramSize() / 1024));
 }
 
 void loop() {

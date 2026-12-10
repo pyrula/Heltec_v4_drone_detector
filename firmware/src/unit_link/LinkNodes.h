@@ -43,7 +43,8 @@ enum NodeEvent {
   NODE_NOTHING = 0,
   NODE_CONNECTED,
   NODE_LOST,
-  NODE_INCOMPATIBLE,   // (host only) a unit with another version of the link answered
+  NODE_INCOMPATIBLE,   // (host only) a unit answered that cannot be used: another version of the link,
+                       // or another program than the one expected (HostNode::unitHasOtherProgram())
   NODE_REPORT,         // (host only) the unit's self-test report has arrived, see HostNode::unitReport()
 };
 
@@ -110,8 +111,12 @@ public:
   // Hands a command over. False: no unit, or its queue is full (the command is not sent).
   bool sendCommand(const char* command, const char* args);
 
+  // Take only a unit that runs this build of its program (BUILD_ID_SIZE bytes); NULL: any.
+  void expectBuild(const uint8_t* build) { _session.expectBuild(build); }
+
   const char* unitVersion() const { return _session.unitVersion(); }
   uint8_t unitLinkVersion() const { return _session.unitLinkVersion(); }
+  bool unitHasOtherProgram() const { return _session.unitHasOtherProgram(); }
   // The self-test report of the unit of this session, once NODE_REPORT was returned.
   bool unitReported() const { return _reported; }
   // Is the module at this place of the attached list at work on the unit, as it last said?
@@ -174,6 +179,31 @@ public:
   virtual void rememberUnit(bool expected) = 0;
 };
 
+// The unit's program, in the Heltec's hands: a Heltec that carries it writes it into a unit
+// that holds none or another one. Implemented by UnitFlasher.
+enum ProgramStep : uint8_t {
+  PROGRAM_IDLE = 0,
+  PROGRAM_CALLING,     // the unit's bootloader is called; nothing has answered yet
+  PROGRAM_WRITING,     // it answered: the program is being written
+  PROGRAM_DONE,        // written, checked, and the unit restarted into it
+  PROGRAM_NO_ANSWER,   // no bootloader answered: no unit there, or not wired for this
+  PROGRAM_FAILED,      // see failure()
+};
+
+class UnitProgrammer {
+public:
+  virtual ~UnitProgrammer() { }
+  virtual const uint8_t* build() const = 0;   // of the program it writes, BUILD_ID_SIZE bytes
+  // Begins to write; 'attempt' counts from 1. False: it cannot (see failure()).
+  virtual bool start(uint32_t now_millis, int attempt) = 0;
+  // Call on every pass of the main loop while at work; does a little each time.
+  virtual ProgramStep loop(uint32_t now_millis) = 0;
+  virtual uint8_t percent() const = 0;        // how much has been written
+  virtual const char* failure() const = 0;
+};
+
+const uint8_t PROGRAM_TRIES = 3;   // per run of the Heltec
+
 // How the Heltec deals with its unit.
 //
 // A unit that is soldered in (UNIT_FIXED) is there or it is not. The Heltec looks for it
@@ -184,6 +214,13 @@ public:
 // that it is restarted by its enable pin (UnitPower). A session shorter than
 // UNIT_STABLE_MILLIS, and a restart the unit does not come back from, count as failures:
 // after 'give_up_after' of them in a row the unit is switched off until the Heltec restarts.
+//
+// A Heltec that carries the unit's program (UnitProgrammer) takes only a unit that runs
+// exactly that build. One that answers with another build, or with another version of the
+// link, gets the program written into it; so does - once the time to look for a unit has
+// passed without an answer - whatever answers as a bootloader on the programming wires:
+// a unit that holds no program yet. Meanwhile the Heltec works alone. At most
+// PROGRAM_TRIES times per run; when no bootloader answers, everything is as without this.
 //
 // A unit in a socket (UNIT_PLUGGABLE) can come and go at any time: the Heltec looks for it
 // always. One that keeps coming and going (a loose contact) would move the work back and
@@ -217,6 +254,11 @@ public:
 
   void attachPower(UnitPower& power) { _power = &power; }
   void attachMemory(UnitMemory& memory) { _memory = &memory; }
+  // This board carries the unit's program: only a unit that runs it is taken, others get it.
+  void attachProgrammer(UnitProgrammer& programmer) {
+    _programmer = &programmer;
+    _node.expectBuild(programmer.build());
+  }
 
   void help(cmdch::Reply& reply) override;
   bool handleCommand(const char* command, const char* args, cmdch::Reply& reply) override;
@@ -233,6 +275,7 @@ public:
   uint32_t connections() const { return _connections; }
   uint32_t losses() const { return _losses; }
   uint32_t restarts() const { return _restarts; }   // of the unit, by its enable pin
+  bool programming() const { return _state == UNIT_PROGRAMMING; }
   bool lookingForUnit() const { return _state == UNIT_AWAITED || _state == UNIT_LOST; }
 
 private:
@@ -243,8 +286,12 @@ private:
     UNIT_LOST,            // was connected; expected back
     UNIT_GIVEN_UP,        // does not answer, or failed too often: left alone until a restart
     UNIT_INCOMPATIBLE,
+    UNIT_PROGRAMMING,     // its program is being written into it
   };
 
+  bool startProgramming(uint32_t now_millis, bool unit_answered);
+  void programLoop(cmdch::CommandChannel& channel, uint32_t now_millis);
+  void tellIncompatible(cmdch::CommandChannel& channel, uint32_t now_millis);
   void unitLost(cmdch::CommandChannel& channel, uint32_t now_millis);
   void attemptFailed(cmdch::CommandChannel& channel, uint32_t now_millis);
   void restartUnit(uint32_t now_millis);
@@ -267,6 +314,12 @@ private:
   uint32_t _restarts;
   uint8_t _failed_in_a_row;
   uint32_t _hold_millis;    // (pluggable) the wait that began with the last loss
+  UnitProgrammer* _programmer;
+  uint8_t _program_tries;        // in this run
+  bool _program_for_answerer;    // a unit answered on the link with another program (else: nothing answered)
+  bool _program_told;            // the user was told that it is being written
+  bool _no_bootloader;           // no bootloader answered: not tried again in this run
+  bool _program_failed;          // given up after PROGRAM_TRIES
 };
 
 // The unit's end.
@@ -284,6 +337,8 @@ public:
   // here and now, resumed when a session is ready and paused again when it is lost. The
   // array must stay valid; at most MAX_SWITCHED_MODULES. Do not call their begin().
   void attachModules(cmdch::Module* const* modules, int count);
+  // The build of this program, told to every Heltec that calls (BUILD_ID_SIZE bytes).
+  void setBuild(const uint8_t* build) { _session.setBuild(build); }
   // What the self-test at the start found: sent to the Heltec whenever a session is ready.
   void setReport(const UnitReport& report) {
     _report = report;

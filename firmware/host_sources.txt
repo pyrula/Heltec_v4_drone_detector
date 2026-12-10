@@ -11,6 +11,7 @@ unit_link/LinkStream.cpp
 unit_link/LinkSession.cpp
 unit_link/LinkNodes.cpp
 unit_link/LinkFiles.cpp
+unit_link/UnitFlasher.cpp
 detector/DetectorModule.cpp
 detector/Tracker.cpp
 detector/DronePatterns.cpp

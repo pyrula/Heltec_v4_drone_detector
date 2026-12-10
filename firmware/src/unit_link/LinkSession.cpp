@@ -5,9 +5,11 @@
 namespace unitlink {
 
 // hello:  link version, longest message (2 bytes), version text
-// answer: link version, accepted (1) or not (0), version text
+// answer: link version, accepted (1) or not (0), build of the unit's program, version text
+//         (link version 1 had no build: the version text followed at once)
 static const size_t HELLO_FIXED_SIZE = 3;
-static const size_t ANSWER_FIXED_SIZE = 2;
+static const size_t ANSWER_HEAD_SIZE = 2;
+static const size_t ANSWER_FIXED_SIZE = ANSWER_HEAD_SIZE + BUILD_ID_SIZE;
 
 static void copyVersion(char dest[VERSION_TEXT_SIZE], const char* src) {
   memset(dest, 0, VERSION_TEXT_SIZE);
@@ -31,9 +33,19 @@ HostSession::HostSession(Port& port, uint8_t* queue, size_t queue_size, const ch
                          uint16_t max_message_len, uint8_t first_session)
     : _stream(port, queue, queue_size), _max_message_len(max_message_len),
       _next_session(first_session == 0 ? 1 : first_session), _started(false), _connected(false), _hello_at(0),
-      _unit_link_version(0), _incompatible_told(false), _holding(false), _hold_from(0), _hold_millis(0) {
+      _unit_link_version(0), _build_expected(false), _other_program(false), _incompatible_told(false),
+      _holding(false), _hold_from(0), _hold_millis(0) {
   copyVersion(_own_version, own_version);
   memset(_unit_version, 0, sizeof(_unit_version));
+  memset(_unit_build, 0, sizeof(_unit_build));
+  memset(_expected_build, 0, sizeof(_expected_build));
+}
+
+void HostSession::expectBuild(const uint8_t* build) {
+  _build_expected = build != NULL;
+  if (build != NULL) {
+    memcpy(_expected_build, build, BUILD_ID_SIZE);
+  }
 }
 
 void HostSession::holdOff(uint32_t now_millis, uint32_t millis) {
@@ -45,6 +57,7 @@ void HostSession::holdOff(uint32_t now_millis, uint32_t millis) {
   _hold_from = now_millis;
   _hold_millis = millis;
   if (was_holding && !_holding && _started) {
+    _incompatible_told = false;   // whoever answers now is looked at afresh
     beginSearch(now_millis);
   }
 }
@@ -101,17 +114,30 @@ SessionEvent HostSession::poll(uint32_t now_millis) {
   while (_stream.poll(now_millis)) {
     const Frame& frame = _stream.received();
     if (frame.type == MSG_HELLO_ACK) {
-      if (_connected || _holding || frame.len < ANSWER_FIXED_SIZE) {
+      if (_connected || _holding || frame.len < ANSWER_HEAD_SIZE) {
         continue;
       }
       uint8_t link_version = frame.payload[0];
       bool accepted = frame.payload[1] == 1;
-      if (accepted && link_version == LINK_VERSION) {
+      size_t fixed = link_version >= 2 ? ANSWER_FIXED_SIZE : ANSWER_HEAD_SIZE;
+      if (frame.len < fixed) {
+        continue;
+      }
+      uint8_t build[BUILD_ID_SIZE];
+      memset(build, 0, sizeof(build));
+      if (link_version >= 2) {
+        memcpy(build, &frame.payload[ANSWER_HEAD_SIZE], BUILD_ID_SIZE);
+      }
+      bool link_fits = accepted && link_version == LINK_VERSION;
+      bool program_fits = !_build_expected || memcmp(build, _expected_build, BUILD_ID_SIZE) == 0;
+      if (link_fits && program_fits) {
         if (frame.session != _stream.session()) {
           continue;   // the answer to a hello of an earlier search
         }
-        readVersion(_unit_version, &frame.payload[ANSWER_FIXED_SIZE], frame.len - ANSWER_FIXED_SIZE);
+        readVersion(_unit_version, &frame.payload[fixed], frame.len - fixed);
         _unit_link_version = link_version;
+        memcpy(_unit_build, build, sizeof(_unit_build));
+        _other_program = false;
         _incompatible_told = false;
         _connected = true;
         // The numbering starts here. (A host that restarted may name a session the unit was
@@ -121,14 +147,18 @@ SessionEvent HostSession::poll(uint32_t now_millis) {
         _stream.sendAlive(now_millis);   // shows the unit that its answer arrived
         return SESSION_CONNECTED;
       }
-      // a unit is there, but the two would not understand each other: told once per unit
+      // a unit is there, but the two would not understand each other, or it runs another
+      // program than this board carries for it: told once per unit
       char version[VERSION_TEXT_SIZE];
-      readVersion(version, &frame.payload[ANSWER_FIXED_SIZE], frame.len - ANSWER_FIXED_SIZE);
+      readVersion(version, &frame.payload[fixed], frame.len - fixed);
       bool same_as_told = _incompatible_told && link_version == _unit_link_version &&
-                          strcmp(version, _unit_version) == 0;
+                          strcmp(version, _unit_version) == 0 &&
+                          memcmp(build, _unit_build, BUILD_ID_SIZE) == 0;
       if (!same_as_told) {
         memcpy(_unit_version, version, sizeof(_unit_version));
         _unit_link_version = link_version;
+        memcpy(_unit_build, build, sizeof(_unit_build));
+        _other_program = link_fits && !program_fits;
         _incompatible_told = true;
         return SESSION_INCOMPATIBLE;
       }
@@ -150,13 +180,21 @@ UnitSession::UnitSession(Port& port, uint8_t* queue, size_t queue_size, const ch
   // what the unit has to say waits as long as the unit itself does
   _stream.setResendLimit((int)(HOST_SILENCE_MILLIS / RESEND_MILLIS));
   copyVersion(_own_version, own_version);
+  memset(_own_build, 0, sizeof(_own_build));
   memset(_host_version, 0, sizeof(_host_version));
+}
+
+void UnitSession::setBuild(const uint8_t* build) {
+  if (build != NULL) {
+    memcpy(_own_build, build, BUILD_ID_SIZE);
+  }
 }
 
 void UnitSession::sendAnswer(bool accepted) {
   uint8_t answer[ANSWER_FIXED_SIZE + VERSION_TEXT_SIZE];
   answer[0] = LINK_VERSION;
   answer[1] = accepted ? 1 : 0;
+  memcpy(&answer[ANSWER_HEAD_SIZE], _own_build, BUILD_ID_SIZE);
   size_t version_len = strlen(_own_version);
   memcpy(&answer[ANSWER_FIXED_SIZE], _own_version, version_len);
   _stream.send(MSG_HELLO_ACK, answer, ANSWER_FIXED_SIZE + version_len);

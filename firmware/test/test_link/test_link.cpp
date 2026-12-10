@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <random>
@@ -1724,6 +1725,7 @@ struct SwitchRig : det::PositionSource, det::TimeSource, unitlink::UnitPower, un
   }
   void startUnit() {
     unit.reset(new UnitBoard(unit_end, list, self_test_set ? &self_test : nullptr));
+    unit->node.setBuild(unit_build.data());
     hung = false;
     unit_started_at = now;
   }
@@ -1808,6 +1810,7 @@ struct SwitchRig : det::PositionSource, det::TimeSource, unitlink::UnitPower, un
   uint32_t hangs_after = 0;    // the unit's program stops this long after each start; 0: it does not
   uint32_t unit_started_at = 0;
   bool remembered = false;     // what the Heltec keeps across its restarts
+  std::vector<uint8_t> unit_build = std::vector<uint8_t>(unitlink::BUILD_ID_SIZE, 0);   // of the unit's program
   int memory_writes = 0;
   bool self_test_set = false;
   unitlink::UnitReport self_test = { unitlink::UNIT_RESET_POWER_ON, 0, 8192 };
@@ -2138,7 +2141,7 @@ TEST(LinkSwitch, AUnitOfAnotherLinkVersionIsNamedOnceAndTheBoardGoesOnWorking) {
   rig.type("det on");
 
   // the answer of a unit that speaks the next version of the link, built by hand
-  uint8_t answer[] = { (uint8_t)(unitlink::LINK_VERSION + 1), 0, '0', '.', '9', '.', '0' };
+  uint8_t answer[] = { (uint8_t)(unitlink::LINK_VERSION + 1), 0, 9, 9, 9, 9, 9, 9, 9, 9, '0', '.', '9', '.', '0' };
   uint8_t frame[unitlink::MAX_ENCODED_FRAME];
   size_t len = unitlink::encodeFrame(unitlink::MSG_HELLO_ACK, 0, 1, answer, sizeof(answer), frame, sizeof(frame));
   size_t before = rig.user.said.size();
@@ -2146,10 +2149,10 @@ TEST(LinkSwitch, AUnitOfAnotherLinkVersionIsNamedOnceAndTheBoardGoesOnWorking) {
     rig.unit_to_host.put(frame, len);
     rig.run(1000);
   }
-  EXPECT_EQ(Lines({ "Detector unit NOT used: its link version is 2, this board's is 1 (unit firmware 0.9.0). "
+  EXPECT_EQ(Lines({ "Detector unit NOT used: its link version is 3, this board's is 2 (unit firmware 0.9.0). "
                     "Update the older of the two." }),
             rig.alertsSince(before));
-  EXPECT_EQ("unit: NOT used, link version 2 (here 1)", rig.unitLine());
+  EXPECT_EQ("unit: NOT used, link version 3 (here 2)", rig.unitLine());
   EXPECT_TRUE(rig.board.detector_module.isRunning());
   EXPECT_FALSE(rig.board.detector_module.isPaused());
 }
@@ -2343,4 +2346,256 @@ TEST(LinkSwitch, AUnitThatDiesAfterWorkingWellIsRestartedThreeTimesAndThenGivenU
                     "detection continues on this board" }),
             rig.alertsSince(before));
   EXPECT_TRUE(rig.board.detector_module.isRunning());
+}
+
+/* ------------------------- the unit's program, written by the Heltec ------------------------- */
+
+namespace {
+
+const uint8_t CARRIED[unitlink::BUILD_ID_SIZE] = { 1, 2, 3, 4, 5, 6, 7, 8 };   // the build this Heltec carries
+const char WRITING_NOTICE[] =
+    "Detector unit: writing its program into it (try 1 of 3). Detection runs on this board meanwhile.";
+const char WRITTEN_NOTICE[] = "Detector unit: program written in 20 s, starting it";
+const char FAILURE[] = "the unit refused step 11 (7)";
+
+// Stands in for UnitFlasher: takes its time and ends the way the test says.
+class ScriptedProgrammer : public unitlink::UnitProgrammer {
+public:
+  const uint8_t* build() const override { return CARRIED; }
+  bool start(uint32_t now_millis, int attempt) override {
+    if (working) {
+      return false;
+    }
+    starts++;
+    attempts.push_back(attempt);
+    started_at = now_millis;
+    working = true;
+    if (on_start) {
+      on_start();
+    }
+    return true;
+  }
+  unitlink::ProgramStep loop(uint32_t now_millis) override {
+    if (!working) {
+      return last;
+    }
+    uint32_t elapsed = now_millis - started_at;
+    if (!bootloader_answers) {
+      if (elapsed < 1600) {
+        return unitlink::PROGRAM_CALLING;
+      }
+      working = false;
+      return last = unitlink::PROGRAM_NO_ANSWER;
+    }
+    if (elapsed < 400) {
+      return unitlink::PROGRAM_CALLING;
+    }
+    if (elapsed < 20000) {
+      return unitlink::PROGRAM_WRITING;
+    }
+    working = false;
+    if (failures_left > 0) {
+      failures_left--;
+      return last = unitlink::PROGRAM_FAILED;
+    }
+    if (on_done) {
+      on_done();
+    }
+    return last = unitlink::PROGRAM_DONE;
+  }
+  uint8_t percent() const override { return 50; }
+  const char* failure() const override { return FAILURE; }
+
+  bool bootloader_answers = true;
+  int failures_left = 0;
+  std::function<void()> on_start;
+  std::function<void()> on_done;
+  int starts = 0;
+  std::vector<int> attempts;
+  bool working = false;
+  uint32_t started_at = 0;
+  unitlink::ProgramStep last = unitlink::PROGRAM_IDLE;
+};
+
+// A Heltec that carries the unit's program.
+struct ProgramRig : SwitchRig {
+  ProgramRig() {
+    programmer.on_start = [this]() { stopUnit(); };   // the unit sits in its bootloader meanwhile
+    programmer.on_done = [this]() {                   // ... and starts what it was given
+      unit_build.assign(CARRIED, CARRIED + sizeof(CARRIED));
+      fitted = true;
+      startUnit();
+    };
+    unit_switch.attachProgrammer(programmer);
+  }
+  ScriptedProgrammer programmer;
+};
+
+}  // namespace
+
+TEST(LinkProgram, AUnitWithTheCarriedProgramIsTakenAsEver) {
+  ProgramRig rig;
+  rig.unit_build.assign(CARRIED, CARRIED + sizeof(CARRIED));
+  rig.boot();
+  rig.powerUnit();
+  rig.run(3000);
+  EXPECT_TRUE(contains(rig.alertsSince(0), CONNECTED_NOTICE));
+  EXPECT_EQ(0, rig.programmer.starts);
+  EXPECT_EQ(1u, rig.unit_switch.connections());
+}
+
+TEST(LinkProgram, AUnitWithAnotherProgramGetsTheCarriedOneAndIsTakenThen) {
+  ProgramRig rig;
+  rig.boot();
+  rig.type("det on");
+  size_t before = rig.user.said.size();
+  rig.powerUnit();   // its build is another one
+  rig.run(3000);
+
+  // it is not taken: the work stays here, and its program is being replaced
+  EXPECT_EQ(1, rig.programmer.starts);
+  EXPECT_EQ(0u, rig.unit_switch.connections());
+  EXPECT_TRUE(rig.unit_switch.programming());
+  EXPECT_TRUE(rig.board.detector_module.isRunning());
+  EXPECT_FALSE(rig.board.detector_module.isPaused());
+  EXPECT_EQ(Lines({ WRITING_NOTICE }), rig.alertsSince(before));
+  EXPECT_EQ("unit: its program is being written, try 1 of 3, 50%", rig.unitLine());
+  EXPECT_EQ(Lines({ "Detect is already ON" }), rig.type("det on"));   // answered by this board
+
+  rig.run(25000);
+  Lines alerts = rig.alertsSince(before);
+  ASSERT_GE(alerts.size(), 3u);
+  EXPECT_EQ(WRITTEN_NOTICE, alerts[1]);
+  EXPECT_EQ(CONNECTED_NOTICE, alerts[2]);
+  EXPECT_EQ(1u, rig.unit_switch.connections());
+  EXPECT_EQ(1, rig.programmer.starts);
+  EXPECT_TRUE(rig.board.detector_module.isPaused());   // the unit works now
+  EXPECT_TRUE(rig.remembered);
+}
+
+TEST(LinkProgram, ABoardWithoutAUnitCallsTheBootloaderOnceAndSaysNothing) {
+  ProgramRig rig;
+  rig.programmer.bootloader_answers = false;
+  rig.boot();
+  rig.type("det on");
+  size_t before = rig.user.said.size();
+  rig.run(60000);
+  EXPECT_EQ(Lines(), rig.alertsSince(before));
+  EXPECT_EQ(1, rig.programmer.starts);
+  EXPECT_EQ("unit: none", rig.unitLine());
+  EXPECT_FALSE(rig.unit_switch.lookingForUnit());
+  EXPECT_TRUE(rig.board.detector_module.isRunning());
+  EXPECT_FALSE(rig.remembered);
+}
+
+TEST(LinkProgram, AUnitWithoutAnyProgramIsGivenOneAfterTheSearch) {
+  ProgramRig rig;
+  rig.boot();
+  size_t before = rig.user.said.size();
+  // nothing answers on the link (the unit holds no program), but its bootloader does
+  rig.run(unitlink::UNIT_FIXED.search_millis - 1000);
+  EXPECT_EQ(0, rig.programmer.starts);
+  rig.run(2000);
+  EXPECT_EQ(1, rig.programmer.starts);
+  rig.run(25000);
+  Lines alerts = rig.alertsSince(before);
+  ASSERT_GE(alerts.size(), 3u);
+  EXPECT_EQ(WRITING_NOTICE, alerts[0]);
+  EXPECT_EQ(WRITTEN_NOTICE, alerts[1]);
+  EXPECT_EQ(CONNECTED_NOTICE, alerts[2]);
+  EXPECT_TRUE(rig.remembered);
+  EXPECT_EQ(std::vector<int>({ 1 }), rig.programmer.attempts);
+}
+
+TEST(LinkProgram, AFailedTryIsFollowedByAnother) {
+  ProgramRig rig;
+  rig.programmer.failures_left = 1;
+  rig.boot();
+  size_t before = rig.user.said.size();
+  rig.powerUnit();
+  rig.run(50000);
+  Lines alerts = rig.alertsSince(before);
+  ASSERT_GE(alerts.size(), 4u);
+  EXPECT_EQ(WRITING_NOTICE, alerts[0]);
+  EXPECT_EQ("Detector unit: writing its program into it (try 2 of 3). Detection runs on this board meanwhile.",
+            alerts[1]);
+  EXPECT_EQ(WRITTEN_NOTICE, alerts[2]);
+  EXPECT_EQ(CONNECTED_NOTICE, alerts[3]);
+  EXPECT_EQ(std::vector<int>({ 1, 2 }), rig.programmer.attempts);
+}
+
+TEST(LinkProgram, AfterThreeFailedTriesTheBoardWorksAloneAndSaysWhy) {
+  ProgramRig rig;
+  rig.programmer.failures_left = 5;
+  rig.boot();
+  rig.type("det on");
+  size_t before = rig.user.said.size();
+  rig.powerUnit();
+  rig.run(120000);
+  Lines alerts = rig.alertsSince(before);
+  ASSERT_EQ(4u, alerts.size());
+  EXPECT_EQ("Detector unit: writing its program into it (try 3 of 3). Detection runs on this board meanwhile.",
+            alerts[2]);
+  EXPECT_EQ("Detector unit: writing its program FAILED 3 times (the unit refused step 11 (7)): detection runs on "
+            "this board until it restarts",
+            alerts[3]);
+  EXPECT_EQ(std::vector<int>({ 1, 2, 3 }), rig.programmer.attempts);
+  EXPECT_EQ("unit: writing its program FAILED (the unit refused step 11 (7))", rig.unitLine());
+  EXPECT_FALSE(rig.enabled);   // held in reset: it neither draws its current nor talks
+  EXPECT_TRUE(rig.board.detector_module.isRunning());
+  EXPECT_FALSE(rig.board.detector_module.isPaused());
+  rig.run(120000);
+  EXPECT_EQ(4u, rig.alertsSince(before).size());   // said once
+}
+
+TEST(LinkProgram, AUnitThatWasThereAndAnswersNeitherWayIsMissedAsBefore) {
+  ProgramRig rig;
+  rig.remembered = true;
+  rig.programmer.bootloader_answers = false;
+  rig.boot();
+  size_t before = rig.user.said.size();
+  rig.run(90000);
+  EXPECT_EQ(Lines({ "Detector unit does not answer: detection runs on this board. "
+                    "If the unit was removed: unit forget" }),
+            rig.alertsSince(before));
+  EXPECT_EQ(1, rig.programmer.starts);
+}
+
+TEST(LinkProgram, AUnitWithAnotherProgramOnABoardWithoutTheProgrammingWiresIsNamedOnce) {
+  ProgramRig rig;
+  rig.programmer.bootloader_answers = false;
+  rig.programmer.on_start = nullptr;   // the unit knows nothing of it and goes on answering
+  rig.boot();
+  rig.type("det on");
+  size_t before = rig.user.said.size();
+  rig.powerUnit();
+  rig.run(60000);
+  EXPECT_EQ(Lines({ "Detector unit NOT used: its program (0.6.0) is not the one this board works with, and "
+                    "could not be replaced. Detection runs on this board." }),
+            rig.alertsSince(before));
+  EXPECT_EQ("unit: NOT used, another program (0.6.0)", rig.unitLine());
+  EXPECT_EQ(1, rig.programmer.starts);
+  EXPECT_TRUE(rig.board.detector_module.isRunning());
+  EXPECT_FALSE(rig.board.detector_module.isPaused());
+}
+
+TEST(LinkSession, TheUnitSaysTheBuildOfItsProgramAndTheHostCanInsistOnOne) {
+  Bench bench;
+  const uint8_t build[unitlink::BUILD_ID_SIZE] = { 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8 };
+  const uint8_t other[unitlink::BUILD_ID_SIZE] = { 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8 };
+  bench.startHost();
+  bench.startUnit();
+  bench.unit->setBuild(build);
+  bench.host->expectBuild(other);
+  bench.run(5000);
+  EXPECT_EQ(Story({ "incompatible" }), bench.host_story);   // told once, however often it answers
+  EXPECT_TRUE(bench.host->unitHasOtherProgram());
+  EXPECT_EQ(0, memcmp(build, bench.host->unitBuild(), sizeof(build)));
+  EXPECT_FALSE(bench.host->connected());
+
+  bench.host->expectBuild(build);
+  bench.host->holdOff(bench.now, 1000);   // (looking anew, as after the unit was given its program)
+  bench.run(3000);
+  EXPECT_EQ(Story({ "incompatible", "connected" }), bench.host_story);
+  EXPECT_FALSE(bench.host->unitHasOtherProgram());
 }

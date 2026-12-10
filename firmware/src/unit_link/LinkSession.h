@@ -21,7 +21,12 @@
 
 namespace unitlink {
 
-const uint8_t LINK_VERSION = 1;          // raised when the two sides would no longer understand each other
+const uint8_t LINK_VERSION = 2;          // raised when the two sides would no longer understand each other
+
+// What tells one build of the unit's program from another: the first bytes of a digest of
+// it. The unit says its own in its answer to the hello; a Heltec that carries the unit's
+// program takes only a unit that runs exactly that one.
+const size_t BUILD_ID_SIZE = 8;
 
 const uint8_t MSG_HELLO = 0x10;          // host -> unit
 const uint8_t MSG_HELLO_ACK = 0x11;      // unit -> host
@@ -47,7 +52,8 @@ enum SessionEvent {
   SESSION_NOTHING = 0,
   SESSION_CONNECTED,      // a session began: messages can be sent
   SESSION_LOST,           // the session ended; whatever was queued is dropped
-  SESSION_INCOMPATIBLE,   // (host only) a unit answered that speaks another version of the link
+  SESSION_INCOMPATIBLE,   // (host only) a unit answered that speaks another version of the link, or
+                          // runs another program than the one expected
   SESSION_MESSAGE,        // a message of the user is in message()
 };
 
@@ -74,9 +80,16 @@ public:
   void holdOff(uint32_t now_millis, uint32_t millis);
   bool holdingOff() const { return _holding; }
 
+  // Take only a unit whose program is this build (BUILD_ID_SIZE bytes, copied); NULL: any.
+  void expectBuild(const uint8_t* build);
+
   // The unit that answered last (after SESSION_CONNECTED or SESSION_INCOMPATIBLE).
   const char* unitVersion() const { return _unit_version; }
   uint8_t unitLinkVersion() const { return _unit_link_version; }
+  // The build of its program (zeros from a unit that does not say) and, after
+  // SESSION_INCOMPATIBLE, whether that was what kept it from being taken.
+  const uint8_t* unitBuild() const { return _unit_build; }
+  bool unitHasOtherProgram() const { return _other_program; }
 
   const Stream& stream() const { return _stream; }
 
@@ -93,6 +106,10 @@ private:
   uint32_t _hello_at;
   char _unit_version[VERSION_TEXT_SIZE];
   uint8_t _unit_link_version;
+  uint8_t _unit_build[BUILD_ID_SIZE];
+  bool _build_expected;
+  uint8_t _expected_build[BUILD_ID_SIZE];
+  bool _other_program;
   bool _incompatible_told;
   bool _holding;
   uint32_t _hold_from;
@@ -103,6 +120,9 @@ private:
 class UnitSession {
 public:
   UnitSession(Port& port, uint8_t* queue, size_t queue_size, const char* own_version);
+
+  // The build of this program (BUILD_ID_SIZE bytes, copied), told to every host that calls.
+  void setBuild(const uint8_t* build);
 
   SessionEvent poll(uint32_t now_millis);
 
@@ -128,6 +148,7 @@ private:
 
   Stream _stream;
   char _own_version[VERSION_TEXT_SIZE];
+  uint8_t _own_build[BUILD_ID_SIZE];
   State _state;
   uint32_t _joined_at;
   bool _message_held;

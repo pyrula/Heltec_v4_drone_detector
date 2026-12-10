@@ -221,7 +221,8 @@ UnitSwitch::UnitSwitch(HostNode& node, const char* const* commands, int command_
     : RemoteCommands(node, commands, command_count), _policy(policy), _power(NULL), _memory(NULL),
       _state(UNIT_AWAITED), _started(false), _expected(false), _now(0), _since(0), _attempt_at(0),
       _restart_due(false), _in_reset(false), _reset_at(0), _connections(0), _losses(0), _restarts(0),
-      _failed_in_a_row(0), _hold_millis(0) {
+      _failed_in_a_row(0), _hold_millis(0), _programmer(NULL), _program_tries(0),
+      _program_for_answerer(false), _program_told(false), _no_bootloader(false), _program_failed(false) {
 }
 
 // (pluggable) How long the Heltec keeps the work after this many short sessions in a row.
@@ -333,7 +334,11 @@ void UnitSwitch::giveUp(cmdch::CommandChannel& channel, uint32_t now_millis) {
   _in_reset = false;
   _state = UNIT_GIVEN_UP;
   _since = now_millis;
-  if (_connections > 0) {
+  if (_program_failed) {
+    channel.alert("Detector unit: writing its program FAILED %u times (%s): detection runs on this board "
+                  "until it restarts",
+                  (unsigned)_program_tries, _programmer->failure());
+  } else if (_connections > 0) {
     channel.alert("Detector unit FAILED %u times in a row: switched off until this board restarts, "
                   "detection continues on this board",
                   (unsigned)_failed_in_a_row);
@@ -352,6 +357,99 @@ void UnitSwitch::attemptFailed(cmdch::CommandChannel& channel, uint32_t now_mill
     giveUp(channel, now_millis);
   } else {
     restartUnit(now_millis);
+  }
+}
+
+// The unit's program is written into it. False: not possible, or tried often enough.
+bool UnitSwitch::startProgramming(uint32_t now_millis, bool unit_answered) {
+  if (_programmer == NULL || _no_bootloader || _program_tries >= PROGRAM_TRIES) {
+    return false;
+  }
+  if (!_programmer->start(now_millis, _program_tries + 1)) {
+    return false;
+  }
+  _program_tries++;
+  _program_for_answerer = unit_answered;
+  _program_told = false;
+  _node.holdOff(now_millis, HOLD_FOREVER);   // nobody is called meanwhile
+  _restart_due = false;
+  _in_reset = false;
+  _state = UNIT_PROGRAMMING;
+  _since = now_millis;
+  return true;
+}
+
+void UnitSwitch::tellIncompatible(cmdch::CommandChannel& channel, uint32_t now_millis) {
+  _state = UNIT_INCOMPATIBLE;
+  _since = now_millis;
+  if (_policy.search_millis > 0) {
+    _node.holdOff(now_millis, HOLD_FOREVER);   // it is soldered in: no other one will answer
+  }
+  if (_node.unitHasOtherProgram()) {
+    channel.alert("Detector unit NOT used: its program (%s) is not the one this board works with, and "
+                  "could not be replaced. Detection runs on this board.",
+                  _node.unitVersion());
+  } else {
+    channel.alert("Detector unit NOT used: its link version is %u, this board's is %u (unit firmware %s). "
+                  "Update the older of the two.",
+                  (unsigned)_node.unitLinkVersion(), (unsigned)LINK_VERSION, _node.unitVersion());
+  }
+}
+
+void UnitSwitch::programLoop(cmdch::CommandChannel& channel, uint32_t now_millis) {
+  switch (_programmer->loop(now_millis)) {
+    case PROGRAM_WRITING:
+      if (!_program_told) {
+        _program_told = true;
+        channel.alert("Detector unit: writing its program into it (try %u of %u). Detection runs on this "
+                      "board meanwhile.",
+                      (unsigned)_program_tries, (unsigned)PROGRAM_TRIES);
+      }
+      break;
+    case PROGRAM_DONE:
+      channel.alert("Detector unit: program written in %u s, starting it",
+                    (unsigned)((now_millis - _since) / 1000));
+      if (!_expected) {
+        _expected = true;   // there is a unit: from now on it is missed when it does not answer
+        if (_memory != NULL) {
+          _memory->rememberUnit(true);
+        }
+      }
+      _state = UNIT_AWAITED;
+      _since = now_millis;
+      _attempt_at = now_millis;
+      _node.holdOff(now_millis, 0);
+      break;
+    case PROGRAM_NO_ANSWER:
+      // nothing there that could be programmed: everything goes on as without a programmer
+      _no_bootloader = true;
+      _program_tries--;
+      if (_program_for_answerer) {
+        tellIncompatible(channel, now_millis);
+        break;
+      }
+      _since = now_millis;
+      if (_expected) {
+        _state = UNIT_AWAITED;
+        _node.holdOff(now_millis, 0);
+        attemptFailed(channel, now_millis);
+      } else {
+        _state = UNIT_ABSENT;   // this board has no unit: nothing more to look for (nobody is called any more)
+      }
+      break;
+    case PROGRAM_FAILED:
+    case PROGRAM_IDLE:
+      if (_program_tries >= PROGRAM_TRIES || !_programmer->start(now_millis, _program_tries + 1)) {
+        _program_failed = true;
+        giveUp(channel, now_millis);
+        break;
+      }
+      _program_tries++;
+      _program_told = false;   // the next try is told again
+      _since = now_millis;
+      break;
+    case PROGRAM_CALLING:
+      break;
   }
 }
 
@@ -418,14 +516,13 @@ void UnitSwitch::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
         unitLost(channel, now_millis);
         break;
       case NODE_INCOMPATIBLE:
-        _state = UNIT_INCOMPATIBLE;
-        _since = now_millis;
-        if (_policy.search_millis > 0) {
-          _node.holdOff(now_millis, HOLD_FOREVER);   // it is soldered in: no other one will answer
+        if (_state == UNIT_PROGRAMMING) {
+          break;
         }
-        channel.alert("Detector unit NOT used: its link version is %u, this board's is %u (unit firmware %s). "
-                      "Update the older of the two.",
-                      (unsigned)_node.unitLinkVersion(), (unsigned)LINK_VERSION, _node.unitVersion());
+        // a board that carries the unit's program writes it into the unit
+        if (!startProgramming(now_millis, true)) {
+          tellIncompatible(channel, now_millis);
+        }
         break;
       case NODE_REPORT:
         if (unitReportAbnormal(_node.unitReport())) {
@@ -439,6 +536,10 @@ void UnitSwitch::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     }
   }
 
+  if (_state == UNIT_PROGRAMMING) {
+    programLoop(channel, now_millis);
+    return;
+  }
   if (_state != UNIT_AWAITED && _state != UNIT_LOST) {
     return;
   }
@@ -456,6 +557,10 @@ void UnitSwitch::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     return;
   }
   if (_policy.search_millis > 0 && now_millis - _attempt_at >= _policy.search_millis) {
+    // nothing answers on the link: a unit without a program answers as a bootloader
+    if (_state == UNIT_AWAITED && startProgramming(now_millis, false)) {
+      return;
+    }
     if (_expected) {
       attemptFailed(channel, now_millis);
     } else {
@@ -490,16 +595,26 @@ void UnitSwitch::describe(char* dest, size_t dest_size) const {
         snprintf(dest, dest_size, "unit: lost %s ago, losses: %u", since, (unsigned)_losses);
       }
       break;
+    case UNIT_PROGRAMMING:
+      snprintf(dest, dest_size, "unit: its program is being written, try %u of %u, %u%%",
+               (unsigned)_program_tries, (unsigned)PROGRAM_TRIES, (unsigned)_programmer->percent());
+      break;
     case UNIT_GIVEN_UP:
-      if (_connections > 0) {
+      if (_program_failed) {
+        snprintf(dest, dest_size, "unit: writing its program FAILED (%s)", _programmer->failure());
+      } else if (_connections > 0) {
         snprintf(dest, dest_size, "unit: OFF after %u failures in a row", (unsigned)_failed_in_a_row);
       } else {
         snprintf(dest, dest_size, "unit: does NOT answer");
       }
       break;
     case UNIT_INCOMPATIBLE:
-      snprintf(dest, dest_size, "unit: NOT used, link version %u (here %u)", (unsigned)_node.unitLinkVersion(),
-               (unsigned)LINK_VERSION);
+      if (_node.unitHasOtherProgram()) {
+        snprintf(dest, dest_size, "unit: NOT used, another program (%s)", _node.unitVersion());
+      } else {
+        snprintf(dest, dest_size, "unit: NOT used, link version %u (here %u)",
+                 (unsigned)_node.unitLinkVersion(), (unsigned)LINK_VERSION);
+      }
       break;
   }
 }
