@@ -228,6 +228,9 @@ void DetectorModule::resume(bool work) {
 }
 
 bool DetectorModule::describeState(char* text, size_t size) const {
+  if (_paused) {
+    return false;   // the work is on the detector unit, which tells its state itself
+  }
   snprintf(text, size, "det %s", _running ? "ON" : "OFF");
   return true;
 }

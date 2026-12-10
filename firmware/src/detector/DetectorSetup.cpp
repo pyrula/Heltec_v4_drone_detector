@@ -134,6 +134,28 @@ static SpiffsFiles& storedFiles() {
   return files;
 }
 
+static NodePosition& ownPosition() {
+  static NodePosition position;
+  return position;
+}
+
+static NodeClock& ownClock() {
+  static NodeClock clock;
+  return clock;
+}
+
+det::BlobFiles* moduleFiles() {
+  return &storedFiles();
+}
+
+det::PositionSource* nodePosition() {
+  return &ownPosition();
+}
+
+det::TimeSource* nodeClock() {
+  return &ownClock();
+}
+
 // The radio is one; the drone detector and the WiFi guard share it, and the limit on
 // alerts as well.
 static det::RadioShare& radioShare() {
@@ -160,11 +182,9 @@ cmdch::Module* setupDetectorModule() {
 
   static det::RadioUser radio(radioShare(), RADIO_USER_DETECTOR, true);
   static det::SealedStore settings_store(storedFiles(), store_work, det::STORE_WORK_SIZE);
-  static NodePosition node_position;
-  static NodeClock node_clock;
   static det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
   static det::DetectorModule* detector_module =
-      createForGood<det::DetectorModule>(radio, settings_store, tracker, node_position, node_clock);
+      createForGood<det::DetectorModule>(radio, settings_store, tracker, ownPosition(), ownClock());
   if (detector_module == NULL) {
     return NULL;
   }
@@ -198,6 +218,18 @@ cmdch::Module* setupDetectorModule() {
 }
 
 cmdch::Module* setupGuardModule() {
+  return NULL;
+}
+
+det::BlobFiles* moduleFiles() {
+  return NULL;
+}
+
+det::PositionSource* nodePosition() {
+  return NULL;
+}
+
+det::TimeSource* nodeClock() {
   return NULL;
 }
 

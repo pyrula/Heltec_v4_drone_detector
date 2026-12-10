@@ -679,6 +679,9 @@ void GuardModule::resume(bool work) {
 }
 
 bool GuardModule::describeState(char* text, size_t size) const {
+  if (_paused) {
+    return false;   // the work is on the detector unit, which tells its state itself
+  }
   snprintf(text, size, "guard %s", _running ? "ON" : "OFF");
   return true;
 }

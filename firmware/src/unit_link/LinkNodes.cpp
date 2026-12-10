@@ -257,6 +257,24 @@ static bool sameWord(const char* text, const char* word) {
   return *text == 0;
 }
 
+bool UnitSwitch::describeState(char* text, size_t size) const {
+  if (_state != UNIT_CONNECTED || size == 0) {
+    return false;   // the modules of this board speak for themselves
+  }
+  text[0] = 0;
+  size_t used = 0;
+  for (int i = 0; i < _command_count; i++) {
+    int written = snprintf(text + used, size - used, "%s%s %s", i > 0 ? ", " : "", _commands[i],
+                           _node.unitWorks(i) ? "ON" : "OFF");
+    if (written < 0 || (size_t)written >= size - used) {
+      text[used] = 0;
+      break;
+    }
+    used += (size_t)written;
+  }
+  return used > 0;
+}
+
 void UnitSwitch::help(cmdch::Reply& reply) {
   if (_expected || _connections > 0) {   // a board that never had a unit shows nothing of it
     reply.line("unit - detector unit state; unit forget");

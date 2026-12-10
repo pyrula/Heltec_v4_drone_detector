@@ -29,6 +29,13 @@ All notable changes to this project are listed here. The format follows
   last restarted, memory, WiFi in each band, Bluetooth) and a finding is told with an alert. New
   command `unit`. (A unit in a socket that keeps coming and going is left alone for 30 s to
   5 minutes instead: an idea for later, requirement C-12.)
+- Detector unit, in the Heltec's firmware: the link runs on a serial port of its own (GPIO47 and
+  GPIO48, 921600 b/s) with the unit's enable pin on GPIO33, which the Heltec only pulls low or
+  lets go of. `status` gains a line about the unit on a board that has one, and its line of
+  states shows `det` and `guard` as they are on the unit while the unit does their work. A board
+  without a unit calls for one for 15 s after its start and then behaves as before. Tried on the
+  hardware so far: the wires (no error in 500 frames each at up to 4000000 b/s, restart by the
+  enable pin) and the calls of a Heltec without a unit; the unit's own program is not there yet.
 
 ### Changed
 

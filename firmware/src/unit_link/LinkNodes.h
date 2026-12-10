@@ -114,6 +114,8 @@ public:
   uint8_t unitLinkVersion() const { return _session.unitLinkVersion(); }
   // The self-test report of the unit of this session, once NODE_REPORT was returned.
   bool unitReported() const { return _reported; }
+  // Is the module at this place of the attached list at work on the unit, as it last said?
+  bool unitWorks(int index) const { return ((_unit_work >> index) & 1) != 0; }
   const UnitReport& unitReport() const { return _report; }
   // Alerts the unit's modules raised about what they watch for (as cmdch::Module::alertCount()
   // counts them), since this firmware started.
@@ -153,8 +155,6 @@ public:
 
 protected:
   HostNode& _node;
-
-private:
   const char* const* _commands;
   int _command_count;
 };
@@ -221,6 +221,11 @@ public:
   void help(cmdch::Reply& reply) override;
   bool handleCommand(const char* command, const char* args, cmdch::Reply& reply) override;
   void loop(cmdch::CommandChannel& channel, uint32_t now_millis) override;
+  // While a unit works: the states of the modules it stands in for, as they are on the unit
+  // ("det ON, guard OFF"); the paused modules of this board say nothing of themselves then.
+  // Takes the command words for the modules' names: they must be in the order of the modules
+  // attached to the node.
+  bool describeState(char* text, size_t size) const override;
 
   // One line for 'status', e.g. "unit: 0.6.0, connected 2h 10m" or "unit: lost 12s ago, losses: 1".
   void describe(char* dest, size_t dest_size) const;

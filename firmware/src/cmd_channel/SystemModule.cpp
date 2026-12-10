@@ -10,6 +10,9 @@
 #include "ModuleVersion.h"
 #include "MyMesh.h"   // the_mesh, board, radio_driver, FIRMWARE_VERSION
 #include "TwinFileHooks.h"
+#ifdef WITH_DETECTOR_UNIT
+  #include "../unit_link/UnitSetup.h"
+#endif
 
 #ifdef ESP32
   #include <Preferences.h>
@@ -231,6 +234,14 @@ void SystemModule::status(cmdch::Reply& reply) {
       reply.line(states);
     }
   }
+#ifdef WITH_DETECTOR_UNIT
+  {
+    char unit_line[120];   // where the detection runs, on a board that has (had) a detector unit
+    if (describeUnit(unit_line, sizeof(unit_line))) {
+      reply.line(unit_line);
+    }
+  }
+#endif
   reply.printf("up %ud %02u:%02u, bat %.2f V", (unsigned)days, (unsigned)hours, (unsigned)minutes,
                board.getBattMilliVolts() / 1000.0f);
   bool unusual;

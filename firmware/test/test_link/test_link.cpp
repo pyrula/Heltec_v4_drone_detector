@@ -1807,6 +1807,31 @@ TEST(LinkSwitch, WithoutAUnitTheBoardWorksAsItAlwaysDid) {
   EXPECT_TRUE(rig.board.detector_module.isRunning());
 }
 
+TEST(LinkSwitch, TheStateLineForStatusLooksTheSameWhereverTheWorkIs) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("det on");
+  char states[64];
+  rig.host_channel.describeStates(states, sizeof(states));
+  EXPECT_STREQ("det ON, guard OFF", states);
+
+  rig.powerUnit();
+  rig.run(3000);
+  ASSERT_TRUE(rig.board.detector_module.isPaused());
+  rig.host_channel.describeStates(states, sizeof(states));
+  EXPECT_STREQ("det ON, guard OFF", states) << "told by the unit now";
+
+  rig.type("guard on", 1500);   // carried out on the unit, which reports its state at once
+  rig.host_channel.describeStates(states, sizeof(states));
+  EXPECT_STREQ("det ON, guard ON", states);
+
+  rig.unplugUnit();
+  rig.run(4000);
+  ASSERT_FALSE(rig.board.detector_module.isPaused());
+  rig.host_channel.describeStates(states, sizeof(states));
+  EXPECT_STREQ("det ON, guard ON", states) << "the board's own modules again";
+}
+
 TEST(LinkSwitch, AUnitTakesTheWorkOverAndTheBoardTakesItBack) {
   SwitchRig rig;
   rig.boot();
