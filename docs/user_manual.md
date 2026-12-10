@@ -1,0 +1,473 @@
+# User manual
+
+For the owner of a Heltec V4 that already runs MeshCore with this module (version 0.6.0). How to
+build and flash it is in the [README](../README.md); how it is built inside, with every limit and
+measurement, in the [requirements](requirements.md). Polish version:
+[user_manual_pl.md](user_manual_pl.md).
+
+1. [What the device does](#1-what-the-device-does)
+2. [First steps](#2-first-steps)
+3. [Drone detection](#3-drone-detection)
+4. [WiFi attack detection](#4-wifi-attack-detection)
+5. [Saving battery](#5-saving-battery)
+6. [The status report](#6-the-status-report)
+7. [After a restart](#7-after-a-restart)
+8. [When something is not as expected](#8-when-something-is-not-as-expected)
+9. [All commands](#9-all-commands)
+
+## 1. What the device does
+
+The board stays what it was: a MeshCore companion that works with the MeshCore app on the phone.
+The module adds two watchers that use the board's WiFi and Bluetooth radio, which MeshCore itself
+does not need:
+
+- **`det` – drone detection.** It listens for the Remote ID that drones broadcast (identifier,
+  position, height, position of the pilot) and for WiFi networks typical of drones.
+- **`guard` – WiFi attack detection.** It recognises forced disconnections, floods of fake
+  networks, "karma" transmitters, known attack tools and somebody pretending to be a network you
+  chose to watch.
+
+Both only listen: the module never transmits on WiFi and sends no Bluetooth scan requests. Both
+work without the phone: what they find waits in the message queue and shows on the board's screen.
+
+What it cannot do:
+
+| Not detected | Why |
+|---|---|
+| Drones that broadcast Remote ID only in the 5 GHz band, or only over Bluetooth 5 Long Range | the board's radio is 2.4 GHz, Bluetooth 4 reception |
+| Drones without Remote ID that use their own radio link (DJI OcuSync, FPV, ELRS) | the WiFi/Bluetooth chip cannot receive such signals |
+| Attacks on 5 GHz networks, passive eavesdropping, jamming | nothing to hear on 2.4 GHz WiFi |
+
+Reception was tried with a test transmitter and reference frames, not with a real drone or a real
+attack tool. The range has not been measured.
+
+## 2. First steps
+
+### The command channel
+
+After the first start with this firmware a channel named **`NodeCmd`** appears in the app, next to
+your other channels. It is a private line between the app and your own board:
+
+- What you type there is carried out as a command. It is **not** transmitted over LoRa.
+- Answers and alerts arrive on the same channel, from the sender `node`.
+- Commands are taken only from your connected app, never from the radio.
+- Letter case does not matter, and a leading `/` or `!` is accepted: `det on`, `Det On` and
+  `/det on` are the same.
+
+Try it:
+
+```
+> ping
+node: pong
+> help
+node: Commands:
+      help - this list
+      ping - check the channel
+      ...
+```
+
+`testalert` sends a trial alert after 10 s (`testalert 30`: after 30 s). Disconnect the app in the
+meantime to see how an alert shows on the board's screen and waits for the phone.
+
+### Where alerts go
+
+| The phone is | What happens to an alert |
+|---|---|
+| connected | it arrives on `NodeCmd` at once |
+| disconnected | it shows on the board's screen and waits in MeshCore's message queue; the app fetches it at the next connection |
+
+At most 6 alerts go out per minute, for drones and attacks together, so that a busy place cannot
+fill the queue. Nothing is dropped for good: what did not fit goes out a little later.
+
+### A sensible first setup
+
+```
+> det autostart on
+> guard autostart on
+> det on
+> guard on
+```
+
+With autostart both watchers start by themselves after every restart (a few seconds after the
+board). Without it they are off after a restart: listening all the time costs current.
+
+Set the position of the board in the app (or let its GPS find it): alerts about drones then give
+the distance and the direction.
+
+## 3. Drone detection
+
+### Switching it on
+
+| Command | Effect |
+|---|---|
+| `det on`, `det off` | start and stop listening |
+| `det autostart on` / `off` | start by itself after a restart (default: off) |
+| `det` | the state |
+
+```
+> det
+node: detect ON, autostart on, running 2h 10m
+      wifi: 51260 frames, 21200 beacons, 9/s
+      ble: 187780 adverts, 18/s
+      rid: 0 decoded, 0 rejected
+      now: 0 drones | alerts: 0
+      queue: peak 3 of 256
+```
+
+- `wifi`, `ble`: how much was received and examined so far, and how much per second now. Numbers
+  that grow mean the radio hears.
+- `rid`: Remote ID messages read, and messages rejected as damaged.
+- `now`: drones followed at this moment; `alerts`: alerts sent since the start.
+
+### A drone with Remote ID
+
+```
+node: DRONE 1581F5FJD239N00A (RID WiFi+BLE) rssi -71
+      drone 52.22970,21.01220 height 84 m, 6.0 m/s
+      310 m NE (42°) of you | pilot 450 m N (355°)
+```
+
+| Part | Meaning |
+|---|---|
+| `1581F5FJD239N00A` | the identifier the drone broadcasts (its serial number or a registration). `noID-…` with part of its address: the identifier has not been heard yet |
+| `RID WiFi+BLE` | how it was heard: `WiFi`, `BLE` or both |
+| `rssi -71` | signal strength in dBm; closer to zero is stronger. −40 is very near, −90 at the edge of reception |
+| `drone …, height …, … m/s` | position, height above the take-off point and speed, as the drone says them |
+| `310 m NE (42°) of you` | distance and direction from the board to the drone: compass point and bearing (0° north, clockwise). Shown when the board knows its own position |
+| `pilot …` or `takeoff …` | the same for the pilot, or for the take-off point, whichever the drone broadcasts |
+
+The data is what the drone declares about itself; it can be false. The signal strength is the
+board's own measurement.
+
+While the drone is heard, a short update comes once a minute, and a note when it is gone (90 s
+without a signal):
+
+```
+node: DRONE 1581F5FJD239N00A: 180 m E (93°), height 60 m, rssi -64
+node: DRONE 1581F5FJD239N00A lost after 4m 10s, closest 120 m
+```
+
+`det update 120` changes the interval of the updates (10–3600 s), `det update off` switches them
+off; the first alert and the "lost" note always come.
+
+### A possible drone
+
+Some drones have no Remote ID but are controlled over WiFi. The module knows the network names
+and the makers of such models (DJI, Ryze Tello, Parrot, Skydio, 3DR, camera toys):
+
+```
+node: POSSIBLE DRONE: WiFi "TELLO-5A3F21" (DJI Tello) rssi -58
+node: POSSIBLE DRONE: hidden WiFi 60:60:1F:12:34:56 (maker DJI) rssi -70
+node: POSSIBLE DRONE "TELLO-5A3F21": rssi -52 (was -58), 2m 05s
+node: POSSIBLE DRONE "TELLO-5A3F21" lost after 49s, strongest rssi -50
+```
+
+"Possible", because any device of such a maker and any network named like a drone match. There
+is no position: a signal that grows stronger is the only hint that it comes closer.
+
+- `det possible off` switches these alerts off (Remote ID is not affected).
+- A permanent false source, such as a neighbour's camera from a drone maker: find its number on
+  `det list`, then `det ignore <number>`. `det ignore` shows the ignored ones (up to 8),
+  `det ignore clear` empties the list.
+
+### Lists
+
+```
+> det list
+node: 1. 1581F5FJD239N00A 180 m E (93°), height 60 m, rssi -64, 2s ago
+      2. possible "TELLO-5A3F21" (DJI Tello) rssi -58, 5s ago
+> det list 1
+node: 1581F5FJD239N00A multirotor, airborne
+      RID WiFi+BLE ch 6, rssi -64, tracked 3m 12s, last 2s ago
+      drone 52.22970,21.01220 height 60 m, 6.0 m/s, 93 deg
+      pilot 52.22850,21.01100
+      180 m E (93°) of you | pilot 450 m N (355°)
+      operator FRA-OP-1234567
+> det log
+node: 1s ago 1581F5FJD239N00A, still here, closest 120 m
+      2m 20s ago possible "TELLO-5A3F21" for 49s
+```
+
+- `det list` – what is heard now (up to 8 objects); `det list <n>` – everything known about one.
+- `det log` – the latest 5 detections, also those from the time the phone was away;
+  `det log all` – all 20 that are kept; `det log clear` empties it. The log survives a restart
+  and a loss of power. Entries from before a restart show their age when the board's clock is
+  set (from the phone or GPS), otherwise `before restart:`.
+
+### Checking that it works
+
+`det selftest` passes stored sample frames through the whole path, from the decoder to the
+alert, without using the radio:
+
+```
+> det selftest
+node: selftest OK
+      ble ok, wifi beacon ok, wifi nan ok
+      damaged frame rejected
+      possible drone ok
+      sample alert:
+      ...
+```
+
+It does not check the radio. For that, look at the `wifi` and `ble` counters of `det`: they must
+grow.
+
+### Less used
+
+| Command | Effect |
+|---|---|
+| `det wifi off`, `det ble off` (and `on`) | listen with one of the two only; at least one stays on |
+| `det ch` | WiFi frames received per channel |
+
+The settings (autostart, update interval, possible drones, choice of radio, ignore list) are
+stored and survive a restart. `det on` itself is not stored: that is what autostart is for.
+
+## 4. WiFi attack detection
+
+### Switching it on
+
+| Command | Effect |
+|---|---|
+| `guard on`, `guard off` | start and stop |
+| `guard autostart on` / `off` | start by itself after a restart (default: off) |
+| `guard` | the state |
+| `guard list` | attacks going on now and attack tools nearby |
+
+`guard` and `det` are independent: the radio listens while at least one of them is on.
+
+```
+> guard
+node: guard ON, autostart on, running 2h 10m
+      disconnect frames: 12 (0 to all devices), repeats: 9
+      networks heard: 43, most sharing a clock: 1
+      attacks now: 0 | tools nearby: 0 | alerts: 0
+      watched networks: 2
+```
+
+A few disconnect frames are normal: routers send them too. `(learning)` after `networks heard`
+means the first 30 s, in which the guard gets to know the surroundings.
+
+### What the alerts mean
+
+Every alert says what happens, to which network or from which address, on which channel and how
+strong the signal is. An attack that goes on is mentioned again every 5 minutes
+(`WIFI ATTACK goes on: …`); 30 s after it stopped a summary comes (`WIFI ATTACK over: …`).
+
+| Alert begins with | What is happening | What you can do |
+|---|---|---|
+| `WIFI ATTACK: deauth flood on <address> ch 6, 14 frames in 2 s, …` | Somebody sends frames that throw devices off the network with that address. The usual first step of capturing a WiFi password, or plain disruption | If it is your network: expect dropped connections. Routers and devices with "protected management frames" (part of WPA3, optional in WPA2) ignore such frames |
+| `WIFI ATTACK: network flood, 28 new networks in 3 s, …` or `… 12 networks from one transmitter, …` | One device announces dozens of networks that do not exist | A nuisance; do not connect to networks you do not know |
+| `WIFI ATTACK: fake networks, like ESP32 Marauder (…), 8 networks, …` | A few fake networks with the fingerprint of a known tool | as above |
+| `WIFI ATTACK: karma, <address> gives 5 network names, …` | One transmitter answers to every network name that phones nearby ask for, so that they connect to it by themselves | Switch off automatic joining of open networks you used once; do not log in anywhere over a network that "appeared by itself" |
+| `WIFI ATTACK: evil twin of "<your network>": …` | Somebody announces a network under the name of one you watch (see below) | Do not type the WiFi password into anything that asks for it; check which transmitter your devices are on |
+| `WIFI TOOL: Pwnagotchi nearby, …`, `WIFI TOOL: network "pwned" …` | A known attack tool shows itself: a Pwnagotchi, or the network a tool sets up under its default name | Somebody nearby carries such a tool; by itself it is not an attack |
+
+Details that can follow in an alert:
+
+- `to all devices`, `both ways`, `from the network`: whom the disconnections were addressed to.
+- `reason 7`: the reason code written in the frames.
+- `like aireplay-ng`, `like ESP32 Marauder`: what the frames look like. A hint, not proof: it
+  names the pattern, not the sender.
+- `e.g. "TEST-FLOOD-026"`: one of the names heard.
+- `open (yours: WPA2)`, `WPA2 like yours`: how the twin is protected compared with your network.
+
+The module cannot tell where the transmitter is; the signal strength is all there is.
+
+### Watching your own network
+
+The guard can watch up to 4 networks for an "evil twin": a transmitter that uses the same name
+to lure your devices. For each one it remembers the name, the addresses of its transmitters (up
+to 8: router, repeaters, mesh points) and how it is protected.
+
+1. Stand where the board will work and scan:
+
+   ```
+   > guard scan
+   node: Scanning for 10 s: the list follows
+   node: 1. "HomeNet" ch 6, -34, WPA2
+         2. "Cafe" ch 11, -50, WPA2, 2 transmitters
+         3. "Guest" ch 2, -63, open
+         guard watch <number> to watch one
+   ```
+
+2. Choose yours by its number:
+
+   ```
+   > guard watch 1
+   node: Watching "HomeNet": WPA2, 1 transmitter
+   ```
+
+3. `guard watch` without a number shows the watched networks, `guard unwatch <n>` removes one.
+
+From then on an alert comes when the name is announced by a transmitter that was not there, when
+a known transmitter suddenly announces weaker protection, or when a known address is heard from
+two devices in turns.
+
+**After you change your network** – a new router, an added repeater or mesh point, a changed
+security setting – take the network in anew, or its new parts will be reported:
+
+```
+> guard learn 1
+node: Learning "HomeNet" anew: listening for 10 s
+node: Learned "HomeNet": WPA2, 2 transmitters
+```
+
+Scan and learn at a moment without alerts: they take in whatever announces the name then. A scan
+listens for 10 s on hopping channels, so a weak transmitter can be missed; if the number of
+transmitters looks too small, run `guard learn` again. Only the 2.4 GHz band is heard: the 5 GHz
+side of your router is neither learned nor watched. A hidden network cannot be watched.
+
+The list of other people's networks is shown only on `guard scan` and is not stored.
+
+### When an alert can be false
+
+- A router that disconnects a device by itself sends a few such frames. The thresholds are set
+  above that, but a false alert is possible.
+- On the move through a town new networks appear all the time; many at once can pass for a flood.
+- Your own network after a change that the guard was not told about (`guard learn`).
+- An access point that announces ten or more networks from one radio, or four or more names
+  under one address, would be reported as a flood or as karma.
+
+## 5. Saving battery
+
+Measured at the board's USB port (5 V), Bluetooth firmware, GNSS module fitted:
+
+| State | Current |
+|---|---|
+| companion alone | 109 mA |
+| `det on`, `guard on` | 149 mA |
+| companion alone, GNSS off | 85 mA |
+| `det on`, `guard on`, GNSS off | 123 mA |
+| `det on`, `guard on`, GNSS off, LoRa off | 108 mA |
+
+What can be switched off:
+
+- **GNSS** (24 mA): in the MeshCore app, in the settings of the board. Set the position by hand
+  then, so that drone alerts keep their distances.
+- **LoRa** (15 mA), when you need the detector and not the communicator:
+
+  | Command | Effect |
+  |---|---|
+  | `lora off` | the LoRa radio sleeps: no mesh traffic at all. The phone connection, `NodeCmd`, `det` and `guard` work as before |
+  | `lora on` | back on, without a restart |
+  | `lora` | the state, and how much was not sent meanwhile |
+  | `lora autostart off` / `on` | whether LoRa is on after a restart (default: on) |
+
+  While LoRa is off nothing is received: messages sent to you in that time are lost to this
+  board. A message you send from the app is refused at once; the app shows an error and
+  `NodeCmd` says `LoRa is OFF: message NOT sent. 'lora on' switches LoRa on`.
+
+- **Detection itself** (39 mA): `det off` and `guard off` when it is not needed.
+
+A LoRa transmission at 22 dBm draws about 570 mA for half a second. The time of work on a
+battery has not been measured yet.
+
+## 6. The status report
+
+```
+> status
+node: module 0.6.0 | MeshCore v1.19.0 (3 Dec 2026)
+      LoRa ON, det ON, guard ON
+      up 0d 09:15, bat 4.12 V
+      last restart: power on
+      previous run: at least 2d 03h, heap min 47 k, stack min 4332, alerts 0
+      noise -92 dBm, last rx -98 dBm / snr 6.5
+      rx 1520 (err 14), tx 31, tx air 16 s
+      contacts 181, unread queue 0
+      saves: contacts 3 (copy b, 3.9 s), channels 0 (copy a)
+      heap free 53 k, min 47 k | stack min 4552
+      psram free 1887 k of 2045 k
+```
+
+| Line | Meaning |
+|---|---|
+| `module … \| MeshCore …` | version of this module and of the MeshCore firmware it is built into |
+| `LoRa ON, det ON, guard ON` | what is switched on now |
+| `up …, bat …` | time since the start; battery voltage |
+| `last restart` | why the board last started: `power on` (also the reset button and a firmware upload), `supply voltage dropped (brownout)`, `firmware crash`, `watchdog (firmware hung)`, … |
+| `previous run` | how the run before that restart went: its length, the least free memory and stack, the number of alerts. Noted every quarter of an hour, hence "at least" |
+| `noise`, `last rx` | LoRa: noise level, signal of the last packet. With LoRa off this line says so instead |
+| `rx`, `tx`, `tx air` | LoRa packets received (with errors), sent, and the time on air |
+| `contacts`, `unread queue` | MeshCore's contacts; messages waiting for the phone |
+| `saves` | how often contacts and channels were saved since the start, which of the two copies is current, how long the last save took |
+| `heap`, `stack`, `psram` | free memory. Internal memory (`heap`) is the scarce one: it should stay above 40 k |
+
+## 7. After a restart
+
+The board tells on `NodeCmd` what it started with:
+
+```
+node: Detect started after reboot: wifi scanning, ble scanning
+node: Guard started after reboot
+node: LoRa started after reboot
+```
+
+- `det` and `guard` start by themselves only with their autostart on.
+- With `lora autostart off` the message is
+  `LoRa is OFF (lora autostart off): no mesh traffic. 'lora on' switches it on`.
+- After a restart that should not happen (voltage drop, crash, watchdog) one alert names the
+  cause: `Module restarted: supply voltage dropped (brownout)`.
+- `Stored contacts: a restart cut the last save short. The copy from before that save is in use.`
+  – the restart came while MeshCore was writing its contact list. Nothing is damaged: the list
+  from before that save is used.
+
+What is kept across a restart and a loss of power: all settings of `det`, `guard` and `lora`,
+the ignore list, the watched networks, the detection log, and the summary of the previous run.
+Counters start from zero.
+
+## 8. When something is not as expected
+
+| What you see | What to do |
+|---|---|
+| No `NodeCmd` channel in the app | It is created at the first start of this firmware: reconnect the app so that it reads the channels again |
+| `Unknown command '…'. Send 'help'.` | A typing error, or the message went to `NodeCmd` by mistake |
+| `Busy: a command was dropped, send it again.` | Several commands came faster than they could be carried out: send it again |
+| An answer comes late | MeshCore pauses for a few seconds whenever it saves its contact list; the command is carried out after that |
+| `Detect NOT started: …`, `wifi: unavailable (…)`, `ble: unavailable (…)` | The radio did not start; the text in brackets says why. `det off`, `det on`; if it stays, restart the board |
+| No alert about a drone you can see | Is `det` on (`status`)? Do the counters of `det` grow? Does the drone broadcast Remote ID on 2.4 GHz at all (see chapter 1)? `det selftest` checks the rest |
+| An alert without distance and direction | The board does not know where it is: set the position in the app or wait for GPS |
+| First `DRONE noID-…`, then the same drone with its identifier | The first Bluetooth message carried no identifier yet; the two become one object |
+| Several alerts at once after connecting the phone | They waited in the queue while the phone was away |
+| `evil twin` alerts about your own network | The network changed (repeater, new router, security setting): `guard learn <n>` |
+| `LoRa is OFF: message NOT sent` | `lora on` |
+| `storage: a damaged file was ignored`, `(NOT saved: storage error)` | A stored file of the module could not be read or written; the defaults are in use. Set the setting again; if it repeats, flash the firmware again |
+| `heap min` in `status` below 40 k | Internal memory is running short: please report it in the project's issues, with the whole `status` |
+| `last restart: supply voltage dropped (brownout)` | The power supply gave way: another charger, cable or battery |
+
+## 9. All commands
+
+Typed on the `NodeCmd` channel.
+
+| Command | What it does |
+|---|---|
+| `help` | the list of commands |
+| `ping` | answers `pong` |
+| `status` | the report of chapter 6 |
+| `testalert [seconds]` | a trial alert after that time (default 10 s) |
+| **Drone detection** | |
+| `det` | state and counters |
+| `det on`, `det off` | start, stop |
+| `det autostart on\|off` | start after a restart |
+| `det list` | drones heard now |
+| `det list <n>` | everything about drone `n` of the list |
+| `det log`, `det log all`, `det log clear` | the latest 5 detections; all 20; empty the log |
+| `det update <seconds>\|off` | interval of the updates about a drone (10–3600 s, default 60) |
+| `det possible on\|off` | alerts about WiFi networks that look like a drone |
+| `det ignore <n>`, `det ignore`, `det ignore clear` | do not report possible drone `n` any more; the ignored ones; empty that list |
+| `det selftest` | check of the decoder and of the alert |
+| `det wifi on\|off`, `det ble on\|off` | listen with one radio source only |
+| `det ch` | WiFi frames per channel |
+| **WiFi attack detection** | |
+| `guard` | state and counters |
+| `guard on`, `guard off` | start, stop |
+| `guard autostart on\|off` | start after a restart |
+| `guard list` | attacks going on now, attack tools nearby |
+| `guard scan` | the WiFi networks heard now (the list comes after 10 s) |
+| `guard watch <n>` | watch network `n` of the last scan |
+| `guard watch` | the watched networks |
+| `guard unwatch <n>` | stop watching network `n` |
+| `guard learn <n>` | take watched network `n` in anew |
+| **LoRa** | |
+| `lora` | state |
+| `lora on`, `lora off` | LoRa radio on, off (off saves battery; no mesh traffic) |
+| `lora autostart on\|off` | LoRa on after a restart (default on) |

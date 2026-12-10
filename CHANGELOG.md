@@ -7,6 +7,13 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- User manual, in English (`docs/user_manual.md`) and Polish (`docs/user_manual_pl.md`): the
+  command channel, drone detection and WiFi attack detection with their alerts explained,
+  watching a network step by step, saving battery, the `status` report line by line, what
+  happens after a restart, what to do when something is not as expected, and all commands.
+
 ## [0.6.0] - 2026-12-09
 
 ### Added
