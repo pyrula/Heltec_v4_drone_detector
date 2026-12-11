@@ -51,8 +51,11 @@
 // What the serial driver holds while the main loop is busy elsewhere.
 #define UNIT_RX_BUFFER 4096
 #define UNIT_TX_BUFFER 2048
-// ... and while the unit's program is written: more than one frame of the bootloader's.
-#define UNIT_BOOT_TX_BUFFER 4096
+// ... and while the unit's program is written: one frame of the bootloader's at its longest
+// (unitlink::BOOT_FRAME_SIZE, 2098 bytes) fits in; the bootloader's answers are a few dozen
+// bytes. This is internal memory, which a board that detects meanwhile is short of.
+#define UNIT_BOOT_TX_BUFFER 2304
+#define UNIT_BOOT_RX_BUFFER 512
 
 // UART0 is the board's own console pins and UART1 is MeshCore's GPS: the third one.
 static HardwareSerial unit_serial(2);
@@ -126,13 +129,15 @@ public:
 extern "C" const uint8_t unit_image_start[];
 extern "C" const uint8_t unit_image_end[];
 
+static_assert(UNIT_BOOT_TX_BUFFER >= unitlink::BOOT_FRAME_SIZE, "a whole frame must fit the driver's buffer");
+
 // The wires to the unit's bootloader. The serial port is taken from the link for the time.
 class UnitBootWires : public unitlink::BootPort {
 public:
   void open(uint32_t speed) override {
     line_with_bootloader = true;
     unit_serial.end();
-    unit_serial.setRxBufferSize(UNIT_RX_BUFFER);
+    unit_serial.setRxBufferSize(UNIT_BOOT_RX_BUFFER);
     unit_serial.setTxBufferSize(UNIT_BOOT_TX_BUFFER);
     unit_serial.begin(speed, SERIAL_8N1, PIN_UNIT_BOOT_RX, PIN_UNIT_BOOT_TX);
   }
