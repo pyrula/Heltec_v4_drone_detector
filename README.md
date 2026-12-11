@@ -16,6 +16,9 @@ addition:
 
 The module only listens – it transmits nothing over WiFi or Bluetooth.
 
+How to use it: the **[user manual](docs/user_manual.md)**
+([po polsku](docs/user_manual_pl.md)).
+
 ## Dependency: MeshCore
 
 This project does **not** contain MeshCore code. The firmware is made of two parts:
@@ -66,7 +69,7 @@ On Linux and macOS: the manual steps from the integration guide and `bash script
 | `firmware\meshcore\` | the joint with MeshCore: pinned version, patch, PlatformIO environments file |
 | `scripts\` | setup, building, flashing, tests |
 | `tools\` | test tools: talking to the module over USB, a test transmitter on a second Heltec, code analysis |
-| `docs\` | requirements and the state of the project, the guide to integrating with MeshCore |
+| `docs\` | the user manual (English and Polish), requirements and the state of the project, the guide to integrating with MeshCore |
 | `meshcore\`, `third_party\`, `build\` | fetched or created by the scripts, outside the repository |
 
 ## The module's commands
@@ -93,8 +96,9 @@ start).
 | `lora`, `lora on\|off` | state of the LoRa radio; switching it off to save battery (no mesh traffic meanwhile) and on again |
 | `lora autostart on\|off` | LoRa on after a restart (on by default) |
 
-The full description of how it works, the requirements and the known limitations:
-[docs/requirements.md](docs/requirements.md).
+What the answers and alerts look like and what they mean: the
+[user manual](docs/user_manual.md). The full description of how it works, the requirements and
+the known limitations: [docs/requirements.md](docs/requirements.md).
 
 ## Current drawn
 
