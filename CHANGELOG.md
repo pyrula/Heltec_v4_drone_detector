@@ -7,6 +7,15 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-11
+
+### Added
+
+- User manual, in English (`docs/user_manual.md`) and Polish (`docs/user_manual_pl.md`): the
+  command channel, drone detection and WiFi attack detection with their alerts explained,
+  watching a network step by step, saving battery, the `status` report line by line, what
+  happens after a restart, what to do when something is not as expected, and all commands.
+
 ## [0.6.0] - 2026-12-09
 
 ### Added
@@ -187,6 +196,7 @@ The first numbered version. Built with MeshCore `companion-v1.19.0` for the Helt
 - The public documentation is in English; `docs/wymagania.md` became `docs/requirements.md` and
   `docs/integracja_meshcore.md` became `docs/meshcore_integration.md`.
 
+[0.6.1]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.6.1
 [0.6.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.6.0
 [0.5.1]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.5.1
 [0.5.0]: https://github.com/pyrula/Heltec_v4_drone_detector/releases/tag/v0.5.0
