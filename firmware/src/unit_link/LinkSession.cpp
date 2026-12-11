@@ -62,6 +62,19 @@ void HostSession::holdOff(uint32_t now_millis, uint32_t millis) {
   }
 }
 
+void HostSession::close(uint32_t now_millis) {
+  if (!_connected) {
+    return;
+  }
+  _connected = false;
+  _stream.setKeepAlive(false);
+  _stream.reset(_next_session);   // what is queued is dropped; what still arrives belongs to an old session
+  _next_session = _next_session == 0xFF ? 1 : (uint8_t)(_next_session + 1);
+  _holding = true;
+  _hold_from = now_millis;
+  _hold_millis = HOLD_FOREVER;
+}
+
 // Every search is for a new session: whatever is still on its way from an earlier one is
 // told apart by its number.
 void HostSession::beginSearch(uint32_t now_millis) {

@@ -272,6 +272,15 @@ void MirrorUnit::pump(UnitSession& session) {
   }
 }
 
+bool MirrorUnit::allSent() const {
+  for (int file = 0; file < _count; file++) {
+    if (_slots[file].dirty || _slots[file].remove_pending) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool MirrorUnit::handle(const Frame& frame) {
   if (frame.type == MSG_FILES_DONE) {
     _synced = _usable;

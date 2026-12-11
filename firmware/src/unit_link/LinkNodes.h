@@ -34,6 +34,9 @@ const uint8_t MSG_UNIT_STATE = 0x23;                // unit -> host, sent once: 
                                                     // alerts raised in this session (4 bytes)
 
 const uint8_t MSG_UNIT_REPORT = RELIABLE_FLAG | 0x24;   // unit -> host, when it is ready: what its self-test found
+const uint8_t MSG_REST = RELIABLE_FLAG | 0x25;          // host -> unit: nothing to do, the power is about to be cut:
+                                                        // store what is not stored yet
+const uint8_t MSG_REST_READY = RELIABLE_FLAG | 0x26;    // unit -> host: all of it is stored and on its way
 
 const size_t UNIT_STATE_SIZE = 5;
 const int MAX_SWITCHED_MODULES = 8;                 // one bit each
@@ -46,6 +49,7 @@ enum NodeEvent {
   NODE_INCOMPATIBLE,   // (host only) a unit answered that cannot be used: another version of the link,
                        // or another program than the one expected (HostNode::unitHasOtherProgram())
   NODE_REPORT,         // (host only) the unit's self-test report has arrived, see HostNode::unitReport()
+  NODE_REST_READY,     // (host only) the unit has stored everything: its power can be cut, see HostNode::rest()
 };
 
 // What the unit found when it tested itself at its start, before it answered the Heltec.
@@ -111,6 +115,19 @@ public:
   // Hands a command over. False: no unit, or its queue is full (the command is not sent).
   bool sendCommand(const char* command, const char* args);
 
+  // A unit with nothing to do is switched off, in three steps. askToRest(): the unit stores
+  // what it has not stored yet and answers; NODE_REST_READY arrives behind the last piece of
+  // its files (false: no session, or the queue is full). rest(): the session is ended from
+  // this side and nobody is called; the modules of this board stay paused - there is nothing
+  // to do - and its radio stays off. wake(): the unit is called again, and the session that
+  // follows begins with nobody at work, as the last one ended. giveUpRest(): the unit did
+  // not come back, the modules of this board take over (not at work).
+  bool askToRest();
+  void rest(uint32_t now_millis);
+  void wake(uint32_t now_millis);
+  void giveUpRest();
+  bool resting() const { return _resting; }
+
   // Take only a unit that runs this build of its program (BUILD_ID_SIZE bytes); NULL: any.
   void expectBuild(const uint8_t* build) { _session.expectBuild(build); }
 
@@ -143,6 +160,7 @@ private:
   uint8_t _unit_work;   // which modules work on the unit, as it last said
   bool _reported;
   UnitReport _report;
+  bool _resting;        // the session was ended by rest(): the modules here are paused, with nothing to do
 };
 
 // A module for the Heltec's command channel: while a unit is connected it takes the
@@ -159,6 +177,8 @@ public:
   uint32_t alertCount() const override { return _node.alertsFromUnit(); }
 
 protected:
+  bool handsOver(const char* command) const;   // is it one of the command words?
+
   HostNode& _node;
   const char* const* _commands;
   int _command_count;
@@ -221,6 +241,16 @@ const uint8_t PROGRAM_TRIES = 3;   // per run of the Heltec
 // UNIT_STABLE_MILLIS, and a restart the unit does not come back from, count as failures:
 // after 'give_up_after' of them in a row the unit is switched off until the Heltec restarts.
 //
+// A unit with nothing to do is switched off (UnitPolicy::rest_after_millis, and only with a
+// UnitPower): when none of its modules is at work or about to start, and no command for them
+// has come for that long, the Heltec has it store everything, ends the session and holds its
+// enable pin low. The unit draws next to nothing then. The modules of the Heltec stay paused
+// meanwhile, with nothing to do either. The next command for the modules lets go of the pin
+// and is kept until the unit is back, a few seconds later, and carried out there: the
+// answers are the unit's, as always. Nothing of this is told to the user; 'unit' and 'status'
+// show it. A unit that does not come back within UNIT_WAKE_MILLIS is a lost unit: the
+// Heltec's modules take over and the kept commands are carried out here.
+//
 // A Heltec that carries the unit's program (UnitProgrammer) takes only a unit that runs
 // exactly that build. One that answers with another build, or with another version of the
 // link, gets the program written into it; so does - once the time to look for a unit has
@@ -237,16 +267,20 @@ struct UnitPolicy {
   uint32_t search_millis;   // how long a unit is looked for after the start and after a restart of it; 0: always
   uint8_t give_up_after;    // failures in a row that end it; 0: never, the unit is held off instead
   uint32_t first_search_millis;   // the same on a board that never had a unit (0: as search_millis)
+  uint32_t rest_after_millis;     // a unit with nothing to do for this long is switched off; 0: never
 };
 // (5 s, one call of the unit's bootloader of 1.6 s: over before the modules' own start 8 s after the board's)
-const UnitPolicy UNIT_FIXED = { 15000, 3, 5000 };
-const UnitPolicy UNIT_PLUGGABLE = { 0, 0, 0 };
+const UnitPolicy UNIT_FIXED = { 15000, 3, 5000, 30000 };
+const UnitPolicy UNIT_PLUGGABLE = { 0, 0, 0, 0 };
 
 const uint32_t UNIT_STABLE_MILLIS = 5 * 60 * 1000;
 const uint32_t UNIT_GRACE_MILLIS = 2000;    // a silent unit may come back by itself for this long
 const uint32_t UNIT_RESET_MILLIS = 100;     // how long its enable pin is held low
 const uint32_t UNIT_FIRST_HOLD_MILLIS = 30 * 1000;
 const uint32_t UNIT_MAX_HOLD_MILLIS = 5 * 60 * 1000;
+const uint32_t UNIT_REST_ANSWER_MILLIS = 5000;   // a unit asked to store everything answers within this
+const uint32_t UNIT_WAKE_MILLIS = 10000;         // a unit that was switched off is back within this
+const int UNIT_HELD_COMMANDS = 2;                // commands kept for a unit that is waking up
 
 // RemoteCommands that also runs the link: add this one to the Heltec's command channel
 // (before the modules it stands in for) and nothing else has to call HostNode::loop().
@@ -283,6 +317,8 @@ public:
   uint32_t connections() const { return _connections; }
   uint32_t losses() const { return _losses; }
   uint32_t restarts() const { return _restarts; }   // of the unit, by its enable pin
+  uint32_t rests() const { return _rests; }         // times the unit was switched off with nothing to do
+  bool asleep() const { return _state == UNIT_ASLEEP; }
   bool programming() const { return _state == UNIT_PROGRAMMING; }
   bool lookingForUnit() const { return _state == UNIT_AWAITED || _state == UNIT_LOST; }
 
@@ -295,8 +331,14 @@ private:
     UNIT_GIVEN_UP,        // does not answer, or failed too often: left alone until a restart
     UNIT_INCOMPATIBLE,
     UNIT_PROGRAMMING,     // its program is being written into it
+    UNIT_ASLEEP,          // switched off with nothing to do
+    UNIT_WAKING,          // let go of again for a command; not yet back
   };
 
+  void restLoop(uint32_t now_millis);
+  void fallAsleep(uint32_t now_millis);
+  void holdCommand(const char* command, const char* args, cmdch::Reply& reply);
+  void wakeFailed(cmdch::CommandChannel& channel, uint32_t now_millis);
   bool startProgramming(uint32_t now_millis, bool unit_answered);
   void programLoop(cmdch::CommandChannel& channel, uint32_t now_millis);
   void tellIncompatible(cmdch::CommandChannel& channel, uint32_t now_millis);
@@ -329,6 +371,13 @@ private:
   bool _program_told;            // the user was told that it is being written
   bool _no_bootloader;           // no bootloader answered: not tried again in this run
   bool _program_failed;          // given up after PROGRAM_TRIES
+  uint32_t _quiet_since;         // since when the unit has had nothing to do and no command came
+  bool _rest_asked;              // the unit was asked to store everything; its answer is awaited
+  uint32_t _rest_asked_at;
+  bool _rest_refused;            // it did not answer that: left on for the rest of this session
+  uint32_t _rests;
+  int _held_count;               // commands kept for the unit that is waking up
+  char _held[UNIT_HELD_COMMANDS][cmdch::MAX_COMMAND_LEN + 1];
 };
 
 // The unit's end.
@@ -393,6 +442,8 @@ private:
   bool _report_set;
   UnitReport _report;
   uint32_t _alerts_at_ready;   // what the modules had counted when this session became ready
+  bool _resting;        // the Heltec is about to cut the power: the modules are paused, their data stored
+  bool _rest_told;      // ... and the Heltec was told that all of it is on its way
   bool _state_reported;
   uint8_t _state_work;
   uint32_t _state_alerts;

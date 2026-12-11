@@ -12,7 +12,7 @@ HostNode::HostNode(Port& port, uint8_t* queue, size_t queue_size, const char* ow
     : _session(port, queue, queue_size, own_version, max_message_len, first_session), _sink(sink), _alerts(0),
       _session_alerts(0), _files(NULL), _position(NULL), _clock(NULL), _context_sent(false), _context_at(0),
       _modules(NULL),
-      _module_count(0), _unit_work(0), _reported(false) {
+      _module_count(0), _unit_work(0), _reported(false), _resting(false) {
   _report.reset_reason = UNIT_RESET_UNKNOWN;
   _report.faults = 0;
   _report.psram_kb = 0;
@@ -105,6 +105,41 @@ bool HostNode::sendCommand(const char* command, const char* args) {
   return _session.send(MSG_COMMAND, (const uint8_t*)line, len);
 }
 
+bool HostNode::askToRest() {
+  uint8_t nothing = 0;
+  return _session.send(MSG_REST, &nothing, 1);
+}
+
+void HostNode::rest(uint32_t now_millis) {
+  if (!_session.connected()) {
+    return;
+  }
+  _alerts += _session_alerts;
+  _session_alerts = 0;
+  if (_files != NULL) {
+    _files->stop();
+  }
+  _session.close(now_millis);
+  _unit_work = 0;
+  _resting = true;   // the modules of this board stay paused: there is nothing to do
+}
+
+void HostNode::wake(uint32_t now_millis) {
+  if (_resting) {
+    _session.holdOff(now_millis, 0);
+  }
+}
+
+void HostNode::giveUpRest() {
+  if (!_resting) {
+    return;
+  }
+  _resting = false;
+  for (int i = 0; i < _module_count; i++) {
+    _modules[i]->resume(false);
+  }
+}
+
 NodeEvent HostNode::loop(uint32_t now_millis) {
   while (true) {
     switch (_session.poll(now_millis)) {
@@ -121,13 +156,16 @@ NodeEvent HostNode::loop(uint32_t now_millis) {
       case SESSION_CONNECTED: {
         // The modules here stop and store what they have; only then are the files read and
         // sent. Who was at work goes first: it is in the unit's hands before the files are.
+        // (A unit that was switched off with nothing to do comes back to nothing to do: the
+        // modules here were paused all the while and know nothing newer.)
         uint8_t modules[2] = { (uint8_t)_module_count, 0 };
         for (int i = 0; i < _module_count; i++) {
-          if (_modules[i]->wantsToWork()) {
+          if (!_resting && _modules[i]->wantsToWork()) {
             modules[1] |= (uint8_t)(1 << i);
           }
           _modules[i]->pause();
         }
+        _resting = false;
         _unit_work = modules[1];
         _reported = false;
         _session.send(MSG_MODULES, modules, sizeof(modules));
@@ -161,6 +199,9 @@ NodeEvent HostNode::loop(uint32_t now_millis) {
         }
         if (_files != NULL && _files->handle(frame)) {
           break;
+        }
+        if (frame.type == MSG_REST_READY) {
+          return NODE_REST_READY;
         }
         if (frame.type == MSG_UNIT_REPORT) {
           if (frame.len < UNIT_REPORT_SIZE) {
@@ -196,17 +237,20 @@ RemoteCommands::RemoteCommands(HostNode& node, const char* const* commands, int 
     : _node(node), _commands(commands), _command_count(command_count) {
 }
 
+bool RemoteCommands::handsOver(const char* command) const {
+  for (int i = 0; i < _command_count; i++) {
+    if (strcmp(command, _commands[i]) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool RemoteCommands::handleCommand(const char* command, const char* args, cmdch::Reply& reply) {
   if (!_node.connected()) {
     return false;   // no unit: the module on this board answers
   }
-  bool ours = false;
-  for (int i = 0; i < _command_count; i++) {
-    if (strcmp(command, _commands[i]) == 0) {
-      ours = true;
-    }
-  }
-  if (!ours) {
+  if (!handsOver(command)) {
     return false;
   }
   if (!_node.sendCommand(command, args)) {
@@ -222,7 +266,8 @@ UnitSwitch::UnitSwitch(HostNode& node, const char* const* commands, int command_
       _state(UNIT_AWAITED), _started(false), _expected(false), _now(0), _since(0), _attempt_at(0),
       _restart_due(false), _in_reset(false), _reset_at(0), _connections(0), _losses(0), _restarts(0),
       _failed_in_a_row(0), _hold_millis(0), _programmer(NULL), _program_tries(0),
-      _program_for_answerer(false), _program_told(false), _no_bootloader(false), _program_failed(false) {
+      _program_for_answerer(false), _program_told(false), _no_bootloader(false), _program_failed(false),
+      _quiet_since(0), _rest_asked(false), _rest_asked_at(0), _rest_refused(false), _rests(0), _held_count(0) {
 }
 
 // (pluggable) How long the Heltec keeps the work after this many short sessions in a row.
@@ -259,7 +304,8 @@ static bool sameWord(const char* text, const char* word) {
 }
 
 bool UnitSwitch::describeState(char* text, size_t size) const {
-  if (_state != UNIT_CONNECTED || size == 0) {
+  bool unit_has_them = _state == UNIT_CONNECTED || _state == UNIT_ASLEEP || _state == UNIT_WAKING;
+  if (!unit_has_them || size == 0) {
     return false;   // the modules of this board speak for themselves
   }
   text[0] = 0;
@@ -282,8 +328,31 @@ void UnitSwitch::help(cmdch::Reply& reply) {
   }
 }
 
+// A command for a unit that is switched off, or on its way back: kept until it is there.
+void UnitSwitch::holdCommand(const char* command, const char* args, cmdch::Reply& reply) {
+  size_t command_len = strlen(command);
+  size_t args_len = args != NULL ? strlen(args) : 0;
+  if (_held_count >= UNIT_HELD_COMMANDS || command_len + 1 + args_len > cmdch::MAX_COMMAND_LEN) {
+    reply.line("Detector unit is waking up: send the command again.");
+    return;
+  }
+  snprintf(_held[_held_count], sizeof(_held[_held_count]), args_len > 0 ? "%s %s" : "%s", command, args);
+  _held_count++;
+}
+
 bool UnitSwitch::handleCommand(const char* command, const char* args, cmdch::Reply& reply) {
   if (strcmp(command, "unit") != 0) {
+    if (!handsOver(command)) {
+      return false;
+    }
+    if (_state == UNIT_ASLEEP || _state == UNIT_WAKING || (_state == UNIT_CONNECTED && _held_count > 0)) {
+      holdCommand(command, args, reply);   // loop() wakes the unit; kept ones go first
+      return true;
+    }
+    if (_state == UNIT_CONNECTED) {
+      _quiet_since = _now;
+      _rest_asked = false;   // (a unit that has stored everything already goes back to work for it)
+    }
     return RemoteCommands::handleCommand(command, args, reply);
   }
   if (sameWord(args, "")) {
@@ -295,7 +364,7 @@ bool UnitSwitch::handleCommand(const char* command, const char* args, cmdch::Rep
       reply.line(line);
     }
   } else if (sameWord(args, "forget")) {
-    if (_state == UNIT_CONNECTED) {
+    if (_state == UNIT_CONNECTED || _state == UNIT_ASLEEP || _state == UNIT_WAKING) {
       reply.line("The detector unit is connected: nothing to forget");
     } else {
       _expected = false;
@@ -463,8 +532,64 @@ void UnitSwitch::programLoop(cmdch::CommandChannel& channel, uint32_t now_millis
   }
 }
 
+// A unit with nothing to do: asked to store everything once that has lasted long enough.
+// Its answer (NODE_REST_READY) switches it off.
+void UnitSwitch::restLoop(uint32_t now_millis) {
+  while (_held_count > 0) {   // the unit is back: what was kept for it goes first
+    if (!_node.sendCommand(_held[0], NULL)) {
+      return;   // its queue is full: on with it at the next pass
+    }
+    for (int i = 1; i < _held_count; i++) {
+      memcpy(_held[i - 1], _held[i], sizeof(_held[0]));
+    }
+    _held_count--;
+    _quiet_since = now_millis;
+  }
+  if (_power == NULL || _policy.rest_after_millis == 0 || _rest_refused) {
+    return;
+  }
+  if (_rest_asked) {
+    if (now_millis - _rest_asked_at >= UNIT_REST_ANSWER_MILLIS) {
+      _rest_asked = false;
+      _rest_refused = true;   // a unit that does not know the word: it stays on
+    }
+    return;
+  }
+  for (int i = 0; i < _command_count; i++) {
+    if (_node.unitWorks(i)) {
+      _quiet_since = now_millis;
+      return;
+    }
+  }
+  if (now_millis - _quiet_since >= _policy.rest_after_millis && _node.askToRest()) {
+    _rest_asked = true;
+    _rest_asked_at = now_millis;
+  }
+}
+
+void UnitSwitch::fallAsleep(uint32_t now_millis) {
+  _rest_asked = false;
+  _node.rest(now_millis);
+  _power->enable(false);
+  _state = UNIT_ASLEEP;
+  _since = now_millis;
+  _rests++;
+}
+
+// The unit did not come back from its sleep: it is a lost unit now, and what was kept for it
+// is carried out by the modules of this board.
+void UnitSwitch::wakeFailed(cmdch::CommandChannel& channel, uint32_t now_millis) {
+  _node.giveUpRest();
+  for (int i = 0; i < _held_count; i++) {
+    channel.submit(_held[i], strlen(_held[i]));
+  }
+  _held_count = 0;
+  unitLost(channel, now_millis);
+}
+
 void UnitSwitch::unitLost(cmdch::CommandChannel& channel, uint32_t now_millis) {
   bool was_stable = now_millis - _since >= UNIT_STABLE_MILLIS;
+  _rest_asked = false;
   _state = UNIT_LOST;
   _since = now_millis;
   _losses++;
@@ -496,6 +621,9 @@ void UnitSwitch::unitLost(cmdch::CommandChannel& channel, uint32_t now_millis) {
 }
 
 void UnitSwitch::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
+  if (_started && _state == UNIT_WAKING && now_millis - _now > 1000) {
+    _since += now_millis - _now;   // this board stood still: that is not the unit's time
+  }
   _now = now_millis;
   if (!_started) {
     _started = true;
@@ -509,11 +637,18 @@ void UnitSwitch::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
 
   for (NodeEvent event = _node.loop(now_millis); event != NODE_NOTHING; event = _node.loop(now_millis)) {
     switch (event) {
-      case NODE_CONNECTED:
+      case NODE_CONNECTED: {
+        bool woken = _state == UNIT_WAKING;
         _state = UNIT_CONNECTED;
         _since = now_millis;
-        _connections++;
         _restart_due = false;
+        _quiet_since = now_millis;
+        _rest_asked = false;
+        _rest_refused = false;
+        if (woken) {
+          break;   // back from its sleep, for a command: nothing to tell
+        }
+        _connections++;
         if (!_expected) {
           _expected = true;
           if (_memory != NULL) {
@@ -522,12 +657,16 @@ void UnitSwitch::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
         }
         channel.alert("Detector unit connected (%s): detection runs on the unit", _node.unitVersion());
         break;
+      }
       case NODE_LOST:
         unitLost(channel, now_millis);
         break;
       case NODE_INCOMPATIBLE:
         if (_state == UNIT_PROGRAMMING) {
           break;
+        }
+        if (_state == UNIT_WAKING) {   // what came back is not the unit that went to sleep
+          wakeFailed(channel, now_millis);
         }
         // a board that carries the unit's program writes it into the unit
         if (!startProgramming(now_millis, true)) {
@@ -541,6 +680,11 @@ void UnitSwitch::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
           channel.alert("Detector unit reports: %s", report);
         }
         break;
+      case NODE_REST_READY:
+        if (_state == UNIT_CONNECTED && _rest_asked && _power != NULL) {
+          fallAsleep(now_millis);
+        }
+        break;
       case NODE_NOTHING:
         break;
     }
@@ -548,6 +692,25 @@ void UnitSwitch::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
 
   if (_state == UNIT_PROGRAMMING) {
     programLoop(channel, now_millis);
+    return;
+  }
+  if (_state == UNIT_CONNECTED) {
+    restLoop(now_millis);
+    return;
+  }
+  if (_state == UNIT_ASLEEP) {
+    if (_held_count > 0 && now_millis - _since >= UNIT_RESET_MILLIS) {
+      _power->enable(true);
+      _node.wake(now_millis);
+      _state = UNIT_WAKING;
+      _since = now_millis;
+    }
+    return;
+  }
+  if (_state == UNIT_WAKING) {
+    if (now_millis - _since >= UNIT_WAKE_MILLIS) {
+      wakeFailed(channel, now_millis);
+    }
     return;
   }
   if (_state != UNIT_AWAITED && _state != UNIT_LOST) {
@@ -605,6 +768,12 @@ void UnitSwitch::describe(char* dest, size_t dest_size) const {
         snprintf(dest, dest_size, "unit: lost %s ago, losses: %u", since, (unsigned)_losses);
       }
       break;
+    case UNIT_ASLEEP:
+      snprintf(dest, dest_size, "unit: %s, asleep %s (detection is off)", _node.unitVersion(), since);
+      break;
+    case UNIT_WAKING:
+      snprintf(dest, dest_size, "unit: %s, waking up", _node.unitVersion());
+      break;
     case UNIT_PROGRAMMING:
       snprintf(dest, dest_size, "unit: its program is being written, try %u of %u, %u%%",
                (unsigned)_program_tries, (unsigned)PROGRAM_TRIES, (unsigned)_programmer->percent());
@@ -634,8 +803,8 @@ void UnitSwitch::describe(char* dest, size_t dest_size) const {
 UnitNode::UnitNode(Port& port, uint8_t* queue, size_t queue_size, const char* own_version)
     : _session(port, queue, queue_size, own_version), _sink(_session), _channel(NULL), _files(NULL),
       _context(NULL), _ready(false), _modules(NULL), _module_count(0), _work_told(false), _work(0),
-      _report_set(false), _alerts_at_ready(0), _state_reported(false), _state_work(0), _state_alerts(0),
-      _state_at(0) {
+      _report_set(false), _alerts_at_ready(0), _resting(false), _rest_told(false), _state_reported(false),
+      _state_work(0), _state_alerts(0), _state_at(0) {
   _report.reset_reason = UNIT_RESET_UNKNOWN;
   _report.faults = 0;
   _report.psram_kb = 0;
@@ -736,6 +905,10 @@ NodeEvent UnitNode::loop(uint32_t now_millis) {
             _sink.deliver("Storage error on the main board: the last change was NOT saved", true);
           }
         }
+        if (_resting && !_rest_told && (_files == NULL || _files->allSent())) {
+          uint8_t nothing = 0;
+          _rest_told = _session.send(MSG_REST_READY, &nothing, 1);   // behind the last piece of the files
+        }
         if (_channel != NULL) {
           _channel->loop(now_millis);
         }
@@ -754,6 +927,7 @@ NodeEvent UnitNode::loop(uint32_t now_millis) {
         _ready = false;
         _work_told = false;
         _work = 0;
+        _resting = false;
         break;   // told to the owner once the files are here
       case SESSION_LOST: {
         bool was_ready = _ready;
@@ -791,7 +965,25 @@ NodeEvent UnitNode::loop(uint32_t now_millis) {
           }
           break;
         }
+        if (frame.type == MSG_REST) {
+          // The power is about to be cut: the modules stop and store what they have, as they
+          // do when the work moves. (Nobody was at work: the Heltec asks only then.)
+          if (_ready && !_resting) {
+            _resting = true;
+            _rest_told = false;
+            for (int i = 0; i < _module_count; i++) {
+              _modules[i]->pause();
+            }
+          }
+          break;
+        }
         if (frame.type == MSG_COMMAND && frame.len > 0 && _channel != NULL) {
+          if (_resting) {   // the Heltec changed its mind: back to work for this command
+            _resting = false;
+            for (int i = 0; i < _module_count; i++) {
+              _modules[i]->resume(false);
+            }
+          }
           _channel->submit((const char*)frame.payload, frame.len);   // carried out once the unit is ready
         }
         break;

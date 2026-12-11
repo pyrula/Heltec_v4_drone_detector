@@ -80,6 +80,10 @@ public:
   void holdOff(uint32_t now_millis, uint32_t millis);
   bool holdingOff() const { return _holding; }
 
+  // Ends the session from this side, without SESSION_LOST, and calls for nobody (as after
+  // holdOff(HOLD_FOREVER)) until holdOff(now, 0). For a unit whose power is cut on purpose.
+  void close(uint32_t now_millis);
+
   // Take only a unit whose program is this build (BUILD_ID_SIZE bytes, copied); NULL: any.
   void expectBuild(const uint8_t* build);
 

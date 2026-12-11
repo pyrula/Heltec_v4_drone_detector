@@ -112,6 +112,17 @@ All notable changes to this project are listed here. The format follows
   Bluetooth to MeshCore as it was (`bt sleep on` brings the sleep back); the setting is stored.
   `status` shows `BT sleep ON`, `OFF` or `NOT WORKING` in its line of states. Build flag
   `WITH_BT_SLEEP`. PC tests of the commands and of the rules.
+- Detector unit, switched off while it has nothing to do (requirement C-09): when neither `det`
+  nor `guard` is at work or about to start by itself, and no command for them has come for 30 s,
+  the Heltec has the unit store what it has not stored yet, ends the session and holds the unit's
+  enable pin low. Any `det` or `guard` command lets go of the pin; the command is kept until the
+  unit is back and carried out there, so the answers are the unit's as always, about 3 s later
+  than usual. The unit is switched off again 30 s after the last command unless a module was put
+  to work. Nothing of this is told with alerts; `unit` and `status` show
+  `unit: 0.7.0, asleep 5m 10s (detection is off)`. A unit that does not come back within 10 s is
+  treated as a lost unit: the Heltec's own modules take over and carry the command out. Measured
+  on the unit's board: 2.6 mA asleep instead of 46.5 mA idle; 2.6 s from a command to its answer.
+  PC tests with the real modules on both sides.
 
 ### Changed
 

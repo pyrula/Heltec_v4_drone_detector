@@ -2168,6 +2168,7 @@ TEST(LinkSwitch, AUnitOfAnotherLinkVersionIsNamedOnceAndTheBoardGoesOnWorking) {
 TEST(LinkSwitch, TheLineForStatusTellsWhereTheUnitIs) {
   SwitchRig rig;
   rig.boot();
+  rig.type("det on");   // (a unit with nothing to do would be switched off meanwhile)
   EXPECT_EQ("unit: none", rig.unitLine());
   rig.powerUnit();
   rig.run(1500);
@@ -2354,6 +2355,284 @@ TEST(LinkSwitch, AUnitThatDiesAfterWorkingWellIsRestartedThreeTimesAndThenGivenU
                     "detection continues on this board" }),
             rig.alertsSince(before));
   EXPECT_TRUE(rig.board.detector_module.isRunning());
+}
+
+/* ------------------------- a unit with nothing to do is switched off ------------------------- */
+
+namespace {
+
+// The rig with a unit that is connected and has nothing to do: neither module is at work.
+struct RestRig : SwitchRig {
+  RestRig() {
+    boot();
+    powerUnit();
+    run(3000);
+  }
+
+  std::string states() {
+    char text[64];
+    host_channel.describeStates(text, sizeof(text));
+    return text;
+  }
+
+  void sleep() { run(unitlink::UNIT_FIXED.rest_after_millis + 1000); }
+};
+
+}  // namespace
+
+TEST(LinkRest, AUnitWithNothingToDoIsSwitchedOffAfterHalfAMinute) {
+  RestRig rig;
+  ASSERT_EQ(1u, rig.unit_switch.connections());
+  size_t before = rig.user.said.size();
+
+  rig.run(unitlink::UNIT_FIXED.rest_after_millis - 4000);
+  EXPECT_TRUE(rig.enabled);
+  EXPECT_FALSE(rig.unit_switch.asleep());
+
+  rig.run(5000);
+  EXPECT_FALSE(rig.enabled);            // its enable pin is held low
+  EXPECT_TRUE(rig.unit_switch.asleep());
+  EXPECT_EQ(1u, rig.unit_switch.rests());
+  EXPECT_EQ(nullptr, rig.unit.get());
+  EXPECT_TRUE(rig.alertsSince(before).empty());   // nothing of it is told
+  EXPECT_EQ(0u, rig.unit_switch.losses());
+  EXPECT_EQ(0u, rig.unit_switch.restarts());
+
+  // the board does not start to detect by itself: there is nothing to do
+  EXPECT_TRUE(rig.board.detector_module.isPaused());
+  EXPECT_TRUE(rig.board.guard_module.isPaused());
+  EXPECT_FALSE(rig.board.radio.listening());
+  EXPECT_EQ("det OFF, guard OFF", rig.states());
+  EXPECT_EQ(0u, rig.unitLine().rfind("unit: 0.6.0, asleep ", 0)) << rig.unitLine();
+
+  rig.run(10 * 60 * 1000);   // and so it stays
+  EXPECT_FALSE(rig.enabled);
+  EXPECT_EQ(1, rig.pulled_low);
+  EXPECT_EQ(0, rig.line_given_back);   // the line is needed to wake it
+}
+
+TEST(LinkRest, AUnitAtWorkStaysOn) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("guard on");
+  rig.powerUnit();
+  rig.run(5 * 60 * 1000);
+  EXPECT_TRUE(rig.enabled);
+  EXPECT_EQ(0u, rig.unit_switch.rests());
+  EXPECT_TRUE(rig.unit->modules.guard_module.isRunning());
+}
+
+TEST(LinkRest, AModuleThatIsToStartByItselfKeepsTheUnitOn) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("det autostart on");   // stored; this board restarts ...
+  SwitchRig restarted;
+  restarted.host_files.files = rig.host_files.files;
+  restarted.boot();               // ... and the unit is found before the detector has started
+  restarted.powerUnit();
+  restarted.run(5 * 60 * 1000);
+  EXPECT_TRUE(restarted.enabled);
+  EXPECT_EQ(0u, restarted.unit_switch.rests());
+  EXPECT_TRUE(restarted.unit->modules.detector_module.isRunning());
+}
+
+TEST(LinkRest, SwitchingTheLastModuleOffSwitchesTheUnitOffHalfAMinuteLater) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("det on");
+  rig.powerUnit();
+  rig.run(2 * 60 * 1000);
+  ASSERT_TRUE(rig.enabled);
+
+  EXPECT_EQ(Lines({ "Detect OFF" }), rig.type("det off"));
+  rig.run(unitlink::UNIT_FIXED.rest_after_millis - 2000);
+  EXPECT_TRUE(rig.enabled);
+  rig.run(4000);
+  EXPECT_FALSE(rig.enabled);
+  EXPECT_TRUE(rig.unit_switch.asleep());
+}
+
+TEST(LinkRest, ACommandWakesTheUnitWhichAnswersAndIsSwitchedOffAgain) {
+  RestRig rig;
+  rig.sleep();
+  ASSERT_TRUE(rig.unit_switch.asleep());
+
+  size_t before = rig.user.said.size();
+  Lines answer = rig.type("det", 2000);
+  ASSERT_FALSE(answer.empty());
+  EXPECT_EQ(0u, answer[0].rfind("detect OFF, autostart off", 0)) << answer[0];
+  EXPECT_TRUE(rig.enabled);
+  ASSERT_NE(nullptr, rig.unit.get());
+  EXPECT_TRUE(rig.alertsSince(before).empty());   // no word about the unit coming back
+  EXPECT_EQ(1u, rig.unit_switch.connections());
+  EXPECT_EQ(0u, rig.unitLine().rfind("unit: 0.6.0, connected ", 0)) << rig.unitLine();
+
+  rig.sleep();
+  EXPECT_FALSE(rig.enabled);
+  EXPECT_EQ(2u, rig.unit_switch.rests());
+  EXPECT_EQ(0u, rig.unit_switch.losses());
+}
+
+TEST(LinkRest, ACommandThatPutsAModuleToWorkKeepsTheUnitOn) {
+  RestRig rig;
+  rig.sleep();
+  ASSERT_TRUE(rig.unit_switch.asleep());
+
+  EXPECT_EQ(Lines({ "Detect ON: wifi scanning, ble scanning" }), rig.type("det on", 2000));
+  ASSERT_NE(nullptr, rig.unit.get());
+  EXPECT_TRUE(rig.unit->modules.detector_module.isRunning());
+  EXPECT_FALSE(rig.board.radio.listening());   // the board's own radio never started
+  EXPECT_EQ("det ON, guard OFF", rig.states());
+
+  rig.run(5 * 60 * 1000);
+  EXPECT_TRUE(rig.enabled);
+  EXPECT_EQ(1u, rig.unit_switch.rests());
+}
+
+TEST(LinkRest, TwoCommandsAreKeptForTheWakingUnitAndAThirdIsSentBack) {
+  RestRig rig;
+  rig.sleep();
+  ASSERT_TRUE(rig.unit_switch.asleep());
+
+  size_t before = rig.user.said.size();
+  rig.dead = true;   // (the unit of the rig starts in no time: this one takes a moment)
+  rig.host_channel.submit("det", 3);
+  rig.host_channel.submit("guard", 5);
+  rig.host_channel.submit("det log", 7);
+  rig.run(1000);
+  rig.dead = false;
+  rig.startUnit();
+  rig.run(2500);
+  Lines said;
+  for (size_t i = before; i < rig.user.said.size(); i++) {
+    said.push_back(rig.user.said[i].text);
+  }
+  ASSERT_EQ(3u, said.size());
+  EXPECT_EQ("Detector unit is waking up: send the command again.", said[0]);
+  EXPECT_EQ(0u, said[1].rfind("detect OFF", 0)) << said[1];   // in the order they were typed
+  EXPECT_EQ(0u, said[2].rfind("guard OFF", 0)) << said[2];
+}
+
+TEST(LinkRest, WhatTheUnitHadNotStoredYetIsStoredBeforeItsPowerIsCut) {
+  SwitchRig rig;
+  rig.boot();
+  rig.type("det on");
+  rig.powerUnit();
+  rig.run(3000);
+  auto run = [&rig](uint32_t millis) { rig.run(millis); };
+
+  // The log was written a moment ago, with the drone still there; 'det off' closes the entry,
+  // and the module would write that only half a minute after its last writing.
+  rig.unit->modules.hearDroneFor(4000, "TEST-DRONE-ON-UNIT-1", 0x22, run);
+  ASSERT_TRUE(contains(rig.alertsSince(0), "DRONE TEST-DRONE-ON-UNIT-1"));
+  rig.run(3000);
+  rig.type("det off");
+  rig.run(unitlink::UNIT_FIXED.rest_after_millis + 1000);
+  ASSERT_TRUE(rig.unit_switch.asleep());
+  EXPECT_EQ(0u, rig.mirror_host.writesFailed());
+  EXPECT_EQ(1u, rig.host_channel.alertCount());   // what the unit counted is not forgotten with it
+
+  Lines log = rig.type("det log", 2000);   // the unit that comes back reads it from the board's files
+  ASSERT_EQ(1u, log.size());
+  EXPECT_NE(std::string::npos, log[0].find("TEST-DRONE-ON-UNIT-1 for ")) << log[0];
+  EXPECT_EQ(std::string::npos, log[0].find("still here")) << log[0];
+}
+
+TEST(LinkRest, ASettingChangedOnAUnitWokenForItIsKept) {
+  RestRig rig;
+  rig.sleep();
+  ASSERT_TRUE(rig.unit_switch.asleep());
+
+  EXPECT_EQ(Lines({ "Autostart on" }), rig.type("det autostart on", 2000));
+  rig.sleep();
+  ASSERT_TRUE(rig.unit_switch.asleep());   // (it holds after a restart; nothing is at work now)
+
+  // the board restarts without its unit: its own detector has the setting
+  SwitchRig alone;
+  alone.host_files.files = rig.host_files.files;
+  alone.boot();
+  Lines answer = alone.type("det");
+  ASSERT_FALSE(answer.empty());
+  EXPECT_EQ(0u, answer[0].rfind("detect OFF, autostart on", 0)) << answer[0];
+}
+
+TEST(LinkRest, AUnitThatDoesNotComeBackIsALostUnitAndTheBoardAnswers) {
+  RestRig rig;
+  rig.sleep();
+  ASSERT_TRUE(rig.unit_switch.asleep());
+
+  rig.dead = true;   // it does not start any more
+  size_t before = rig.user.said.size();
+  Lines answer = rig.type("det", unitlink::UNIT_WAKE_MILLIS + 1000);
+  EXPECT_TRUE(contains(rig.alertsSince(before), LOST_NOTICE));
+  ASSERT_FALSE(answer.empty());
+  EXPECT_EQ(0u, answer[0].rfind("detect OFF, autostart off", 0)) << answer[0];   // the board's own detector
+  EXPECT_FALSE(rig.board.detector_module.isPaused());
+  EXPECT_FALSE(rig.board.guard_module.isPaused());
+  EXPECT_FALSE(rig.board.radio.listening());   // off it was, off it stays
+  EXPECT_EQ(1u, rig.unit_switch.losses());
+
+  // from here on it is the unit that fell silent: restarted by its pin, given up in the end
+  rig.run(unitlink::UNIT_GRACE_MILLIS + 3 * unitlink::UNIT_FIXED.search_millis + 5000);
+  EXPECT_FALSE(rig.enabled);
+  EXPECT_EQ(0u, rig.unitLine().rfind("unit: OFF after 3 failures in a row", 0)) << rig.unitLine();
+  EXPECT_EQ(Lines({ "Detect ON: wifi scanning, ble scanning" }), rig.type("det on"));
+  EXPECT_TRUE(rig.board.radio.listening());
+}
+
+TEST(LinkRest, ABoardThatStoodStillDoesNotTakeTheWakingUnitForLost) {
+  RestRig rig;
+  rig.sleep();
+  ASSERT_TRUE(rig.unit_switch.asleep());
+
+  size_t before = rig.user.said.size();
+  rig.dead = true;   // (the unit of the rig starts in no time: this one takes its seconds)
+  rig.host_channel.submit("det", 3);
+  rig.run(2000);
+  rig.now += 12000;   // the board rewrites its contact file: its main loop stands still
+  rig.dead = false;
+  rig.startUnit();
+  rig.run(3000);
+  EXPECT_EQ(0u, rig.unit_switch.losses());
+  EXPECT_TRUE(rig.alertsSince(before).empty());
+  ASSERT_GT(rig.user.said.size(), before);
+  EXPECT_EQ(0u, rig.user.said[before].text.rfind("detect OFF", 0)) << rig.user.said[before].text;
+}
+
+TEST(LinkRest, SleepingAndWakingManyTimesIsNoFailure) {
+  RestRig rig;
+  for (int round = 0; round < 6; round++) {
+    rig.sleep();
+    ASSERT_TRUE(rig.unit_switch.asleep()) << "round " << round;
+    Lines answer = rig.type("guard", 2000);
+    ASSERT_FALSE(answer.empty()) << "round " << round;
+    EXPECT_EQ(0u, answer[0].rfind("guard OFF", 0)) << answer[0];
+  }
+  EXPECT_EQ(6u, rig.unit_switch.rests());
+  EXPECT_EQ(0u, rig.unit_switch.losses());
+  EXPECT_EQ(0u, rig.unit_switch.restarts());
+  EXPECT_EQ(1u, rig.unit_switch.connections());
+  EXPECT_TRUE(rig.enabled);
+}
+
+TEST(LinkRest, TheUnitsOwnCommandIsAnsweredWhileItSleeps) {
+  RestRig rig;
+  rig.sleep();
+  ASSERT_TRUE(rig.unit_switch.asleep());
+  Lines answer = rig.type("unit");
+  ASSERT_EQ(1u, answer.size());
+  EXPECT_EQ(0u, answer[0].rfind("unit: 0.6.0, asleep ", 0)) << answer[0];
+  EXPECT_FALSE(rig.enabled);   // asking about it does not wake it
+}
+
+TEST(LinkRest, AUnitInASocketIsNeverSwitchedOff) {
+  SwitchRig rig(unitlink::UNIT_PLUGGABLE);
+  rig.boot();
+  rig.powerUnit();
+  rig.run(5 * 60 * 1000);
+  EXPECT_EQ(0u, rig.unit_switch.rests());
+  ASSERT_NE(nullptr, rig.unit.get());
+  EXPECT_EQ(0u, rig.unitLine().rfind("unit: 0.6.0, connected 4m 5", 0)) << rig.unitLine();
 }
 
 /* ------------------------- the unit's program, written by the Heltec ------------------------- */

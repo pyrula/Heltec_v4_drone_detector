@@ -96,6 +96,7 @@ public:
   bool synced() const { return _synced; }   // the Heltec has sent every file
 
   void pump(UnitSession& session);       // sends what was written since
+  bool allSent() const;                  // nothing written here is still waiting to be sent
   bool handle(const Frame& frame);       // a message of the host; true when it was about files
   bool takeHostFailure();                // the Heltec could not store a file: told once
 
