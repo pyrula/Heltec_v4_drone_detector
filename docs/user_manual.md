@@ -1,6 +1,6 @@
 # User manual
 
-For the owner of a Heltec V4 that already runs MeshCore with this module (version 0.6.0). How to
+For the owner of a Heltec V4 that already runs MeshCore with this module (version 0.6.1). How to
 build and flash it is in the [README](../README.md); how it is built inside, with every limit and
 measurement, in the [requirements](requirements.md). Polish version:
 [user_manual_pl.md](user_manual_pl.md).
@@ -366,7 +366,7 @@ battery has not been measured yet.
 
 ```
 > status
-node: module 0.6.0 | MeshCore v1.19.0 (3 Dec 2026)
+node: module 0.6.1 | MeshCore v1.19.0 (3 Dec 2026)
       LoRa ON, det ON, guard ON
       up 0d 09:15, bat 4.12 V
       last restart: power on

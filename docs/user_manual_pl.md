@@ -1,6 +1,6 @@
 # Instrukcja użytkownika
 
-Dla właściciela Helteca V4, na którym działa już MeshCore z tym modułem (wersja 0.6.0). Jak
+Dla właściciela Helteca V4, na którym działa już MeshCore z tym modułem (wersja 0.6.1). Jak
 zbudować i wgrać firmware, opisuje [README](../README.md) (po angielsku); jak moduł działa w
 środku, ze wszystkimi ograniczeniami i pomiarami – [wymagania](requirements.md) (po angielsku).
 English version: [user_manual.md](user_manual.md).
@@ -370,7 +370,7 @@ został jeszcze zmierzony.
 
 ```
 > status
-node: module 0.6.0 | MeshCore v1.19.0 (3 Dec 2026)
+node: module 0.6.1 | MeshCore v1.19.0 (3 Dec 2026)
       LoRa ON, det ON, guard ON
       up 0d 09:15, bat 4.12 V
       last restart: power on
