@@ -164,11 +164,15 @@ protected:
   int _command_count;
 };
 
-// The unit's enable pin, in the Heltec's hands. Implemented by the firmware glue.
+// The unit's enable pin and the line to it, in the Heltec's hands. Implemented by the firmware glue.
 class UnitPower {
 public:
   virtual ~UnitPower() { }
   virtual void enable(bool on) = 0;   // off holds the unit in reset
+  // The line to the unit is not used again until this board restarts (it has no unit, or the
+  // unit was given up): the serial driver can be shut down, which gives its buffers back to
+  // a board that now has to detect by itself.
+  virtual void lineNotNeeded() { }
 };
 
 // What the Heltec keeps across its restarts about the unit. Implemented by the firmware glue.
@@ -296,6 +300,7 @@ private:
   void attemptFailed(cmdch::CommandChannel& channel, uint32_t now_millis);
   void restartUnit(uint32_t now_millis);
   void giveUp(cmdch::CommandChannel& channel, uint32_t now_millis);
+  void endTheSearch(State state, uint32_t now_millis);
 
   UnitPolicy _policy;
   UnitPower* _power;

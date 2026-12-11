@@ -325,15 +325,24 @@ void UnitSwitch::restartUnit(uint32_t now_millis) {
   }
 }
 
-void UnitSwitch::giveUp(cmdch::CommandChannel& channel, uint32_t now_millis) {
+// No unit is looked for any more until this board restarts: nobody is called, and the line's
+// serial driver gives its memory back.
+void UnitSwitch::endTheSearch(State state, uint32_t now_millis) {
   _node.holdOff(now_millis, HOLD_FOREVER);
+  _restart_due = false;
+  _in_reset = false;
+  _state = state;
+  _since = now_millis;
+  if (_power != NULL) {
+    _power->lineNotNeeded();
+  }
+}
+
+void UnitSwitch::giveUp(cmdch::CommandChannel& channel, uint32_t now_millis) {
   if (_power != NULL) {
     _power->enable(false);   // stays in reset: it neither draws its current nor talks
   }
-  _restart_due = false;
-  _in_reset = false;
-  _state = UNIT_GIVEN_UP;
-  _since = now_millis;
+  endTheSearch(UNIT_GIVEN_UP, now_millis);
   if (_program_failed) {
     channel.alert("Detector unit: writing its program FAILED %u times (%s): detection runs on this board "
                   "until it restarts",
@@ -380,10 +389,11 @@ bool UnitSwitch::startProgramming(uint32_t now_millis, bool unit_answered) {
 }
 
 void UnitSwitch::tellIncompatible(cmdch::CommandChannel& channel, uint32_t now_millis) {
-  _state = UNIT_INCOMPATIBLE;
-  _since = now_millis;
   if (_policy.search_millis > 0) {
-    _node.holdOff(now_millis, HOLD_FOREVER);   // it is soldered in: no other one will answer
+    endTheSearch(UNIT_INCOMPATIBLE, now_millis);   // it is soldered in: no other one will answer
+  } else {
+    _state = UNIT_INCOMPATIBLE;
+    _since = now_millis;
   }
   if (_node.unitHasOtherProgram()) {
     channel.alert("Detector unit NOT used: its program (%s) is not the one this board works with, and "
@@ -434,7 +444,7 @@ void UnitSwitch::programLoop(cmdch::CommandChannel& channel, uint32_t now_millis
         _node.holdOff(now_millis, 0);
         attemptFailed(channel, now_millis);
       } else {
-        _state = UNIT_ABSENT;   // this board has no unit: nothing more to look for (nobody is called any more)
+        endTheSearch(UNIT_ABSENT, now_millis);   // this board has no unit: nothing more to look for
       }
       break;
     case PROGRAM_FAILED:
@@ -564,9 +574,7 @@ void UnitSwitch::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     if (_expected) {
       attemptFailed(channel, now_millis);
     } else {
-      _node.holdOff(now_millis, HOLD_FOREVER);   // this board has no unit: nothing more to look for
-      _state = UNIT_ABSENT;
-      _since = now_millis;
+      endTheSearch(UNIT_ABSENT, now_millis);   // this board has no unit: nothing more to look for
     }
   }
 }

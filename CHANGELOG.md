@@ -79,6 +79,11 @@ All notable changes to this project are listed here. The format follows
   start; a unit restarted in the middle of the writing: second try succeeds; a pause of the
   Heltec's main loop of 7 s in the middle of the writing only delays it; the same program
   on both sides: no writing, session at once.
+- A Heltec that looks for no unit any more – it has none, the unit was given up, or it cannot
+  be used – shuts down the serial driver of the link until its next restart. The driver's
+  buffers took 7 to 8 kB of internal memory from a board that had to detect by itself
+  (measured, USB firmware, `det` and `guard` on: 110 kB free without the unit's code, 103 kB
+  with it and no unit answering, 110 kB again with this change once the search is over).
 - The link sits out the pauses of the Heltec's main loop: MeshCore's rewriting of the contact
   file stops it for 5 to 7 s, which ended every session (and, three times in a row, switched
   the unit off). Now the host does not count its own standstill as silence of the unit, the

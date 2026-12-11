@@ -59,6 +59,8 @@ static HardwareSerial unit_serial(2);
 // The same serial port serves the link and, on other pins, the unit's bootloader: while the
 // unit's program is written the link has no line.
 static bool line_with_bootloader = false;
+// No unit is looked for any more (until the next restart): the serial driver is shut down.
+static bool line_shut_down = false;
 
 static void openLinkLine() {
   unit_serial.setRxBufferSize(UNIT_RX_BUFFER);
@@ -79,7 +81,7 @@ static void pullLow(int pin, bool low) {
 class UnitSerialPort : public unitlink::Port {
 public:
   void write(const uint8_t* data, size_t len) override {
-    if (line_with_bootloader) {
+    if (line_with_bootloader || line_shut_down) {
       return;
     }
     // Never waits: a frame that does not fit into the driver's buffer is lost, and the link
@@ -91,7 +93,7 @@ public:
     }
   }
 
-  int read() override { return line_with_bootloader ? -1 : unit_serial.read(); }
+  int read() override { return line_with_bootloader || line_shut_down ? -1 : unit_serial.read(); }
 
   uint32_t framesDropped() const { return _frames_dropped; }
 
@@ -104,6 +106,18 @@ private:
 class UnitEnablePin : public unitlink::UnitPower {
 public:
   void enable(bool on) override { pullLow(PIN_UNIT_EN, !on); }
+
+  // The driver's buffers are several kilobytes of internal memory: a board that detects by
+  // itself needs them more than a line nobody answers on.
+  void lineNotNeeded() override {
+    if (line_shut_down) {
+      return;
+    }
+    line_shut_down = true;
+    unit_serial.end();
+    pinMode(PIN_UNIT_TX, INPUT);
+    pinMode(PIN_UNIT_RX, INPUT);
+  }
 };
 
 #ifdef WITH_UNIT_IMAGE

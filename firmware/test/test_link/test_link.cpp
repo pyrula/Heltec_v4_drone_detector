@@ -1705,6 +1705,7 @@ struct SwitchRig : det::PositionSource, det::TimeSource, unitlink::UnitPower, un
       startUnit();   // a restart cures a unit that hung
     }
   }
+  void lineNotNeeded() override { line_given_back++; }
   bool unitExpected() override { return remembered; }
   void rememberUnit(bool expected) override {
     remembered = expected;
@@ -1804,6 +1805,7 @@ struct SwitchRig : det::PositionSource, det::TimeSource, unitlink::UnitPower, un
   std::unique_ptr<UnitBoard> unit;
   bool enabled = true;         // the level of the unit's enable pin (pulled up while nobody drives it)
   int pulled_low = 0;
+  int line_given_back = 0;     // the Heltec said it does not need the line any more
   bool fitted = false;
   bool hung = false;
   bool dead = false;           // does not start any more
@@ -2598,4 +2600,53 @@ TEST(LinkSession, TheUnitSaysTheBuildOfItsProgramAndTheHostCanInsistOnOne) {
   bench.run(3000);
   EXPECT_EQ(Story({ "incompatible", "connected" }), bench.host_story);
   EXPECT_FALSE(bench.host->unitHasOtherProgram());
+}
+
+TEST(LinkSwitch, TheLineIsGivenBackOnlyWhenNoUnitIsLookedForAnyMore) {
+  {   // a board without a unit: after the search
+    SwitchRig rig;
+    rig.boot();
+    rig.run(unitlink::UNIT_FIXED.search_millis - 1000);
+    EXPECT_EQ(0, rig.line_given_back);
+    rig.run(2000);
+    EXPECT_EQ(1, rig.line_given_back);
+    EXPECT_EQ("unit: none", rig.unitLine());
+  }
+  {   // a unit at work, also through a loss and its return: never
+    SwitchRig rig;
+    rig.boot();
+    rig.powerUnit();
+    rig.run(10000);
+    rig.hangs_after = 1;
+    rig.run(3000);
+    rig.hangs_after = 0;
+    rig.run(20000);
+    EXPECT_EQ(2u, rig.unit_switch.connections());
+    EXPECT_EQ(0, rig.line_given_back);
+  }
+  {   // a unit that was there and does not answer: when it is given up
+    SwitchRig rig;
+    rig.remembered = true;
+    rig.boot();
+    rig.run(20000);
+    EXPECT_EQ(0, rig.line_given_back);   // still tried
+    rig.run(60000);
+    EXPECT_EQ("unit: does NOT answer", rig.unitLine());
+    EXPECT_EQ(1, rig.line_given_back);
+  }
+  {   // a board that carries the unit's program and has no unit: after the one call of the bootloader
+    ProgramRig rig;
+    rig.programmer.bootloader_answers = false;
+    rig.boot();
+    rig.run(30000);
+    EXPECT_EQ(1, rig.line_given_back);
+  }
+  {   // ... and one whose unit could not be programmed
+    ProgramRig rig;
+    rig.programmer.failures_left = 5;
+    rig.boot();
+    rig.powerUnit();
+    rig.run(120000);
+    EXPECT_EQ(1, rig.line_given_back);
+  }
 }
