@@ -1847,17 +1847,23 @@ TEST(LinkSwitch, WithoutAUnitTheBoardWorksAsItAlwaysDid) {
     ASSERT_TRUE(store.save(settings));
   }
   rig.boot();
-  rig.run(guard::GUARD_AUTOSTART_DELAY_MILLIS + 500);
+  rig.run(unitlink::UNIT_FIXED.first_search_millis - 500);
+  EXPECT_TRUE(rig.unit_switch.lookingForUnit());   // so far it has been calling for one
+  EXPECT_EQ(0, rig.line_given_back);
+
+  // ... for a few seconds after its start; then it has none, and that is that: the search
+  // is over before the board's own modules start
+  ASSERT_LT(unitlink::UNIT_FIXED.first_search_millis + 2000, guard::GUARD_AUTOSTART_DELAY_MILLIS);
+  rig.run(1000);
+  EXPECT_FALSE(rig.unit_switch.lookingForUnit());
+  EXPECT_EQ(1, rig.line_given_back);
+  EXPECT_FALSE(rig.board.guard_module.isRunning());
+  rig.run(guard::GUARD_AUTOSTART_DELAY_MILLIS);
   EXPECT_EQ(Lines({ "Guard started after reboot" }), rig.alertsSince(0));
   EXPECT_TRUE(rig.board.guard_module.isRunning());
   EXPECT_EQ(Lines({ "Detect ON: wifi scanning, ble scanning" }), rig.type("det on"));
   EXPECT_EQ("unit: none", rig.unitLine());
   EXPECT_EQ(0u, rig.unit_switch.connections());
-  EXPECT_TRUE(rig.unit_switch.lookingForUnit());   // so far it has been calling for one
-
-  // ... for a quarter of a minute after its start; then it has none, and that is that
-  rig.run(6000);
-  EXPECT_FALSE(rig.unit_switch.lookingForUnit());
   size_t called = rig.host_to_unit.bytes.size();
   rig.run(10000);
   EXPECT_EQ(called, rig.host_to_unit.bytes.size());   // not a byte goes out any more
@@ -2495,7 +2501,7 @@ TEST(LinkProgram, AUnitWithoutAnyProgramIsGivenOneAfterTheSearch) {
   rig.boot();
   size_t before = rig.user.said.size();
   // nothing answers on the link (the unit holds no program), but its bootloader does
-  rig.run(unitlink::UNIT_FIXED.search_millis - 1000);
+  rig.run(unitlink::UNIT_FIXED.first_search_millis - 1000);
   EXPECT_EQ(0, rig.programmer.starts);
   rig.run(2000);
   EXPECT_EQ(1, rig.programmer.starts);
@@ -2606,7 +2612,7 @@ TEST(LinkSwitch, TheLineIsGivenBackOnlyWhenNoUnitIsLookedForAnyMore) {
   {   // a board without a unit: after the search
     SwitchRig rig;
     rig.boot();
-    rig.run(unitlink::UNIT_FIXED.search_millis - 1000);
+    rig.run(unitlink::UNIT_FIXED.first_search_millis - 1000);
     EXPECT_EQ(0, rig.line_given_back);
     rig.run(2000);
     EXPECT_EQ(1, rig.line_given_back);

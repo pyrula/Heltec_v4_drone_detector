@@ -566,7 +566,9 @@ void UnitSwitch::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     restartUnit(now_millis);   // it did not come back by itself
     return;
   }
-  if (_policy.search_millis > 0 && now_millis - _attempt_at >= _policy.search_millis) {
+  uint32_t search_millis = !_expected && _policy.first_search_millis > 0 ? _policy.first_search_millis
+                                                                         : _policy.search_millis;
+  if (_policy.search_millis > 0 && now_millis - _attempt_at >= search_millis) {
     // nothing answers on the link: a unit without a program answers as a bootloader
     if (_state == UNIT_AWAITED && startProgramming(now_millis, false)) {
       return;

@@ -84,6 +84,17 @@ All notable changes to this project are listed here. The format follows
   buffers took 7 to 8 kB of internal memory from a board that had to detect by itself
   (measured, USB firmware, `det` and `guard` on: 110 kB free without the unit's code, 103 kB
   with it and no unit answering, 110 kB again with this change once the search is over).
+- While the unit's program is written the serial driver gets by with small buffers (512 bytes
+  for the bootloader's answers, one frame for sending): a run with programming left 99 kB of
+  internal memory free at the least instead of 91 kB (USB firmware); with the Bluetooth
+  firmware and the phone connecting meanwhile 41 kB instead of 37 kB.
+- A board that never had a unit looks for one for 5 s after its start instead of 15 s (a unit
+  with its program answers within 1 to 3 s), then calls the unit's bootloader once and gives
+  the line's memory back: all of that is over before the board's own detection starts, 8 s
+  after the board. Measured without a unit: 110 kB free, 108 kB at the least, as with the
+  firmware that has no code for a unit. A board that did have a unit keeps looking for 15 s,
+  three times. Tried: an erased unit on a board that had none before is at work 34 s after
+  the Heltec's start.
 - The link sits out the pauses of the Heltec's main loop: MeshCore's rewriting of the contact
   file stops it for 5 to 7 s, which ended every session (and, three times in a row, switched
   the unit off). Now the host does not count its own standstill as silence of the unit, the

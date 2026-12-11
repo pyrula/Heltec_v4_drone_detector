@@ -212,7 +212,9 @@ const uint8_t PROGRAM_TRIES = 3;   // per run of the Heltec
 //
 // A unit that is soldered in (UNIT_FIXED) is there or it is not. The Heltec looks for it
 // for a while after its own start; a board that never had a unit then stops looking and
-// works alone until its next restart. A board that did have one (UnitMemory) tells the user
+// works alone until its next restart. Such a board looks only briefly (a unit with its
+// program answers within a few seconds): the search is over, and the line's memory given
+// back, before the board's own detection starts. A board that did have one (UnitMemory) tells the user
 // when the unit does not answer. A unit that falls silent while working has hung or
 // restarted: it gets a moment to come back by itself (it then tells why it restarted), after
 // that it is restarted by its enable pin (UnitPower). A session shorter than
@@ -234,9 +236,11 @@ const uint8_t PROGRAM_TRIES = 3;   // per run of the Heltec
 struct UnitPolicy {
   uint32_t search_millis;   // how long a unit is looked for after the start and after a restart of it; 0: always
   uint8_t give_up_after;    // failures in a row that end it; 0: never, the unit is held off instead
+  uint32_t first_search_millis;   // the same on a board that never had a unit (0: as search_millis)
 };
-const UnitPolicy UNIT_FIXED = { 15000, 3 };
-const UnitPolicy UNIT_PLUGGABLE = { 0, 0 };
+// (5 s, one call of the unit's bootloader of 1.6 s: over before the modules' own start 8 s after the board's)
+const UnitPolicy UNIT_FIXED = { 15000, 3, 5000 };
+const UnitPolicy UNIT_PLUGGABLE = { 0, 0, 0 };
 
 const uint32_t UNIT_STABLE_MILLIS = 5 * 60 * 1000;
 const uint32_t UNIT_GRACE_MILLIS = 2000;    // a silent unit may come back by itself for this long
