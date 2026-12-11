@@ -49,6 +49,16 @@ pio run -d tools\rid_transmitter
 Flashing a board that already has the transmitter:
 `scripts\flash.cmd -Port COM5 -File tools\rid_transmitter\.pio\build\heltec_v4_rid_transmitter\firmware.bin`
 
+The same program builds for an ESP32-C5 board, to test the detector unit in the 5 GHz band:
+`set channel` then also takes 36…165 and the NAN frames go out on channel 149. That build has
+no Bluetooth part and sends with 10 dBm. It needs the newer PlatformIO that
+`scripts\unit_build.cmd` sets up in the project's `build\c5_tools` folder:
+
+```
+set PLATFORMIO_CORE_DIR=<project>\build\c5_tools\home
+build\c5_tools\venv\Scripts\pio.exe run -d tools\rid_transmitter -e esp32c5_rid_transmitter -t upload --upload-port COMx
+```
+
 The first flash of another board also needs the bootloader and the partition table (files from the
 same folder `.pio\build\heltec_v4_rid_transmitter\`; `boot_app0.bin` is in
 `%USERPROFILE%\.platformio\packages\framework-arduinoespressif32\tools\partitions\`):

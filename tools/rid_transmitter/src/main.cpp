@@ -15,7 +15,8 @@
 //   set nan on|off         WiFi NAN frames
 //   set ble on|off         Bluetooth 4 advertisements
 //   set interval <ms>      time between WiFi transmissions (100..5000, default 500)
-//   set channel <1..13>    WiFi channel for beacons (NAN always uses channel 6)
+//   set channel <1..13>    WiFi channel for beacons (NAN always uses channel 6); the ESP32-C5 build
+//                          also takes 36...165 (NAN then uses channel 149)
 //   set lat <degrees> | set lon <degrees> | set alt <metres>   centre of the flight
 //   set id <text>          drone identifier, must start with TEST
 //
@@ -81,21 +82,37 @@
 // networks carry one and the same running clock - as they would from any flood tool on this chip.)
 //
 // The Remote ID frames themselves are built by the reference implementation opendroneid-core-c.
+//
+// The same program builds for an ESP32-C5 board (second environment in platformio.ini), to
+// test the detector unit in the 5 GHz band: 'set channel' then also takes 36...165, and the
+// NAN frames go out on channel 149 when the beacon channel is a 5 GHz one. That build has no
+// Bluetooth part and sends with 10 dBm.
 
 #include <Arduino.h>
-#include <BLEDevice.h>
 #include <WiFi.h>
-#include <esp_gap_ble_api.h>
 #include <esp_wifi.h>
 #include <math.h>
+#if __has_include(<esp_mac.h>)
+  #include <esp_mac.h>   // esp_read_mac(), where the newer framework keeps it
+#endif
+
+#if CONFIG_IDF_TARGET_ESP32C5
+  #define TX_HAS_5GHZ 1
+  #define TX_POWER_QUARTER_DBM 40   // 10 dBm: within what the 5 GHz band allows everywhere in it
+#else
+  #define TX_HAS_BLE 1
+  #define LED_PIN 35
+  #include <BLEDevice.h>
+  #include <esp_gap_ble_api.h>
+#endif
 
 extern "C" {
 #include <opendroneid.h>
 #include <odid_wifi.h>
 }
 
-#define LED_PIN            35
 #define NAN_CHANNEL        6
+#define NAN_CHANNEL_5      149      // ... and in the 5 GHz band
 #define FLIGHT_RADIUS_M    150.0
 #define FLIGHT_SPEED_MPS   8.0f
 #define FLIGHT_HEIGHT_M    60.0f
@@ -118,7 +135,11 @@ enum SequenceMode : uint8_t {
 struct Config {
   bool wifi_beacon = true;
   bool wifi_nan = true;
+#ifdef TX_HAS_BLE
   bool ble = true;
+#else
+  bool ble = false;
+#endif
   uint32_t interval_ms = 500;
   uint8_t channel = 6;
   double lat = 52.2297;
@@ -267,6 +288,20 @@ static bool startWifi() {
     return false;
   }
   esp_wifi_get_mac(WIFI_IF_STA, wifi_mac);
+#ifdef TX_HAS_5GHZ
+  // Both bands, and every 20 MHz channel from 36 to 165 (one bit each, channel 36 is bit 1):
+  // left alone the driver tunes to the few channels of its world-safe domain only.
+  esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+  wifi_country_t country;
+  memset(&country, 0, sizeof(country));
+  memcpy(country.cc, "01", 2);
+  country.schan = 1;
+  country.nchan = 13;
+  country.policy = WIFI_COUNTRY_POLICY_MANUAL;
+  country.wifi_5g_channel_mask = 0x03FFFFFE;
+  esp_wifi_set_country(&country);
+  esp_wifi_set_max_tx_power(TX_POWER_QUARTER_DBM);
+#endif
   esp_wifi_set_promiscuous(true);   // lets us choose the channel without being connected
   return true;
 }
@@ -300,7 +335,7 @@ static void sendWifi() {
   if (config.wifi_nan) {
     int len = odid_wifi_build_message_pack_nan_action_frame(&uas, (char*)wifi_mac, ++nan_counter, frame_buffer,
                                                             sizeof(frame_buffer));
-    sendRaw(NAN_CHANNEL, len, nan_sent);
+    sendRaw(config.channel > 14 ? NAN_CHANNEL_5 : NAN_CHANNEL, len, nan_sent);
   }
 }
 
@@ -550,6 +585,8 @@ static void sendDisconnect() {
 
 /* ------------------------------------ Bluetooth ------------------------------------ */
 
+#ifdef TX_HAS_BLE
+
 static esp_ble_adv_params_t adv_params;
 
 static void onGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
@@ -615,6 +652,8 @@ static void sendBleMessage() {
   }
 }
 
+#endif   // TX_HAS_BLE
+
 /* -------------------------------------- control -------------------------------------- */
 
 static void stopTransmitting(const char* why) {
@@ -622,9 +661,13 @@ static void stopTransmitting(const char* why) {
     return;
   }
   transmitting = false;
+#ifdef TX_HAS_BLE
   esp_ble_gap_stop_advertising();
+#endif
   stopWifi();
+#ifdef LED_PIN
   digitalWrite(LED_PIN, LOW);
+#endif
   Serial.printf("STOPPED (%s): %u beacons, %u nan, %u ble updates, %u network beacons, %u disconnects, "
                 "%u flood beacons, %u karma, %u pwnagotchi, %u errors\n",
                 why, (unsigned)beacons_sent, (unsigned)nan_sent, (unsigned)ble_updates, (unsigned)net_sent,
@@ -741,7 +784,12 @@ static void handleSet(char* name, char* value) {
   } else if (strcmp(name, "nan") == 0) {
     ok = parseOnOff(value, config.wifi_nan);
   } else if (strcmp(name, "ble") == 0) {
+#ifdef TX_HAS_BLE
     ok = parseOnOff(value, config.ble);
+#else
+    Serial.println("ERROR: this build (ESP32-C5) has no Bluetooth part");
+    return;
+#endif
   } else if (strcmp(name, "interval") == 0) {
     long ms = atol(value);
     ok = ms >= 100 && ms <= 5000;
@@ -751,6 +799,11 @@ static void handleSet(char* name, char* value) {
   } else if (strcmp(name, "channel") == 0) {
     long channel = atol(value);
     ok = channel >= 1 && channel <= 13;
+#ifdef TX_HAS_5GHZ
+    bool low_5 = channel >= 36 && channel <= 144 && channel % 4 == 0 && !(channel > 64 && channel < 100);
+    bool high_5 = channel >= 149 && channel <= 165 && channel % 4 == 1;
+    ok = ok || low_5 || high_5;
+#endif
     if (ok) {
       config.channel = (uint8_t)channel;
     }
@@ -947,13 +1000,19 @@ static void handleLine(char* text) {
 
 void setup() {
   Serial.begin(115200);
+#ifdef ESP32_CPU_FREQ
   setCpuFrequencyMhz(ESP32_CPU_FREQ);
+#endif
+#ifdef LED_PIN
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
+#endif
 
+#ifdef TX_HAS_BLE
   BLEDevice::init("RID-TEST");
   BLEDevice::setCustomGapHandler(onGapEvent);
   startBle();
+#endif
 
   Serial.println("READY Remote ID test transmitter (idle; send 'start')");
 }
@@ -986,9 +1045,13 @@ void loop() {
   if ((config.wifi_beacon || config.wifi_nan) && (int32_t)(now - next_wifi_at) >= 0) {
     next_wifi_at = now + config.interval_ms;
     updateFlight(now);
+#ifdef LED_PIN
     digitalWrite(LED_PIN, HIGH);
+#endif
     sendWifi();
+#ifdef LED_PIN
     digitalWrite(LED_PIN, LOW);
+#endif
   }
 
   if (config.net && (int32_t)(now - next_net_at) >= 0) {
@@ -1028,10 +1091,12 @@ void loop() {
     }
   }
 
+#ifdef TX_HAS_BLE
   if (config.ble && (int32_t)(now - next_ble_at) >= 0) {
     next_ble_at = now + BLE_ROTATE_MILLIS;
     updateFlight(now);
     sendBleMessage();
   }
+#endif
   delay(config.flood ? 1 : 2);
 }

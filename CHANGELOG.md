@@ -123,6 +123,11 @@ All notable changes to this project are listed here. The format follows
   treated as a lost unit: the Heltec's own modules take over and carry the command out. Measured
   on the unit's board: 2.6 mA asleep instead of 46.5 mA idle; 2.6 s from a command to its answer.
   PC tests with the real modules on both sides.
+- Test transmitter for the 5 GHz band: `tools\rid_transmitter` also builds for an ESP32-C5 board
+  (WiFi channels 36…165, NAN frames on channel 149; no Bluetooth part). Tried with it against a
+  Heltec with a detector unit: Remote ID in beacons and in NAN frames on channel 149, a network
+  that looks like a drone on channels 44 and 149, and a flood of disconnect frames on channel 149
+  all raise their alerts.
 
 ### Changed
 
