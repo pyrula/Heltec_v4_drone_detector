@@ -134,6 +134,19 @@ All notable changes to this project are listed here. The format follows
 - `det` and `guard` can be paused and resumed by the firmware (for the detector unit). Their
   behaviour on a Heltec without a unit is unchanged.
 
+### Fixed
+
+- A WiFi transmitter with an exact rhythm could stay unheard. The radio is deaf to WiFi while it
+  listens for Bluetooth, 20 ms out of every 100 ms; a drone that sends its Remote ID every 500 ms
+  or every second by a timer hits those 20 ms every time or never, whatever channel the detector
+  is on. Measured with a detector unit and a transmitter in an exact rhythm of 500 ms on channel
+  149: 4 of 24 starts without an alert within 25 s (none of 12 with `det ble off`). The Bluetooth
+  scan now repeats every 101.875 ms, so such frames walk through its rhythm: 24 of 24 starts with
+  an alert, the slowest after 10 s; 12 of 12 on channel 6 with a frame a second. The same timing
+  is used on a Heltec without a unit (not measured there).
+- Test transmitter: the WiFi frames keep an exact rhythm instead of falling behind by a
+  millisecond or two each time.
+
 ## [0.6.1] - 2026-12-11
 
 ### Added

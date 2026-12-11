@@ -51,11 +51,17 @@ static const uint8_t OTHER_CHANNELS[] = { 1,  36,  2,   40,  3,   44,  4,   48, 
 #define HOP_ROUND_STEPS (2 * OTHER_CHANNEL_COUNT)   // every other step is one of the two above
 #endif
 
-// Bluetooth scan timing, in units of 0.625 ms: listen 20 ms out of every 100 ms.
+// Bluetooth scan timing, in units of 0.625 ms: listen 20 ms out of every 101.875 ms.
 // One radio serves WiFi and Bluetooth in turns. Bluetooth Remote ID repeats several
 // times a second on three channels and is caught quickly even with a small share;
 // WiFi needs the time, because it has 13 channels to visit.
-#define BLE_SCAN_INTERVAL 160
+//
+// Not 100 ms: while Bluetooth listens WiFi is deaf, and a WiFi transmitter with a period that
+// is a multiple of the scan's (500 ms, 1 s - what a timer in a drone gives) would hit those
+// 20 ms every time, or never. One in five such transmitters was not heard at all (measured:
+// 4 of 24 starts without an alert within 25 s, none of 12 with Bluetooth off). With 163 units
+// its frames walk through the scan's rhythm by several milliseconds each.
+#define BLE_SCAN_INTERVAL 163
 #define BLE_SCAN_WINDOW   32
 
 // NimBLE only: a Bluetooth scan that is wanted and has not been running for this long is

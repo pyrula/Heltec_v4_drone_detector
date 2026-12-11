@@ -1043,7 +1043,13 @@ void loop() {
   }
 
   if ((config.wifi_beacon || config.wifi_nan) && (int32_t)(now - next_wifi_at) >= 0) {
-    next_wifi_at = now + config.interval_ms;
+    // Counted from the time it was due, not from now: the frames keep their rhythm, as those
+    // of a transmitter driven by a timer do, instead of falling behind by a millisecond or
+    // two each time.
+    next_wifi_at += config.interval_ms;
+    if ((int32_t)(now - next_wifi_at) >= 0) {
+      next_wifi_at = now + config.interval_ms;   // far behind (a long pause): start the rhythm anew
+    }
     updateFlight(now);
 #ifdef LED_PIN
     digitalWrite(LED_PIN, HIGH);
