@@ -4,6 +4,8 @@
 
 #ifdef SCANNER_BLE_BLUEDROID
   #include <BLEDevice.h>
+
+  #include "../cmd_channel/BluetoothSleepSetup.h"
 #endif
 #ifdef SCANNER_BLE_NIMBLE
   #include <host/ble_hs.h>
@@ -661,6 +663,7 @@ bool Esp32Scanner::startBle() {
     return false;
   }
   if (!BLEDevice::getInitialized()) {
+    bluetoothStackStarts();
     BLEDevice::init("");   // builds without the Bluetooth app link: bring the stack up for listening
   }
   BLEDevice::setCustomGapHandler(&Esp32Scanner::onGapEvent);
@@ -676,9 +679,11 @@ bool Esp32Scanner::startBle() {
 
   setBleError("", 0);
   _ble_wanted = true;
+  bluetoothScanning(true);   // the radio stays awake for the listening, as it always did
   esp_err_t result = esp_ble_gap_set_scan_params(&params);   // scanning starts in onGapEvent()
   if (result != ESP_OK) {
     _ble_wanted = false;
+    bluetoothScanning(false);
     setBleError("scan setup refused", result);
     return false;
   }
@@ -691,6 +696,7 @@ void Esp32Scanner::stopBle() {
   }
   _ble_wanted = false;
   esp_ble_gap_stop_scanning();
+  bluetoothScanning(false);
 }
 
 #elif defined(SCANNER_BLE_NIMBLE)

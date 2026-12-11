@@ -101,6 +101,17 @@ All notable changes to this project are listed here. The format follows
   unit waits 20 s for a silent host and goes on working meanwhile, and a side that stood still
   for longer than the other waits leaves the session by itself. Tried: a save of 350 contacts
   (6.7 s) with the session staying up.
+- The Bluetooth radio sleeps between its events (requirements B-01…B-06). The Arduino libraries
+  start the Bluetooth controller of the ESP32-S3 without its sleep, which keeps the radio powered
+  all the time; the module now starts the controller itself, before MeshCore does, with the sleep
+  switched on. MeshCore's files are not touched. Measured on a Heltec V4 whose detection runs on a
+  detector unit, phone disconnected: 67.5 mA instead of 122 mA; the Heltec and the unit together
+  140 mA instead of 198 mA. While the board itself listens for Bluetooth (detection without a
+  unit) the controller is kept awake as before. New commands: `bt` shows the state,
+  `bt sleep off` keeps the radio awake at once and, after the next restart, leaves the start of
+  Bluetooth to MeshCore as it was (`bt sleep on` brings the sleep back); the setting is stored.
+  `status` shows `BT sleep ON`, `OFF` or `NOT WORKING` in its line of states. Build flag
+  `WITH_BT_SLEEP`. PC tests of the commands and of the rules.
 
 ### Changed
 

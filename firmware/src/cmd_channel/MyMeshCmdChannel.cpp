@@ -12,6 +12,7 @@
 
 #include <string.h>
 
+#include "BluetoothSleepSetup.h"
 #include "BuildCheck.h"
 #include "CommandChannel.h"
 #include "SystemModule.h"
@@ -99,6 +100,12 @@ void MyMesh::setupCmdChannel() {
   command_channel.addModule(&system_module);
 #ifdef WITH_LORA_SWITCH
   command_channel.addModule(setupLoraModule());
+#endif
+  command_channel.addModule(setupBluetoothSleep());   // NULL (built without it) is ignored
+#ifdef BLE_PIN_CODE
+  // The firmware brings Bluetooth up for the app right after this. A build without the
+  // Bluetooth app link leaves the radio alone until the detector listens for Bluetooth.
+  bluetoothStackStarts();
 #endif
 #ifdef WITH_DETECTOR
   cmdch::Module* detector = setupDetectorModule();   // NULL (unsupported platform) is ignored

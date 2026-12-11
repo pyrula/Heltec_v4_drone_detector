@@ -95,6 +95,7 @@ start).
 | `guard learn <n>` | take watched network `n` in anew (after adding a repeater or replacing the router) |
 | `lora`, `lora on\|off` | state of the LoRa radio; switching it off to save battery (no mesh traffic meanwhile) and on again |
 | `lora autostart on\|off` | LoRa on after a restart (on by default) |
+| `bt`, `bt sleep on\|off` | whether the Bluetooth radio sleeps between its events (on by default, saves battery); `off` keeps it awake, should the phone connection ever misbehave |
 
 What the answers and alerts look like and what they mean: the
 [user manual](docs/user_manual.md). The full description of how it works, the requirements and

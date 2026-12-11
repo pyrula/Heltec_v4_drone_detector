@@ -1,8 +1,9 @@
 # The module's sources that do not depend on the hardware or on MeshCore, relative to
 # firmware/src. The unit tests and the analysis scripts on a PC compile exactly these.
 # (Not listed: Esp32Scanner, DetectorSetup, MyMeshCmdChannel, SystemModule, TwinFileSetup, LoraSetup,
-# LoraSwitchRadio - the glue to
-# the ESP32 and to MeshCore, which only the firmware build compiles.)
+# BluetoothSleepSetup, LoraSwitchRadio - the glue to the ESP32 and to MeshCore, which only the
+# firmware build compiles.)
+cmd_channel/BluetoothSleep.cpp
 cmd_channel/CommandChannel.cpp
 cmd_channel/RunSummary.cpp
 cmd_channel/TwinFile.cpp

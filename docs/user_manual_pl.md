@@ -363,6 +363,11 @@ Co można wyłączyć:
 
 - **Samo wykrywanie** (39 mA): `det off` i `guard off`, gdy nie jest potrzebne.
 
+Radio Bluetooth samo śpi między swoimi zdarzeniami; niczego nie trzeba w tym celu włączać.
+Gdyby połączenie z telefonem kiedyś sprawiało kłopoty, `bt sleep off` trzyma radio obudzone
+(ok. 55 mA więcej zawsze, gdy płytka sama nie nasłuchuje), a `bt sleep on` przywraca usypianie,
+po restarcie, jeśli tak mówi odpowiedź. `bt` pokazuje stan.
+
 Nadawanie LoRa z mocą 22 dBm pobiera ok. 570 mA przez pół sekundy. Czas pracy na baterii nie
 został jeszcze zmierzony.
 
@@ -475,3 +480,6 @@ Wpisywane na kanale `NodeCmd`.
 | `lora` | stan |
 | `lora on`, `lora off` | radio LoRa włączone, wyłączone (wyłączone oszczędza baterię; brak ruchu w sieci mesh) |
 | `lora autostart on\|off` | LoRa włączone po restarcie (domyślnie tak) |
+| **Bluetooth** | |
+| `bt` | czy radio Bluetooth śpi między swoimi zdarzeniami |
+| `bt sleep on\|off` | usypianie włączone, wyłączone (domyślnie włączone; wyłączone trzyma radio obudzone i zużywa więcej baterii) |

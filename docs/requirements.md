@@ -521,7 +521,7 @@ contacts and channels (D-01, checked with resets over USB).
 
 ### Current drawn
 
-Measured with a USB meter between the power supply and the board's USB port (5.06 V, about 100
+Measured with a USB meter between a USB port of a PC and the board's USB port (5.06 V, about 100
 samples a second, averages over 3 minutes or more), Heltec V4.3 with a GNSS module, Bluetooth
 firmware, LoRa power set to 22 dBm. The figures include the losses of the board's own voltage
 converter; from a battery the current is different, the power about the same.
@@ -573,6 +573,22 @@ Limits: while LoRa is off nothing is received, so messages sent to the module me
 to it (the mesh does not store them). A packet that is on its way out when `lora off` arrives is
 let out first (up to 5 s). New radio settings from the app reach the sleeping radio and hold when
 it is switched on.
+
+### Bluetooth radio asleep
+
+The Bluetooth controller of the ESP32-S3 keeps the radio powered all the time unless it is started
+with its sleep switched on, and the Arduino libraries start it without. That costs about 55 mA
+for nothing whenever the board does not listen for WiFi or Bluetooth itself: with a detector unit
+doing the detection, or with detection switched off.
+
+| ID | Requirement | Prio | Status | Notes |
+|---|---|---|---|---|
+| B-01 | The Bluetooth controller is started with its sleep switched on: the radio is powered only for what Bluetooth has to send or receive (advertising, the connection to the phone) | M | Done | The module starts the controller before MeshCore's Bluetooth code, which leaves a running controller as it is. Heltec with a detector unit, GNSS off, 3 minutes each: phone disconnected 67.5 mA (before: 122 mA), phone connected and idle 61–62 mA (before: 120 mA); Heltec and unit together 140.4 mA (before: 198.2 mA) |
+| B-02 | While the board itself listens for Bluetooth (detection without a unit) the controller is kept awake, as before the change | M | Done | The WiFi receiver keeps the radio powered then anyway: 121 mA with and without the sleep. Remote ID over Bluetooth is received and raises its alert |
+| B-03 | `bt sleep off` keeps the radio awake at once and is stored; after a restart the start of Bluetooth is left to MeshCore, exactly as without this module. `bt sleep on` brings the sleep back: at once in a run that started with it, otherwise after the next restart | M | Done | Measured: 121.5 mA right after `bt sleep off`, 122–124 mA after a restart with it, 67.5 mA again after `bt sleep on` and a restart |
+| B-04 | `bt` shows whether the radio sleeps and, when it does not, why; `status` shows `BT sleep ON`, `OFF` or `NOT WORKING`. A controller that could not be started with its sleep is left to MeshCore's own start, and one alert says so | S | Done | The failed start: PC tests only |
+| B-05 | No changes in MeshCore's files; the firmware can be built without it (`WITH_BT_SLEEP`) | M | Done | |
+| B-06 | The connection to the phone and the detection work as before | M | In progress | Tried: several connections and synchronisations in a row without a difference; the alert for Remote ID over Bluetooth on a board without a unit. A night's run is still to come |
 
 ## 5. Test tools
 

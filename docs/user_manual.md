@@ -359,6 +359,11 @@ What can be switched off:
 
 - **Detection itself** (39 mA): `det off` and `guard off` when it is not needed.
 
+The Bluetooth radio sleeps between its events by itself; nothing has to be switched on for that.
+Should the connection to the phone ever misbehave, `bt sleep off` keeps the radio awake (about
+55 mA more whenever the board does not listen itself) and `bt sleep on` brings the sleep back,
+after a restart when the message says so. `bt` shows the state.
+
 A LoRa transmission at 22 dBm draws about 570 mA for half a second. The time of work on a
 battery has not been measured yet.
 
@@ -471,3 +476,6 @@ Typed on the `NodeCmd` channel.
 | `lora` | state |
 | `lora on`, `lora off` | LoRa radio on, off (off saves battery; no mesh traffic) |
 | `lora autostart on\|off` | LoRa on after a restart (default on) |
+| **Bluetooth** | |
+| `bt` | does the Bluetooth radio sleep between its events |
+| `bt sleep on\|off` | the sleep on, off (default on; off keeps the radio awake and uses more battery) |
