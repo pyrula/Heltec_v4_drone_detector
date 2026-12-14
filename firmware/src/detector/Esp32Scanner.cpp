@@ -360,6 +360,7 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
       portENTER_CRITICAL(&self->_queue_lock);
       self->_guard->disconnects.add(disconnect, (int8_t)packet->rx_ctrl.rssi, channel);
       portEXIT_CRITICAL(&self->_queue_lock);
+      self->_hold.suspect(millis());   // a flood, if it is one, shows itself when the radio stays here
       return;   // counted; such a frame carries nothing else of interest
     }
     guard::Beacon beacon;
@@ -526,6 +527,7 @@ bool Esp32Scanner::startWifi() {
   _hop_index = (uint16_t)(esp_random() % HOP_SEQUENCE_LEN);   // no fixed starting point either
 #endif
   tune(nextChannel());
+  _hold.clear();
 
   _wifi_error = "";
   _wifi_running = true;
@@ -574,6 +576,11 @@ void Esp32Scanner::onHopTimer(void* self_pointer) {
   Esp32Scanner* self = (Esp32Scanner*)self_pointer;
   if (!self->_wifi_running) {
     return;   // stopped in the meantime
+  }
+  uint32_t stay_millis = self->_hold.left(millis());
+  if (stay_millis > 0) {
+    esp_timer_start_once(self->_hop_timer, (uint64_t)stay_millis * 1000);   // a disconnect frame: stay
+    return;
   }
   self->tune(self->nextChannel());
   self->armHopTimer();
@@ -884,6 +891,7 @@ void Esp32Scanner::readCounters(det::ScanCounters& dest) const {
   dest.wifi_frames_5ghz = _wifi_frames_5ghz;
   dest.queue_capacity = _queue_capacity;
   dest.queue_peak = _queue_peak;
+  dest.channel_holds = _hold.holds();
   for (int i = 0; i < det::WIFI_CHANNEL_COUNT; i++) {
     dest.wifi_per_channel[i] = _wifi_per_channel[i];
   }

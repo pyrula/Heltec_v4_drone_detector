@@ -22,6 +22,7 @@
   #define SCANNER_WIFI_5GHZ 1
 #endif
 
+#include "ChannelHold.h"
 #include "ScanBackend.h"
 
 // Listens on the ESP32's radio: WiFi management frames on channels 1..13 of the 2.4 GHz band
@@ -34,7 +35,8 @@
 // the main loop, which fetches them with pollFrame().
 //
 // For the WiFi guard the frames that disconnect devices are only counted, per network,
-// right in the WiFi task: a flood of them must not fill the queue of drone frames. In the
+// right in the WiFi task: a flood of them must not fill the queue of drone frames. The first
+// of them also makes the radio stay on its channel for two seconds (ChannelHold.h). In the
 // same place every network announcing itself is looked up in a table, to notice networks
 // that were not there before.
 //
@@ -106,6 +108,7 @@ private:
 #endif
   volatile uint32_t _hops_refused;
   esp_timer_handle_t _hop_timer;
+  det::ChannelHold _hold;         // staying on a channel after a disconnect frame
 
   volatile bool _ble_wanted;
 #ifdef SCANNER_BLE_NIMBLE

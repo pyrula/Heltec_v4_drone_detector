@@ -226,6 +226,7 @@ TEST(LinkRadioWire, TheCountersComeBackAsTheyWent) {
   counted.dropped_frames = 17;
   counted.queue_capacity = 256;
   counted.queue_peak = 99;
+  counted.channel_holds = 123456;
   uint8_t message[unitlink::RADIO_COUNTERS_SIZE];
   unitlink::encodeRadioCounters(counted, message);
 
@@ -239,6 +240,7 @@ TEST(LinkRadioWire, TheCountersComeBackAsTheyWent) {
   EXPECT_EQ(17u, back.dropped_frames);
   EXPECT_EQ(256, back.queue_capacity);
   EXPECT_EQ(99, back.queue_peak);
+  EXPECT_EQ(123456u, back.channel_holds);
   EXPECT_EQ(0u, back.ble_adverts);   // not its business
   EXPECT_FALSE(back.wifi_5ghz);
 

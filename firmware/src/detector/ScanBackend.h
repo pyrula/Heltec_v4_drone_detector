@@ -22,6 +22,7 @@ struct ScanCounters {
   bool wifi_5ghz = false;      // this radio listens in the 5 GHz band as well
   uint32_t wifi_frames_5ghz = 0;   // ... and this many of the WiFi frames came from there
   uint32_t dropped_frames = 0; // interesting frames lost: queue full or frame too long
+  uint32_t channel_holds = 0;  // times the radio stayed on a channel after a disconnect frame (ChannelHold.h)
   uint16_t queue_capacity = 0; // frames the radio side can hold for the main loop; 0 = not reported
   uint16_t queue_peak = 0;     // the most it has held at once
 };

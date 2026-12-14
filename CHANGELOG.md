@@ -140,8 +140,18 @@ All notable changes to this project are listed here. The format follows
   unit's radio in both bands, as before. `unit` shows a line about it:
   `this board's radio: listens for the unit (WiFi 2.4 GHz, guard)`. Costs the current of the
   Heltec's WiFi receiver. PC tests of the messages, of joining what two radios counted, of the
-  guard and the detector on top of two radios and of the two boards together; not tried on the
-  hardware yet.
+  guard and the detector on top of two radios and of the two boards together. Tried on the wired
+  boards with the test transmitter next to them, time from its start to the alert (16 trials
+  each, an alert every time): Remote ID in a beacon on channel 149 every 500 ms: median 0.7 s,
+  longest 3.2 s (before: about 1.9 s and 9.7 s); on channel 1 every 200 ms: 1.6 s and 2.4 s; on
+  channel 6 once a second: 0.7 s and 9.2 s; on channel 36 every 200 ms: 7.1 s and 36 s.
+- The radio stays on a channel after a disconnect frame: the first deauthentication or
+  disassociation frame the WiFi guard hears makes the radio stay where it is for 2 s, so that a
+  thin flood on a channel the radio visits only for a tenth of a second every few seconds shows
+  itself; after that the radio hops as usual for 20 s, whatever arrives, so that nobody can keep
+  it on one channel (at worst a tenth of its time). On the Heltec and on the unit alike. Tried
+  with 25 frames a second on channel 36: an alert in 8 of 8 trials, median 3.0 s, where there
+  was none within 45 s before; channels 6, 149 and 11 raise theirs in 1.5 s, 1.8 s and 3.8 s.
 
 ### Changed
 

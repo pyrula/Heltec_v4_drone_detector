@@ -373,6 +373,7 @@ void encodeRadioCounters(const det::ScanCounters& counters, uint8_t dest[RADIO_C
   out.u32(counters.dropped_frames);
   out.u16(counters.queue_capacity);
   out.u16(counters.queue_peak);
+  out.u32(counters.channel_holds);
 }
 
 bool decodeRadioCounters(const uint8_t* src, size_t len, det::ScanCounters& dest) {
@@ -389,6 +390,7 @@ bool decodeRadioCounters(const uint8_t* src, size_t len, det::ScanCounters& dest
   dest.dropped_frames = in.u32();
   dest.queue_capacity = in.u16();
   dest.queue_peak = in.u16();
+  dest.channel_holds = in.u32();
   return in.intact();
 }
 
@@ -798,6 +800,7 @@ void addCounters(det::ScanCounters& into, const det::ScanCounters& other) {
     into.wifi_per_channel[i] += other.wifi_per_channel[i];
   }
   into.dropped_frames += other.dropped_frames;
+  into.channel_holds += other.channel_holds;
   if (other.queue_peak > into.queue_peak) {
     into.queue_peak = other.queue_peak;
   }
@@ -1090,6 +1093,7 @@ void RadioServer::sendCounters(uint32_t now_millis) {
     counted.wifi_per_channel[i] -= _baseline.wifi_per_channel[i];
   }
   counted.dropped_frames -= _baseline.dropped_frames;
+  counted.channel_holds -= _baseline.channel_holds;
   uint8_t message[RADIO_COUNTERS_SIZE];
   encodeRadioCounters(counted, message);
   _line->send(MSG_RADIO_COUNTERS, message, sizeof(message));

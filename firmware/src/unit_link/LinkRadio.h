@@ -73,7 +73,7 @@ size_t encodeRadioFrame(const det::Frame& frame, uint8_t* dest, size_t dest_size
 bool decodeRadioFrame(const uint8_t* src, size_t len, det::Frame& dest);
 
 // Of the counters: what a radio for WiFi in the 2.4 GHz band counts.
-const size_t RADIO_COUNTERS_SIZE = 4 + 4 + 4 * det::WIFI_CHANNEL_COUNT + 4 + 2 + 2;
+const size_t RADIO_COUNTERS_SIZE = 4 + 4 + 4 * det::WIFI_CHANNEL_COUNT + 4 + 2 + 2 + 4;
 void encodeRadioCounters(const det::ScanCounters& counters, uint8_t dest[RADIO_COUNTERS_SIZE]);
 bool decodeRadioCounters(const uint8_t* src, size_t len, det::ScanCounters& dest);
 

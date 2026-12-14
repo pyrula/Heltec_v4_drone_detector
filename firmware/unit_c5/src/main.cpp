@@ -272,18 +272,21 @@ void loop() {
         (unsigned long)sessions, (unsigned long)losses, (unsigned long)(ESP.getFreeHeap() / 1024),
         (unsigned long)(ESP.getMinFreeHeap() / 1024), (unsigned long)(ESP.getFreePsram() / 1024),
         (unsigned long)(node != NULL ? node->textsDropped() : 0), (unsigned long)link_port.frames_dropped);
-    say("   wifi %lu frames, of them 5 GHz %lu, hops refused %lu, ble %lu adverts, queue peak %u of %u, dropped %lu",
+    say("   wifi %lu frames, of them 5 GHz %lu, hops refused %lu, holds %lu, ble %lu adverts, queue peak %u of %u, "
+        "dropped %lu",
         (unsigned long)heard.wifi_frames, (unsigned long)heard.wifi_frames_5ghz,
-        (unsigned long)(scanner != NULL ? scanner->hopsRefused() : 0), (unsigned long)heard.ble_adverts,
-        (unsigned)heard.queue_peak, (unsigned)heard.queue_capacity, (unsigned long)heard.dropped_frames);
+        (unsigned long)(scanner != NULL ? scanner->hopsRefused() : 0), (unsigned long)heard.channel_holds,
+        (unsigned long)heard.ble_adverts, (unsigned)heard.queue_peak, (unsigned)heard.queue_capacity,
+        (unsigned long)heard.dropped_frames);
     if (radios != NULL && heltec_radio != NULL) {
       // (this board's own radio only, above; the Heltec's below)
       det::ScanCounters heltec_heard;
       bool known = heltec_radio->readCounters(heltec_heard);
-      say("   heltec radio: %s%s%s, wifi %lu frames, frames lost here %lu",
+      say("   heltec radio: %s%s%s, wifi %lu frames, holds %lu, frames lost here %lu",
           radios->otherListens() ? "listens (2.4 GHz), own radio 5 GHz only" : "not used, own radio both bands",
           heltec_radio->error()[0] != 0 ? ": " : "", heltec_radio->error(),
-          (unsigned long)(known ? heltec_heard.wifi_frames : 0), (unsigned long)heltec_radio->framesDropped());
+          (unsigned long)(known ? heltec_heard.wifi_frames : 0),
+          (unsigned long)(known ? heltec_heard.channel_holds : 0), (unsigned long)heltec_radio->framesDropped());
     }
   }
   delay(1);
