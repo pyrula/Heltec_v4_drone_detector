@@ -5,6 +5,7 @@
 
 #include "../cmd_channel/CommandChannel.h"
 #include "LinkFiles.h"
+#include "LinkRadio.h"
 #include "LinkSession.h"
 
 // What travels in a session between the Heltec and the detector unit, and the two ends
@@ -99,6 +100,14 @@ public:
   // The modules of this board whose work the unit takes over. The unit has the same ones in
   // the same order. The array must stay valid; at most MAX_SWITCHED_MODULES.
   void attachModules(cmdch::Module* const* modules, int count);
+  // This board's radio, lent to the unit while the modules here are paused (LinkRadio.h).
+  void attachRadio(RadioServer& radio) {
+    _radio = &radio;
+    radio.attach(_line);
+  }
+  // One line for 'unit' about that radio: "this board's radio: listens for the unit (WiFi 2.4 GHz)".
+  // False: this board lends none.
+  bool describeRadio(char* dest, size_t dest_size) const;
 
   // Call on every pass of the main loop, again while it does not return NODE_NOTHING.
   // Messages of the unit are delivered from inside this call. With NODE_CONNECTED the
@@ -144,9 +153,22 @@ public:
   uint32_t alertsFromUnit() const { return _alerts + _session_alerts; }
 
 private:
+  class SessionLine : public RadioLine {
+  public:
+    explicit SessionLine(HostSession& session) : _session(session) { }
+    bool send(uint8_t type, const uint8_t* payload, size_t len) override {
+      return _session.send(type, payload, len);
+    }
+
+  private:
+    HostSession& _session;
+  };
+
   void sendContext(uint32_t now_millis);
 
   HostSession _session;
+  SessionLine _line;
+  RadioServer* _radio;
   cmdch::Sink& _sink;
   uint32_t _alerts;           // of the sessions that have ended
   uint32_t _session_alerts;   // of this one, as the unit last said
@@ -395,6 +417,11 @@ public:
   // here and now, resumed when a session is ready and paused again when it is lost. The
   // array must stay valid; at most MAX_SWITCHED_MODULES. Do not call their begin().
   void attachModules(cmdch::Module* const* modules, int count);
+  // The Heltec's radio, which this unit puts to use beside its own (LinkRadio.h).
+  void attachRadio(RemoteRadio& radio) {
+    _radio = &radio;
+    radio.attach(_line);
+  }
   // The build of this program, told to every Heltec that calls (BUILD_ID_SIZE bytes).
   void setBuild(const uint8_t* build) { _session.setBuild(build); }
   // What the self-test at the start found: sent to the Heltec whenever a session is ready.
@@ -426,11 +453,24 @@ private:
     UnitSession& _session;
   };
 
+  class SessionLine : public RadioLine {
+  public:
+    explicit SessionLine(UnitSession& session) : _session(session) { }
+    bool send(uint8_t type, const uint8_t* payload, size_t len) override {
+      return _session.send(type, payload, len);
+    }
+
+  private:
+    UnitSession& _session;
+  };
+
   uint8_t workBits() const;
   void reportState(uint32_t now_millis);
 
   UnitSession _session;
   LinkSink _sink;
+  SessionLine _line;
+  RemoteRadio* _radio;
   cmdch::CommandChannel* _channel;
   MirrorUnit* _files;
   UnitContext* _context;

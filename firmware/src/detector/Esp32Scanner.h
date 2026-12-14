@@ -64,6 +64,9 @@ public:
   void finishNetworkScan(guard::ScanList& dest) override;
   bool takeWatch(guard::WatchReport& dest) override;
   void newNetworkCrowd(bool was_a_flood) override;
+#ifdef SCANNER_WIFI_5GHZ
+  void leave24GhzToAnother(bool on) override { _only_5ghz = on; }
+#endif
 
   // Channel changes the driver refused since the start: a channel it does not allow.
   uint32_t hopsRefused() const { return _hops_refused; }
@@ -97,6 +100,10 @@ private:
   volatile bool _wifi_running;
   const char* _wifi_error;
   uint16_t _hop_index;            // used by the hop timer only, once it runs
+#ifdef SCANNER_WIFI_5GHZ
+  volatile bool _only_5ghz;       // another radio has the 2.4 GHz band: the hop timer stays in the other one
+  uint16_t _hop_index_5ghz;       // used by the hop timer only
+#endif
   volatile uint32_t _hops_refused;
   esp_timer_handle_t _hop_timer;
 

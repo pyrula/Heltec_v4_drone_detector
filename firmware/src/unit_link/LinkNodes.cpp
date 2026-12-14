@@ -9,7 +9,8 @@ namespace unitlink {
 
 HostNode::HostNode(Port& port, uint8_t* queue, size_t queue_size, const char* own_version,
                    uint16_t max_message_len, uint8_t first_session, cmdch::Sink& sink)
-    : _session(port, queue, queue_size, own_version, max_message_len, first_session), _sink(sink), _alerts(0),
+    : _session(port, queue, queue_size, own_version, max_message_len, first_session), _line(_session),
+      _radio(NULL), _sink(sink), _alerts(0),
       _session_alerts(0), _files(NULL), _position(NULL), _clock(NULL), _context_sent(false), _context_at(0),
       _modules(NULL),
       _module_count(0), _unit_work(0), _reported(false), _resting(false) {
@@ -105,6 +106,21 @@ bool HostNode::sendCommand(const char* command, const char* args) {
   return _session.send(MSG_COMMAND, (const uint8_t*)line, len);
 }
 
+bool HostNode::describeRadio(char* dest, size_t dest_size) const {
+  if (_radio == NULL) {
+    return false;
+  }
+  if (_radio->listening()) {
+    snprintf(dest, dest_size, "this board's radio: listens for the unit (WiFi 2.4 GHz%s)",
+             _radio->guardListening() ? ", guard" : "");
+  } else if (_radio->error()[0] != 0) {
+    snprintf(dest, dest_size, "this board's radio: NOT used (%s)", _radio->error());
+  } else {
+    snprintf(dest, dest_size, "this board's radio: not asked for");
+  }
+  return true;
+}
+
 bool HostNode::askToRest() {
   uint8_t nothing = 0;
   return _session.send(MSG_REST, &nothing, 1);
@@ -118,6 +134,9 @@ void HostNode::rest(uint32_t now_millis) {
   _session_alerts = 0;
   if (_files != NULL) {
     _files->stop();
+  }
+  if (_radio != NULL) {
+    _radio->release();   // the unit sleeps: this board's radio has nobody to listen for
   }
   _session.close(now_millis);
   _unit_work = 0;
@@ -151,6 +170,9 @@ NodeEvent HostNode::loop(uint32_t now_millis) {
           if (!_context_sent || now_millis - _context_at >= CONTEXT_MILLIS) {
             sendContext(now_millis);
           }
+          if (_radio != NULL) {
+            _radio->pump(now_millis);
+          }
         }
         return NODE_NOTHING;
       case SESSION_CONNECTED: {
@@ -164,6 +186,9 @@ NodeEvent HostNode::loop(uint32_t now_millis) {
             modules[1] |= (uint8_t)(1 << i);
           }
           _modules[i]->pause();
+        }
+        if (_radio != NULL) {
+          _radio->release();   // lent anew when this unit asks for it
         }
         _resting = false;
         _unit_work = modules[1];
@@ -180,6 +205,9 @@ NodeEvent HostNode::loop(uint32_t now_millis) {
         _session_alerts = 0;
         if (_files != NULL) {
           _files->stop();   // a file that was arriving in pieces is not stored
+        }
+        if (_radio != NULL) {
+          _radio->release();   // before the modules here take the radio back
         }
         for (int i = 0; i < _module_count; i++) {
           _modules[i]->resume((_unit_work & (1 << i)) != 0);
@@ -198,6 +226,9 @@ NodeEvent HostNode::loop(uint32_t now_millis) {
           break;
         }
         if (_files != NULL && _files->handle(frame)) {
+          break;
+        }
+        if (_radio != NULL && _radio->handle(frame, now_millis)) {
           break;
         }
         if (frame.type == MSG_REST_READY) {
@@ -361,6 +392,9 @@ bool UnitSwitch::handleCommand(const char* command, const char* args, cmdch::Rep
     reply.line(line);
     if (_state == UNIT_CONNECTED && _node.unitReported()) {
       describeUnitReport(_node.unitReport(), line, sizeof(line));
+      reply.line(line);
+    }
+    if (_state == UNIT_CONNECTED && _node.describeRadio(line, sizeof(line))) {
       reply.line(line);
     }
   } else if (sameWord(args, "forget")) {
@@ -801,7 +835,8 @@ void UnitSwitch::describe(char* dest, size_t dest_size) const {
 /* ---------------------------------------- the unit ---------------------------------------- */
 
 UnitNode::UnitNode(Port& port, uint8_t* queue, size_t queue_size, const char* own_version)
-    : _session(port, queue, queue_size, own_version), _sink(_session), _channel(NULL), _files(NULL),
+    : _session(port, queue, queue_size, own_version), _sink(_session), _line(_session), _radio(NULL),
+      _channel(NULL), _files(NULL),
       _context(NULL), _ready(false), _modules(NULL), _module_count(0), _work_told(false), _work(0),
       _report_set(false), _alerts_at_ready(0), _resting(false), _rest_told(false), _state_reported(false),
       _state_work(0), _state_alerts(0), _state_at(0) {
@@ -912,6 +947,9 @@ NodeEvent UnitNode::loop(uint32_t now_millis) {
         if (_channel != NULL) {
           _channel->loop(now_millis);
         }
+        if (_radio != NULL) {
+          _radio->pump(now_millis);   // after the modules: what they just asked of it goes out now
+        }
         reportState(now_millis);
         return NODE_NOTHING;
       case SESSION_CONNECTED:
@@ -923,6 +961,9 @@ NodeEvent UnitNode::loop(uint32_t now_millis) {
         }
         if (_context != NULL) {
           _context->clear();
+        }
+        if (_radio != NULL) {
+          _radio->sessionBegan();
         }
         _ready = false;
         _work_told = false;
@@ -943,6 +984,9 @@ NodeEvent UnitNode::loop(uint32_t now_millis) {
         if (_context != NULL) {
           _context->clear();
         }
+        if (_radio != NULL) {
+          _radio->sessionEnded();   // the Heltec's radio is out of reach
+        }
         if (was_ready) {
           return NODE_LOST;
         }
@@ -956,6 +1000,9 @@ NodeEvent UnitNode::loop(uint32_t now_millis) {
           break;
         }
         if (_files != NULL && _files->handle(frame)) {
+          break;
+        }
+        if (_radio != NULL && _radio->handle(frame)) {
           break;
         }
         if (frame.type == MSG_MODULES) {

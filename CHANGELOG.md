@@ -128,11 +128,30 @@ All notable changes to this project are listed here. The format follows
   Heltec with a detector unit: Remote ID in beacons and in NAN frames on channel 149, a network
   that looks like a drone on channels 44 and 149, and a flood of disconnect frames on channel 149
   all raise their alerts.
+- Detector unit, the Heltec's radio as a second receiver: while a unit does the detection, the
+  Heltec's own radio – idle until now, its modules being paused – listens in the 2.4 GHz band for
+  the unit. The unit tells it what to listen for and gets what it hears: the frames for the drone
+  detector, the counters, and what the WiFi guard counts where the frames arrive (disconnect
+  frames, new networks, traces of attack tools, watched networks, scans). The counting goes on
+  while the Heltec's main loop stands still, so nothing is lost then; it arrives late. The unit's
+  own radio keeps to the 5 GHz band (channel 149 every third step, a round of the other 23
+  channels in about 4 s instead of 8 s) and to Bluetooth, and the modules on the unit see the two
+  radios as one. A Heltec whose radio cannot listen (its WiFi is the link to the app) leaves the
+  unit's radio in both bands, as before. `unit` shows a line about it:
+  `this board's radio: listens for the unit (WiFi 2.4 GHz, guard)`. Costs the current of the
+  Heltec's WiFi receiver. PC tests of the messages, of joining what two radios counted, of the
+  guard and the detector on top of two radios and of the two boards together; not tried on the
+  hardware yet.
 
 ### Changed
 
 - `det` and `guard` can be paused and resumed by the firmware (for the detector unit). Their
   behaviour on a Heltec without a unit is unchanged.
+- `guard`, with a unit that uses the Heltec's radio: `guard scan` and `guard learn` wait up to
+  15 s longer for the part of the list the other radio heard and give no list rather than half
+  of one (`Scan FAILED: the second radio did not answer; try again`); when a band changes hands
+  between the two radios the networks found there are taken in for 30 s, as at a start, instead
+  of being judged as a flood of new networks.
 
 ### Fixed
 

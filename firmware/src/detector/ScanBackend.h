@@ -93,6 +93,10 @@ public:
   // what is on the air, and what was noticed. False: this radio side does not do it.
   virtual void setWatchList(const guard::WatchList& list) { (void)list; }
   virtual bool startNetworkScan() { return false; }
+  // The listening time of a scan is over. True: finishNetworkScan() hands over the whole
+  // list now. False: a part of it is still on its way from a radio on another board; ask
+  // again in a moment.
+  virtual bool closeNetworkScan() { return true; }
   virtual void finishNetworkScan(guard::ScanList& dest) { dest.count = 0; }
   virtual bool takeWatch(guard::WatchReport& dest) {
     (void)dest;
@@ -104,6 +108,14 @@ public:
     (void)now_millis;
     return false;
   }
+  // True once after this radio side began to listen where it did not listen before (a
+  // second radio took a band over, or gave it back): the networks that show up there in
+  // the next moments are the surroundings, not something new.
+  virtual bool surroundingsChanged() { return false; }
+
+  // For a radio with two WiFi bands: another radio listens in the 2.4 GHz band from now on
+  // (or no longer does), so this one spends its time in the 5 GHz band (or in both again).
+  virtual void leave24GhzToAnother(bool on) { (void)on; }
 };
 
 const uint16_t DEFAULT_UPDATE_SECS = 60;

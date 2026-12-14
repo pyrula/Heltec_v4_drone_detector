@@ -12,6 +12,7 @@
 
 #include "../../src/cmd_channel/CommandChannel.h"
 #include "../../src/detector/DetectorModule.h"
+#include "../../src/detector/RadioShare.h"
 #include "../../src/detector/RemoteIdSamples.h"
 #include "../../src/detector/SealedStore.h"
 #include "../../src/guard/GuardModule.h"
@@ -19,6 +20,7 @@
 #include "../../src/unit_link/LinkFiles.h"
 #include "../../src/unit_link/LinkFrame.h"
 #include "../../src/unit_link/LinkNodes.h"
+#include "../../src/unit_link/LinkRadio.h"
 #include "../../src/unit_link/LinkSession.h"
 #include "../../src/unit_link/LinkStream.h"
 
@@ -1194,6 +1196,7 @@ public:
   bool can_start = true;
   int wifi_users = 0;   // the detector and the guard each switch it on for themselves
   bool ble_on = false;
+  bool left_24 = false;   // another radio has the 2.4 GHz band
   std::deque<det::Frame> frames;
 
   bool listening() const { return wifi_users > 0 || ble_on; }
@@ -1218,6 +1221,7 @@ public:
   const char* bleError() const override { return can_start ? "" : "no radio"; }
   void loop(uint32_t) override { }
   void readCounters(det::ScanCounters& dest) const override { dest = det::ScanCounters(); }
+  void leave24GhzToAnother(bool on) override { left_24 = on; }
   bool pollFrame(det::Frame& dest) override {
     if (wifi_users == 0) {
       frames.clear();   // a radio that is off hears nothing
@@ -1266,16 +1270,20 @@ struct MirrorList {
 // The detection modules with their radio and their stores, as each of the two boards has
 // them: the same code on both.
 struct DetectionModules {
-  DetectionModules(det::BlobFiles& files, det::PositionSource& position, det::TimeSource& clock)
+  // 'detector_radio', 'guard_radio': what the modules listen with instead of 'radio' (a unit
+  // that also has the Heltec's radio: each module is a user of the pair of them).
+  DetectionModules(det::BlobFiles& files, det::PositionSource& position, det::TimeSource& clock,
+                   det::ScanBackend* detector_radio = nullptr, det::ScanBackend* guard_radio = nullptr)
       : guard_work(guard::GUARD_STORE_WORK_SIZE),
         guard_store(files, guard_work.data(), guard_work.size()),
-        guard_module(radio, guard_store),
+        guard_module(guard_radio != nullptr ? *guard_radio : radio, guard_store),
         detector_work(det::STORE_WORK_SIZE),
         detector_store(files, detector_work.data(), detector_work.size()),
         tracks(det::TRACK_CAPACITY),
         log(det::LOG_CAPACITY),
         tracker(tracks.data(), det::TRACK_CAPACITY, log.data(), det::LOG_CAPACITY),
-        detector_module(radio, detector_store, tracker, position, clock) {
+        detector_module(detector_radio != nullptr ? *detector_radio : radio, detector_store, tracker, position,
+                        clock) {
     switched[0] = &detector_module;   // the order both boards agree on
     switched[1] = &guard_module;
   }
@@ -1304,13 +1312,26 @@ struct DetectionModules {
 
 // Everything on the unit's board: built anew when the unit is powered up.
 struct UnitBoard {
-  UnitBoard(unitlink::Port& port, const MirrorList& list, const unitlink::UnitReport* self_test = nullptr)
+  // 'two_radios': the unit's program puts the Heltec's radio to use beside its own (own_radio);
+  // the modules listen with the pair of them.
+  UnitBoard(unitlink::Port& port, const MirrorList& list, const unitlink::UnitReport* self_test = nullptr,
+            bool two_radios = false)
       : memory(2 * det::STORE_RECORD_SIZE + 2 * GUARD_RECORD_SIZE),
         queue(16384),
         mirror(list.files, 4, memory.data(), memory.size()),
         node(port, queue.data(), queue.size(), "0.6.0"),
         channel(node.sink(), cmdch::MAX_MESSAGE_LEN),
-        modules(mirror, context, context) {
+        frame_room(8),
+        remote(frame_room.data(), (int)frame_room.size()),
+        pair(own_radio, remote),
+        share(pair),
+        detector_user(share, 0x01, true),
+        guard_user(share, 0x02, false),
+        modules(mirror, context, context, two_radios ? &detector_user : nullptr,
+                two_radios ? &guard_user : nullptr) {
+    if (two_radios) {
+      node.attachRadio(remote);
+    }
     channel.addModule(&modules.detector_module);
     channel.addModule(&modules.guard_module);
     node.attach(channel);
@@ -1328,6 +1349,13 @@ struct UnitBoard {
   unitlink::UnitContext context;
   unitlink::UnitNode node;
   cmdch::CommandChannel channel;
+  QuietRadio own_radio;   // (two radios) the unit's own one
+  std::vector<det::Frame> frame_room;
+  unitlink::RemoteRadio remote;
+  unitlink::RadioPair pair;
+  det::RadioShare share;
+  det::RadioUser detector_user;
+  det::RadioUser guard_user;
   DetectionModules modules;
 };
 
@@ -1725,7 +1753,7 @@ struct SwitchRig : det::PositionSource, det::TimeSource, unitlink::UnitPower, un
     stopUnit();
   }
   void startUnit() {
-    unit.reset(new UnitBoard(unit_end, list, self_test_set ? &self_test : nullptr));
+    unit.reset(new UnitBoard(unit_end, list, self_test_set ? &self_test : nullptr, unit_two_radios));
     unit->node.setBuild(unit_build.data());
     hung = false;
     unit_started_at = now;
@@ -1780,6 +1808,12 @@ struct SwitchRig : det::PositionSource, det::TimeSource, unitlink::UnitPower, un
     return line;
   }
 
+  // the firmware of both boards knows how the unit uses the Heltec's radio (LinkRadio.h)
+  void lendTheBoardsRadio() {
+    host_node.attachRadio(radio_server);
+    unit_two_radios = true;
+  }
+
   // one session of the given length, ended by pulling the plug
   void unitFor(uint32_t millis) {
     powerUnit();
@@ -1800,6 +1834,8 @@ struct SwitchRig : det::PositionSource, det::TimeSource, unitlink::UnitPower, un
   unitlink::MirrorHost mirror_host;
   unitlink::HostNode host_node;
   DetectionModules board;
+  unitlink::RadioServer radio_server{ board.radio, board.radio };   // (used after lendTheBoardsRadio())
+  bool unit_two_radios = false;
   unitlink::UnitSwitch unit_switch;
   cmdch::CommandChannel host_channel;
   std::unique_ptr<UnitBoard> unit;
@@ -2934,4 +2970,174 @@ TEST(LinkSwitch, TheLineIsGivenBackOnlyWhenNoUnitIsLookedForAnyMore) {
     rig.run(120000);
     EXPECT_EQ(1, rig.line_given_back);
   }
+}
+
+/* ------------------------- the board's radio, lent to the unit ------------------------- */
+
+TEST(LinkTwoRadios, ADroneHeardByTheBoardsRadioIsReportedByTheUnit) {
+  SwitchRig rig;
+  rig.lendTheBoardsRadio();
+  rig.boot();
+  rig.type("det on");
+  rig.powerUnit();
+  rig.run(3000);
+  ASSERT_TRUE(rig.board.detector_module.isPaused());
+  ASSERT_TRUE(rig.unit->modules.detector_module.isRunning());
+  // the board's own modules are paused, and its radio listens all the same: for the unit
+  EXPECT_EQ(1, rig.board.radio.wifi_users);
+  EXPECT_TRUE(rig.radio_server.listening());
+  EXPECT_TRUE(rig.unit->own_radio.listening());
+  EXPECT_TRUE(rig.unit->own_radio.left_24);
+  EXPECT_TRUE(rig.unit->pair.otherListens());
+  EXPECT_TRUE(contains(rig.type("unit"), "this board's radio: listens for the unit (WiFi 2.4 GHz)"));
+  rig.type("guard on");
+  EXPECT_TRUE(contains(rig.type("unit"), "this board's radio: listens for the unit (WiFi 2.4 GHz, guard)"));
+  rig.type("guard off");
+
+  auto run = [&rig](uint32_t millis) { rig.run(millis); };
+  size_t before = rig.user.said.size();
+  rig.board.hearDroneFor(4000, "TEST-ON-BOARD-RADIO1", 0x31, run);
+  EXPECT_TRUE(contains(rig.alertsSince(before), "DRONE TEST-ON-BOARD-RADIO1")) << "heard there, decoded on the unit";
+  EXPECT_EQ(1, rig.unit->modules.tracker.logCount());
+  EXPECT_EQ(0, rig.board.tracker.logCount());
+  EXPECT_EQ(1u, rig.host_node.alertsFromUnit());
+
+  // ... and one heard by the unit's own radio, as ever
+  before = rig.user.said.size();
+  for (int second = 0; second < 4; second++) {
+    rig.unit->own_radio.hearDrone("TEST-ON-UNITS-RADIO1", 0x32);
+    rig.run(1000);
+  }
+  EXPECT_TRUE(contains(rig.alertsSince(before), "DRONE TEST-ON-UNITS-RADIO1"));
+}
+
+TEST(LinkTwoRadios, WhenTheUnitGoesTheBoardsRadioIsTheBoardsAgain) {
+  SwitchRig rig;
+  rig.lendTheBoardsRadio();
+  rig.boot();
+  rig.type("det on");
+  rig.type("guard on");
+  rig.powerUnit();
+  rig.run(3000);
+  ASSERT_EQ(1, rig.board.radio.wifi_users);   // lent: one user, the unit
+
+  size_t before = rig.user.said.size();
+  rig.unplugUnit();
+  rig.run(5000);
+  EXPECT_EQ(Lines({ LOST_NOTICE, DETECT_STARTED, "Guard started" }), rig.alertsSince(before));
+  EXPECT_FALSE(rig.radio_server.listening());
+  EXPECT_EQ(2, rig.board.radio.wifi_users);   // its own two modules, and nobody else
+
+  auto run = [&rig](uint32_t millis) { rig.run(millis); };
+  before = rig.user.said.size();
+  rig.board.hearDroneFor(4000, "TEST-BOARD-ALONE-001", 0x33, run);
+  EXPECT_TRUE(contains(rig.alertsSince(before), "DRONE TEST-BOARD-ALONE-001"));
+  EXPECT_EQ(1, rig.board.tracker.logCount());
+
+  // the unit comes back: lent again
+  rig.powerUnit();
+  rig.run(3000);
+  EXPECT_EQ(1, rig.board.radio.wifi_users);
+  EXPECT_TRUE(rig.radio_server.listening());
+}
+
+TEST(LinkTwoRadios, WithDetectionOffTheBoardsRadioIsOffAndAUnitThatSleepsLeavesItOff) {
+  SwitchRig rig;
+  rig.lendTheBoardsRadio();
+  rig.boot();
+  rig.powerUnit();
+  rig.run(3000);
+  EXPECT_FALSE(rig.board.radio.listening());   // nothing to listen for
+  EXPECT_FALSE(rig.radio_server.listening());
+  EXPECT_TRUE(contains(rig.type("unit"), "this board's radio: not asked for"));
+
+  EXPECT_EQ(Lines({ "Detect ON: wifi scanning, ble scanning" }), rig.type("det on"));
+  EXPECT_TRUE(rig.board.radio.listening());
+  EXPECT_EQ(Lines({ "Detect OFF" }), rig.type("det off"));
+  EXPECT_FALSE(rig.board.radio.listening());
+
+  rig.run(unitlink::UNIT_FIXED.rest_after_millis + 2000);   // the unit is switched off, with nothing to do
+  ASSERT_TRUE(rig.unit_switch.asleep());
+  EXPECT_FALSE(rig.board.radio.listening());
+
+  // a command wakes it, and the radio is lent again
+  rig.type("det on", 6000);
+  EXPECT_TRUE(rig.unit->modules.detector_module.isRunning());
+  EXPECT_TRUE(rig.board.radio.listening());
+  EXPECT_EQ(1, rig.board.radio.wifi_users);
+}
+
+TEST(LinkTwoRadios, ABoardWhoseRadioCannotListenLeavesTheUnitToItsOwn) {
+  SwitchRig rig;
+  rig.lendTheBoardsRadio();
+  rig.boot();
+  rig.board.radio.can_start = false;   // its WiFi is the link to the app
+  rig.powerUnit();
+  rig.run(3000);
+  EXPECT_EQ(Lines({ "Detect ON: wifi scanning, ble scanning" }), rig.type("det on"));
+  EXPECT_FALSE(rig.radio_server.listening());
+  EXPECT_TRUE(rig.unit->own_radio.listening());
+  EXPECT_FALSE(rig.unit->own_radio.left_24);   // both bands
+  EXPECT_STREQ("no radio", rig.unit->remote.error());
+  EXPECT_TRUE(contains(rig.type("unit"), "this board's radio: NOT used (no radio)"));
+
+  for (int second = 0; second < 4; second++) {
+    rig.unit->own_radio.hearDrone("TEST-UNIT-BOTH-BANDS", 0x34);
+    rig.run(1000);
+  }
+  EXPECT_TRUE(contains(rig.alertsSince(0), "DRONE TEST-UNIT-BOTH-BANDS"));
+}
+
+TEST(LinkTwoRadios, ABoardOrAUnitThatKnowsNothingOfItWorksAsBefore) {
+  {
+    SwitchRig rig;   // new unit, old board
+    rig.unit_two_radios = true;
+    rig.boot();
+    rig.type("det on");
+    rig.powerUnit();
+    rig.run(3000);
+    ASSERT_TRUE(rig.unit->modules.detector_module.isRunning());
+    EXPECT_FALSE(rig.board.radio.listening());
+    EXPECT_FALSE(rig.unit->own_radio.left_24);
+    for (int second = 0; second < 4; second++) {
+      rig.unit->own_radio.hearDrone("TEST-NEW-UNIT-OLD-BD", 0x35);
+      rig.run(1000);
+    }
+    EXPECT_TRUE(contains(rig.alertsSince(0), "DRONE TEST-NEW-UNIT-OLD-BD"));
+  }
+  {
+    SwitchRig rig;   // new board, old unit
+    rig.host_node.attachRadio(rig.radio_server);
+    rig.boot();
+    rig.type("det on");
+    rig.powerUnit();
+    rig.run(3000);
+    ASSERT_TRUE(rig.unit->modules.detector_module.isRunning());
+    EXPECT_FALSE(rig.board.radio.listening());   // nobody asked for it
+    auto run = [&rig](uint32_t millis) { rig.run(millis); };
+    rig.unit->modules.hearDroneFor(4000, "TEST-OLD-UNIT-NEW-BD", 0x36, run);
+    EXPECT_TRUE(contains(rig.alertsSince(0), "DRONE TEST-OLD-UNIT-NEW-BD"));
+  }
+}
+
+TEST(LinkTwoRadios, ABadLineLosesNoFrameOfTheBoardsRadio) {
+  SwitchRig rig;
+  rig.lendTheBoardsRadio();
+  rig.boot();
+  rig.type("det on");
+  rig.powerUnit();
+  rig.run(3000);
+  ASSERT_TRUE(rig.radio_server.listening());
+  rig.host_to_unit.flip_one_in = 300;
+  rig.unit_to_host.drop_one_in = 300;
+
+  auto run = [&rig](uint32_t millis) { rig.run(millis); };
+  rig.board.hearDroneFor(6000, "TEST-OVER-A-BAD-LINE", 0x37, run);
+  EXPECT_TRUE(contains(rig.alertsSince(0), "DRONE TEST-OVER-A-BAD-LINE"));
+  std::string status;
+  for (const std::string& line : rig.type("det", 1500)) {
+    status += line + "\n";
+  }
+  EXPECT_NE(std::string::npos, status.find("rid: 6 decoded, 0 rejected"))
+      << "every one of the six frames arrived, and arrived once: " << status;
 }

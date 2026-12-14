@@ -171,6 +171,14 @@ static cmdch::AlertBudget& alertBudget() {
 
 static const uint8_t RADIO_USER_DETECTOR = 0x01;
 static const uint8_t RADIO_USER_GUARD = 0x02;
+static const uint8_t RADIO_USER_UNIT_FRAMES = 0x04;
+static const uint8_t RADIO_USER_UNIT_PLAIN = 0x08;
+
+det::ScanBackend* lentRadio(bool with_frames) {
+  static det::RadioUser fetching(radioShare(), RADIO_USER_UNIT_FRAMES, true);
+  static det::RadioUser plain(radioShare(), RADIO_USER_UNIT_PLAIN, false);
+  return with_frames ? &fetching : &plain;
+}
 
 cmdch::Module* setupDetectorModule() {
   det::Track* tracks = (det::Track*)allocateTable(sizeof(det::Track) * det::TRACK_CAPACITY);
@@ -230,6 +238,10 @@ det::PositionSource* nodePosition() {
 }
 
 det::TimeSource* nodeClock() {
+  return NULL;
+}
+
+det::ScanBackend* lentRadio(bool) {
   return NULL;
 }
 

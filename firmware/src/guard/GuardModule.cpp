@@ -627,7 +627,8 @@ static const char STORAGE_DAMAGED_NOTE[] = "storage: a damaged file was ignored"
 
 GuardModule::GuardModule(det::ScanBackend& backend, GuardStore& store)
     : _backend(backend), _store(store), _running(false), _first_loop_done(false), _autostart_pending(false),
-      _autostart_at(0), _now(0), _started_at(0), _taken_at(0), _learning(false), _scan_valid(false), _scanning(false),
+      _autostart_at(0), _now(0), _started_at(0), _taken_at(0), _learning(false), _learning_since(0),
+      _scan_valid(false), _scanning(false),
       _scan_started(0), _learn_index(-1), _networks_total(0), _one_clock_now(0), _frames_total(0),
       _to_everyone_total(0), _repeats_total(0), _alerts_sent(0), _budget(&_own_budget), _wanted(false),
       _paused(false), _resumed(false), _start_delay(GUARD_AUTOSTART_DELAY_MILLIS) {
@@ -759,6 +760,7 @@ bool GuardModule::start() {
   dropWhatTheRadioCounted();
   _one_clock_now = 0;
   _learning = true;
+  _learning_since = _now;
   _running = true;
   _started_at = _now;
   _taken_at = _now;
@@ -1395,6 +1397,21 @@ void GuardModule::finishScan(cmdch::CommandChannel& channel) {
   out.line("guard watch <number> to watch one");
 }
 
+// A part of the list did not arrive: no list rather than half of one. (Learning a watched
+// network anew from half a list would drop its transmitters in the band that is missing,
+// and they would be reported as strangers from then on.)
+void GuardModule::giveScanUp(cmdch::CommandChannel& channel) {
+  _scanning = false;
+  _backend.finishNetworkScan(_scan);   // ends it on the radio side
+  _scan.count = 0;
+  _scan_valid = false;
+  bool learning = _learn_index >= 0;
+  _learn_index = -1;
+  cmdch::Reply out(channel.sink(), channel.maxMessageLen());
+  out.line(learning ? "Learning FAILED: the second radio did not answer, nothing was changed; try again"
+                    : "Scan FAILED: the second radio did not answer; try again");
+}
+
 void GuardModule::watchFromScan(const char* value, cmdch::Reply& reply) {
   unsigned number = _scan_valid ? chosenNumber(value, _scan.count) : 0;
   if (number == 0) {
@@ -1699,11 +1716,21 @@ void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     _taken_at = now_millis;
     takeFromRadio();
     if (_scanning && now_millis - _scan_started >= SCAN_MILLIS) {
-      finishScan(channel);
+      if (_backend.closeNetworkScan()) {
+        finishScan(channel);
+      } else if (now_millis - _scan_started >= SCAN_MILLIS + SCAN_WAIT_MILLIS) {
+        giveScanUp(channel);
+      }
+    }
+    if (_backend.surroundingsChanged()) {
+      // A second radio took a band over or gave it back: the radio that listens there now
+      // finds all its networks for the first time. They are taken in, as at the start.
+      _learning = true;
+      _learning_since = now_millis;
     }
     // After the networks counted so far: what the radio collected while the main loop
     // stood still still belongs to the time before.
-    if (_learning && now_millis - _started_at >= NETWORK_LEARNING_MILLIS) {
+    if (_learning && now_millis - _learning_since >= NETWORK_LEARNING_MILLIS) {
       _learning = false;
       _backend.newNetworkCrowd(false);   // the networks found at the start are the surroundings, not a flood
     }

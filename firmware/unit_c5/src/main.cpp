@@ -4,7 +4,9 @@
 // board's radio; the Heltec reaches them over the serial link (unit_link). What has to last
 // is kept on the Heltec: the modules here work on a copy of their stored files.
 //
-// The radio: WiFi in both bands and Bluetooth advertisements (detector/Esp32Scanner).
+// The radio: WiFi in both bands and Bluetooth advertisements (detector/Esp32Scanner). While
+// the Heltec lends its own radio for the 2.4 GHz band (unit_link/LinkRadio.h), this board's
+// radio keeps to the 5 GHz band and to Bluetooth, and the modules hear both as one.
 
 #include <Arduino.h>
 #include <esp_app_desc.h>
@@ -24,6 +26,7 @@
 #include "guard/GuardStore.h"
 #include "unit_link/LinkModules.h"
 #include "unit_link/LinkNodes.h"
+#include "unit_link/LinkRadio.h"
 #include "unit_link/LinkWiring.h"
 
 namespace {
@@ -36,6 +39,9 @@ const size_t LINK_QUEUE_SIZE = 16384;   // answers and alerts that wait for the 
 const size_t LINK_RX_BUFFER = 4096;
 const size_t LINK_TX_BUFFER = 2048;
 const uint32_t CONSOLE_MILLIS = 10000;
+// Frames of the Heltec's radio that wait for the detector here (411 bytes each, external RAM):
+// what two drones send in two seconds.
+const int REMOTE_FRAME_ROOM = 64;
 
 HardwareSerial link_serial(1);
 
@@ -90,6 +96,8 @@ uint8_t resetReason() {
 
 LinkSerialPort link_port;
 Esp32Scanner* scanner = NULL;
+unitlink::RemoteRadio* heltec_radio = NULL;
+unitlink::RadioPair* radios = NULL;
 cmdch::AlertBudget alert_budget;
 unitlink::UnitContext context;
 
@@ -153,14 +161,25 @@ bool build(unitlink::UnitReport& report) {
   uint8_t* guard_work = (uint8_t*)allocateForGood(guard::GUARD_STORE_WORK_SIZE);
   det::Track* tracks = (det::Track*)allocateForGood(sizeof(det::Track) * det::TRACK_CAPACITY);
   det::LogEntry* log = (det::LogEntry*)allocateForGood(sizeof(det::LogEntry) * det::LOG_CAPACITY);
+  det::Frame* remote_frames = (det::Frame*)allocateForGood(sizeof(det::Frame) * REMOTE_FRAME_ROOM);
   if (queue == NULL || files_memory == NULL || detector_work == NULL || guard_work == NULL || tracks == NULL ||
-      log == NULL) {
+      log == NULL || remote_frames == NULL) {
     return false;
   }
 
-  // The radio is one; the drone detector and the WiFi guard share it.
+  // This board's radio and, while it is lent, the Heltec's: one radio for the modules. The
+  // drone detector and the WiFi guard share it.
   static Esp32Scanner the_scanner;
-  static det::RadioShare radio_share(the_scanner);
+  int frame_room = REMOTE_FRAME_ROOM;
+  heltec_radio = createForGood<unitlink::RemoteRadio>(remote_frames, frame_room);
+  if (heltec_radio == NULL) {
+    return false;
+  }
+  radios = createForGood<unitlink::RadioPair>(the_scanner, *heltec_radio);
+  if (radios == NULL) {
+    return false;
+  }
+  static det::RadioShare radio_share(*radios);
   static det::RadioUser detector_radio(radio_share, 0x01, true);
   static det::RadioUser guard_radio(radio_share, 0x02, false);   // counts in the radio task, fetches no frames
   scanner = &the_scanner;
@@ -190,6 +209,7 @@ bool build(unitlink::UnitReport& report) {
   unit_node.attachFiles(mirror);
   unit_node.attachContext(context);
   unit_node.attachModules(switched, unitlink::SWITCHED_MODULE_COUNT);   // paused until the Heltec says who works
+  unit_node.attachRadio(*heltec_radio);
   unit_node.setReport(report);
   // which build of this program runs: the Heltec takes only the one it carries, and writes
   // that one into a unit that says another (the digest the build put into the application)
@@ -256,6 +276,15 @@ void loop() {
         (unsigned long)heard.wifi_frames, (unsigned long)heard.wifi_frames_5ghz,
         (unsigned long)(scanner != NULL ? scanner->hopsRefused() : 0), (unsigned long)heard.ble_adverts,
         (unsigned)heard.queue_peak, (unsigned)heard.queue_capacity, (unsigned long)heard.dropped_frames);
+    if (radios != NULL && heltec_radio != NULL) {
+      // (this board's own radio only, above; the Heltec's below)
+      det::ScanCounters heltec_heard;
+      bool known = heltec_radio->readCounters(heltec_heard);
+      say("   heltec radio: %s%s%s, wifi %lu frames, frames lost here %lu",
+          radios->otherListens() ? "listens (2.4 GHz), own radio 5 GHz only" : "not used, own radio both bands",
+          heltec_radio->error()[0] != 0 ? ": " : "", heltec_radio->error(),
+          (unsigned long)(known ? heltec_heard.wifi_frames : 0), (unsigned long)heltec_radio->framesDropped());
+    }
   }
   delay(1);
 }

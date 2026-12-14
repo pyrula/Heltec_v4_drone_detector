@@ -49,6 +49,15 @@ static const uint8_t OTHER_CHANNELS[] = { 1,  36,  2,   40,  3,   44,  4,   48, 
 #define REMOTE_ID_CHANNEL_24 6
 #define REMOTE_ID_CHANNEL_5  149
 #define HOP_ROUND_STEPS (2 * OTHER_CHANNEL_COUNT)   // every other step is one of the two above
+
+// While another radio listens in the 2.4 GHz band (the Heltec's, see unit_link/LinkRadio.h)
+// this one has the 24 channels of the 5 GHz band to itself. Channel 149 gets every third
+// step; the other 23 share the rest: a round of them takes 35 steps, about 4.1 s, half of
+// what it takes with both bands.
+static const uint8_t OTHER_CHANNELS_5GHZ[] = { 36,  40,  44,  48,  52,  56,  60,  64,  100, 104, 108, 112,
+                                               116, 120, 124, 128, 132, 136, 140, 153, 157, 161, 165 };
+#define OTHER_CHANNEL_5GHZ_COUNT (sizeof(OTHER_CHANNELS_5GHZ) / sizeof(OTHER_CHANNELS_5GHZ[0]))
+#define HOP_ROUND_STEPS_5GHZ (3 * OTHER_CHANNEL_5GHZ_COUNT)   // two of three steps are one of the 23
 #endif
 
 // Bluetooth scan timing, in units of 0.625 ms: listen 20 ms out of every 101.875 ms.
@@ -106,6 +115,10 @@ Esp32Scanner::Esp32Scanner()
       _queue_capacity(0),
       _queue_enabled(false), _queue_head(0), _queue_count(0), _queue_peak(0), _guard(NULL), _guard_listening(false),
       _network_table(NULL), _network_capacity(0), _scan_table(NULL) {
+#ifdef SCANNER_WIFI_5GHZ
+  _only_5ghz = false;
+  _hop_index_5ghz = 0;
+#endif
 #ifdef SCANNER_BLE_NIMBLE
   _ble_stack_started = false;
   _ble_silent_since = 0;
@@ -523,6 +536,15 @@ bool Esp32Scanner::startWifi() {
 // The channel of the next step.
 uint8_t Esp32Scanner::nextChannel() {
 #ifdef SCANNER_WIFI_5GHZ
+  if (_only_5ghz) {
+    // 149, two of the others, 149, two of the others ...
+    _hop_index_5ghz = (uint16_t)((_hop_index_5ghz + 1) % HOP_ROUND_STEPS_5GHZ);
+    uint16_t in_three = _hop_index_5ghz % 3;
+    if (in_three == 0) {
+      return REMOTE_ID_CHANNEL_5;
+    }
+    return OTHER_CHANNELS_5GHZ[(_hop_index_5ghz / 3 * 2 + in_three - 1) % OTHER_CHANNEL_5GHZ_COUNT];
+  }
   _hop_index = (uint16_t)((_hop_index + 1) % HOP_ROUND_STEPS);
   if (_hop_index % 2 == 1) {
     return OTHER_CHANNELS[_hop_index / 2];

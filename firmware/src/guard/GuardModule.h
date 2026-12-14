@@ -103,6 +103,9 @@ const int TOOL_CAPACITY = 4;                      // tools nearby followed at th
 
 // A scan listens long enough for the radio to come by every channel several times.
 const uint32_t SCAN_MILLIS = 10000;
+// The part of the list that a radio on another board heard is waited for this long after
+// that (the board's main loop can stand still for 5 to 7 s); without it there is no list.
+const uint32_t SCAN_WAIT_MILLIS = 15000;
 
 const uint32_t ATTACK_OVER_MILLIS = 30000;        // silence after which an attack counts as over
 const uint32_t REMINDER_MILLIS = 300000;          // an attack that goes on is mentioned again this often
@@ -288,6 +291,7 @@ private:
   void absorbWatch(const WatchReport& report);
   void startScan(cmdch::Reply& reply, int learn_index);
   void finishScan(cmdch::CommandChannel& channel);
+  void giveScanUp(cmdch::CommandChannel& channel);
   void showWatched(cmdch::Reply& reply);
   void watchFromScan(const char* value, cmdch::Reply& reply);
   void unwatch(const char* value, cmdch::Reply& reply);
@@ -308,6 +312,7 @@ private:
   uint32_t _started_at;
   uint32_t _taken_at;
   bool _learning;         // just started: the networks around are taken in, not judged
+  uint32_t _learning_since;
 
   Incident _incidents[INCIDENT_CAPACITY];
   Incident _many;         // frames about networks that are not under attack themselves, taken together

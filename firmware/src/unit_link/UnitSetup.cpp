@@ -241,6 +241,17 @@ cmdch::Module* setupUnitSwitch(cmdch::Module* detector, cmdch::Module* guard, cm
   node->attachContext(*position, *clock);
   node->attachModules(switched, unitlink::SWITCHED_MODULE_COUNT);
 
+  // This board's radio, which the unit uses for the 2.4 GHz band while the modules here are
+  // paused. Its working space (a few kilobytes) is external RAM like everything else here.
+  det::ScanBackend* radio_with_frames = lentRadio(true);
+  det::ScanBackend* radio_without_frames = lentRadio(false);
+  void* radio_memory = allocateForGood(sizeof(unitlink::RadioServer));
+  if (radio_with_frames != NULL && radio_without_frames != NULL && radio_memory != NULL) {
+    unitlink::RadioServer* radio_server =
+        new (radio_memory) unitlink::RadioServer(*radio_with_frames, *radio_without_frames);
+    node->attachRadio(*radio_server);
+  }
+
   unit_switch = new (switch_memory) unitlink::UnitSwitch(*node, unitlink::SWITCHED_COMMANDS,
                                                          unitlink::SWITCHED_MODULE_COUNT, unitlink::UNIT_FIXED);
   unit_switch->attachPower(enable_pin);

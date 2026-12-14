@@ -18,3 +18,8 @@ cmdch::Module* setupGuardModule();
 det::BlobFiles* moduleFiles();
 det::PositionSource* nodePosition();
 det::TimeSource* nodeClock();
+
+// This board's radio for a detector unit that puts it to use while the modules here are
+// paused (unit_link/LinkRadio.h): two further users of the radio the modules share, one
+// that fetches frames and one that does not. NULL on platforms without a supported radio.
+det::ScanBackend* lentRadio(bool with_frames);
