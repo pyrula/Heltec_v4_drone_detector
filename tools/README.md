@@ -115,6 +115,49 @@ build\c5_tools\venv\Scripts\pio.exe device monitor -p COMx -b 115200
 A board that serves as a detector unit gets the unit's program back from the Heltec at the
 Heltec's next start.
 
+## Test signals for a HackRF
+
+`hackrf\` – Bluetooth Remote ID of the made-up test drone from a software radio. This is a
+transmitter built independently of the test transmitter above (its own packet builder and
+modulator): a detector that decodes both was not just taught the mistakes of one of them. The
+same rules apply: a made-up drone with a `TEST…` identifier, low power, short runs.
+
+| File | What for |
+|---|---|
+| `hackrf\ble_adv.py` | builds the test drone's advertisements (the frames of `det selftest`) as radio samples: GFSK, 1 Mbit/s, 8-bit I/Q at 8 Msps. `check` demodulates what it built and compares; `make` writes the sample file; `mayhem` writes a list for the BLE TX app of the PortaPack Mayhem firmware |
+| `hackrf\identify.py` | reads what a HackRF says about itself over USB: board, firmware version, serial number (read only) |
+
+They need `numpy` (and `identify.py` the `pyusb` and `libusb-package` modules), see
+`requirements.txt`.
+
+**A drone the detector must report** (done on 2026-12-07 with a HackRF and a Heltec without a
+detector unit; the drone's identifier was read correctly):
+
+```
+tools\.venv\Scripts\python tools\hackrf\ble_adv.py make --out build\hackrf\rid_ble_ch37_dense.cs8 --channel 37 --period-ms 20 --seconds 1
+```
+
+The file holds 50 packets in one second. It was sent with
+[Universal Radio Hacker](https://github.com/jopohl/urh) (open the file, *Send*): device HackRF,
+frequency 2.400 GHz, sample rate 8M, Gain 0, IF Gain 40, Repeat 30. The signal sits 2 MHz above
+the tuned frequency, that is on channel 37 (2.402 GHz), away from the HackRF's carrier leakage;
+`make` prints the frequency to tune to. A file with 10 packets a second sent once with IF Gain 23
+was not received: the detector spends only part of its time on one advertising channel.
+
+**Damaged frames the detector must refuse** (done the same day):
+
+```
+tools\.venv\Scripts\python tools\hackrf\ble_adv.py mayhem --out "RID Cut Short.txt"
+```
+
+Mayhem's BLE TX app (2.4.0) takes at most 30 bytes of advertisement data and a Remote ID
+advertisement has 31, so this list holds the frames without their last byte. Put it into the
+`BLETX` folder of the PortaPack's SD card and send it from the BLE TX app. The detector must count
+the frames in `det` as `rejected` and raise no alert (measured: 145 rejected, 0 decoded).
+
+Sending the sample file with `hackrf_transfer` was tried and did not work with the HackRF at
+hand (the host tools hung); no tool for it is included.
+
 ## Bluetooth from a computer
 
 `ble_scan.py` (whether the module is visible over Bluetooth), `ble_rid_transmitter.py` (Remote ID
