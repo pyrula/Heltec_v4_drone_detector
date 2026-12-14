@@ -5,6 +5,18 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [0.7.1] - 2026-12-14
+
+No change in the firmware.
+
+### Added
+
+- Tool `tools\c5_power_trial`: a small program for a bare ESP32-C5 board that listens the way
+  the detector unit does (WiFi in the 2.4 GHz and 5 GHz bands, Bluetooth), switched between
+  modes by commands on its serial port, for measuring the current of each mode with a USB
+  meter. Its `park <channel>` counts every access point's beacons against the number it must
+  have sent: a measure of reception for comparing antennas, boards and places. It only listens.
+
 ## [0.7.0] - 2026-12-14
 
 ### Added
