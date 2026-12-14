@@ -1,6 +1,6 @@
 # Instrukcja użytkownika
 
-Dla właściciela Helteca V4, na którym działa już MeshCore z tym modułem (wersja 0.6.1). Jak
+Dla właściciela Helteca V4, na którym działa już MeshCore z tym modułem (wersja 0.7.0). Jak
 zbudować i wgrać firmware, opisuje [README](../README.md) (po angielsku); jak moduł działa w
 środku, ze wszystkimi ograniczeniami i pomiarami – [wymagania](requirements.md) (po angielsku).
 English version: [user_manual.md](user_manual.md).
@@ -11,11 +11,12 @@ Komendy i komunikaty urządzenia są po angielsku i tak są tu przytoczone.
 2. [Pierwsze kroki](#2-pierwsze-kroki)
 3. [Wykrywanie dronów](#3-wykrywanie-dronów)
 4. [Wykrywanie ataków na WiFi](#4-wykrywanie-ataków-na-wifi)
-5. [Oszczędzanie baterii](#5-oszczędzanie-baterii)
-6. [Raport status](#6-raport-status)
-7. [Po restarcie](#7-po-restarcie)
-8. [Gdy coś jest nie tak](#8-gdy-coś-jest-nie-tak)
-9. [Wszystkie komendy](#9-wszystkie-komendy)
+5. [Jednostka detektora (opcja)](#5-jednostka-detektora-opcja)
+6. [Oszczędzanie baterii](#6-oszczędzanie-baterii)
+7. [Raport status](#7-raport-status)
+8. [Po restarcie](#8-po-restarcie)
+9. [Gdy coś jest nie tak](#9-gdy-coś-jest-nie-tak)
+10. [Wszystkie komendy](#10-wszystkie-komendy)
 
 ## 1. Co robi urządzenie
 
@@ -32,13 +33,17 @@ sam MeshCore nie potrzebuje:
 Oba tylko słuchają: moduł nigdy nie nadaje w WiFi i nie wysyła zapytań skanowania Bluetooth. Oba
 działają bez telefonu: to, co znajdą, czeka w kolejce wiadomości i pokazuje się na ekranie płytki.
 
+Opcjonalna druga płytka, **jednostka detektora**, dodaje pasmo 5 GHz (rozdział 5).
+
 Czego urządzenie nie potrafi:
 
 | Nie wykrywa | Dlaczego |
 |---|---|
-| Dronów nadających Remote ID tylko w paśmie 5 GHz albo tylko przez Bluetooth 5 Long Range | radio płytki pracuje w 2,4 GHz i odbiera Bluetooth 4 |
+| Dronów nadających Remote ID tylko w paśmie 5 GHz | własne radio płytki pracuje w 2,4 GHz: wykrywane tylko z jednostką detektora (rozdział 5) |
+| Dronów nadających Remote ID tylko przez Bluetooth 5 Long Range | odbierany jest tylko Bluetooth 4 |
 | Dronów bez Remote ID z własnym łączem radiowym (DJI OcuSync, FPV, ELRS) | układ WiFi/Bluetooth nie odbiera takich sygnałów |
-| Ataków na sieci 5 GHz, biernego podsłuchu, zagłuszania | nie ma czego usłyszeć w WiFi 2,4 GHz |
+| Ataków na sieci 5 GHz | wykrywane tylko z jednostką detektora (rozdział 5) |
+| Biernego podsłuchu, zagłuszania | nie ma czego usłyszeć w ramkach WiFi |
 
 Odbiór sprawdzono nadajnikiem testowym i ramkami wzorcowymi, nie prawdziwym dronem ani
 prawdziwym narzędziem ataku. Zasięg nie został zmierzony.
@@ -317,8 +322,9 @@ node: Learned "HomeNet": WPA2, 2 transmitters
 
 Skan i naukę wykonuj w chwili bez alertów: przyjmują wszystko, co wtedy ogłasza daną nazwę. Skan
 słucha przez 10 s na zmieniających się kanałach, więc słaby nadajnik może zostać pominięty; jeśli
-liczba nadajników wygląda na za małą, powtórz `guard learn`. Słyszane jest tylko pasmo 2,4 GHz:
-strona 5 GHz routera nie jest ani poznawana, ani pilnowana. Sieci ukrytej nie da się pilnować.
+liczba nadajników wygląda na za małą, powtórz `guard learn`. Bez jednostki detektora słyszane
+jest tylko pasmo 2,4 GHz: strona 5 GHz routera nie jest ani poznawana, ani pilnowana (z
+jednostką jest: rozdział 5). Sieci ukrytej nie da się pilnować.
 
 Lista cudzych sieci pokazywana jest tylko na `guard scan` i nie jest zapisywana.
 
@@ -332,7 +338,60 @@ Lista cudzych sieci pokazywana jest tylko na `guard scan` i nie jest zapisywana.
 - Punkt dostępowy ogłaszający dziesięć lub więcej sieci z jednego radia albo cztery lub więcej
   nazw pod jednym adresem zostałby zgłoszony jako zalew albo karma.
 
-## 5. Oszczędzanie baterii
+## 5. Jednostka detektora (opcja)
+
+Do Helteca można w urządzeniu dołączyć przewodami drugą małą płytkę (ESP32-C5). Przejmuje ona
+wykrywanie i dodaje **pasmo 5 GHz**; Heltecowi zostaje MeshCore, LoRa, telefon i ekran. Niczego
+nie trzeba ustawiać: Heltec znajduje jednostkę przy starcie, wpisuje jej program, gdy nie ma
+żadnego albo ma starszy, i od tej chwili `det` i `guard` pracują na jednostce. Jak ją podłączyć:
+[README](../README.md#detector-unit-optional) (po angielsku).
+
+W komendach nic się dla Ciebie nie zmienia. Co zauważysz:
+
+- **Słychać więcej.** Remote ID i sieci dronów w paśmie 5 GHz, ataki na sieci 5 GHz, a oba pasma
+  przez większą część czasu: gdy jednostka słucha pasma 5 GHz i Bluetooth, własne radio Helteca
+  słucha dla niej pasma 2,4 GHz.
+- **`det` ma jedną linię więcej**, `wifi 5 GHz: 2686 frames`, a `guard scan` pokazuje sieci z obu
+  pasm.
+- **Komunikaty o jednostce** na `NodeCmd`:
+
+  | Komunikat | Znaczenie |
+  |---|---|
+  | `Detector unit connected (0.7.0): detection runs on the unit` | jednostka przejęła pracę; `det` i `guard` działają dalej tak, jak były |
+  | `Detector unit lost: detection continues on this board` | jednostka zamilkła; Heltec wykrywa sam (tylko 2,4 GHz) i restartuje jednostkę, która przejmie pracę z powrotem, gdy odpowie |
+  | `Detector unit: writing its program into it (try 1 of 3). Detection runs on this board meanwhile.`, potem `Detector unit: program written in 22 s, starting it` | po aktualizacji firmware Helteca albo z nową jednostką: jednostka dostaje program pasujący do tego firmware |
+  | `Detector unit does not answer: detection runs on this board. If the unit was removed: unit forget` | płytka, która miała jednostkę, nie znajduje jej po starcie: sprawdź przewody albo wyślij `unit forget`, jeśli jednostka została usunięta na stałe |
+  | `Detector unit FAILED 3 times in a row: switched off until this board restarts, …` | jednostka wciąż zawodzi; Heltec pracuje sam. Zrestartuj płytkę, żeby spróbować ponownie |
+  | `Detector unit reports: …` | autotest jednostki znalazł usterkę albo jednostka zrestartowała się z powodu, który nie powinien się zdarzyć (awaria programu, watchdog, spadek napięcia) |
+
+- **`unit`** mówi, co się dzieje z jednostką:
+
+  ```
+  > unit
+  node: unit: 0.7.0, connected 2h 10m
+        self-test OK, last restart: power on, psram 8192 k
+        this board's radio: listens for the unit (WiFi 2.4 GHz, guard)
+  ```
+
+  Ostatnia linia mówi, czy własne radio Helteca pomaga jednostce. `not asked for` znaczy, że
+  wykrywanie jest wyłączone; `NOT used (…)` – że radio nie mogło ruszyć; jednostka słucha wtedy
+  sama obu pasm.
+
+- **Gdy `det` i `guard` są oba wyłączone, jednostka jest po pół minuty wyłączana**, żeby
+  oszczędzać baterię; `unit` i `status` pokazują wtedy `asleep`. Następna komenda `det` albo
+  `guard` sama ją budzi, a odpowiedź przychodzi ok. 3 s później niż zwykle.
+
+**Pilnowane sieci po dołożeniu jednostki.** Sieć wzięta pod pilnowanie, zanim była jednostka,
+jest znana tylko z nadajników 2,4 GHz. Jej nadajniki 5 GHz byłyby teraz zgłaszane jako evil
+twin: wyślij raz `guard learn <n>` dla każdej pilnowanej sieci.
+
+Ograniczenia: Remote ID przez Bluetooth 5 Long Range nadal nie jest odbierane. W paśmie 5 GHz
+kanał 149 (tam nadawane jest Remote ID) jest słuchany przez jedną trzecią czasu; każdy inny kanał
+5 GHz tylko przez dziesiątą część sekundy mniej więcej co 4 s, więc dron na takim kanale jest
+zgłaszany po kilku sekundach, czasem po pół minuty. Liczniki `det` i `guard` zaczynają od zera za
+każdym razem, gdy praca przechodzi między płytkami.
+
+## 6. Oszczędzanie baterii
 
 Zmierzone na gnieździe USB płytki (5 V), firmware Bluetooth, z modułem GNSS:
 
@@ -363,6 +422,9 @@ Co można wyłączyć:
 
 - **Samo wykrywanie** (39 mA): `det off` i `guard off`, gdy nie jest potrzebne.
 
+Z jednostką detektora (rozdział 5), przy wyłączonym GNSS, obie płytki razem: 205 mA z
+włączonymi `det` i `guard`, ok. 70 mA z oboma wyłączonymi (jednostka jest wtedy wyłączona).
+
 Radio Bluetooth samo śpi między swoimi zdarzeniami; niczego nie trzeba w tym celu włączać.
 Gdyby połączenie z telefonem kiedyś sprawiało kłopoty, `bt sleep off` trzyma radio obudzone
 (ok. 55 mA więcej zawsze, gdy płytka sama nie nasłuchuje), a `bt sleep on` przywraca usypianie,
@@ -371,12 +433,13 @@ po restarcie, jeśli tak mówi odpowiedź. `bt` pokazuje stan.
 Nadawanie LoRa z mocą 22 dBm pobiera ok. 570 mA przez pół sekundy. Czas pracy na baterii nie
 został jeszcze zmierzony.
 
-## 6. Raport status
+## 7. Raport status
 
 ```
 > status
-node: module 0.6.1 | MeshCore v1.19.0 (3 Dec 2026)
-      LoRa ON, det ON, guard ON
+node: module 0.7.0 | MeshCore v1.19.0 (3 Dec 2026)
+      LoRa ON, BT sleep ON, det ON, guard ON
+      unit: 0.7.0, connected 9h 14m
       up 0d 09:15, bat 4.12 V
       last restart: power on
       previous run: at least 2d 03h, heap min 47 k, stack min 4332, alerts 0
@@ -391,7 +454,8 @@ node: module 0.6.1 | MeshCore v1.19.0 (3 Dec 2026)
 | Linia | Znaczenie |
 |---|---|
 | `module … \| MeshCore …` | wersja tego modułu i firmware MeshCore, w które jest wbudowany |
-| `LoRa ON, det ON, guard ON` | co jest teraz włączone |
+| `LoRa ON, BT sleep ON, det ON, guard ON` | co jest teraz włączone |
+| `unit: …` | tylko na płytce z jednostką detektora: wersja jej programu i stan – `connected` (połączona), `asleep` (uśpiona, bo wykrywanie jest wyłączone), `lost` (utracona) albo trwające wpisywanie programu |
 | `up …, bat …` | czas od startu; napięcie baterii |
 | `last restart` | dlaczego płytka ostatnio wystartowała: `power on` (także przycisk reset i wgranie firmware), `supply voltage dropped (brownout)` – spadek napięcia zasilania, `firmware crash` – awaria programu, `watchdog (firmware hung)` – zawieszenie programu, … |
 | `previous run` | jak przebiegła praca przed tym restartem: jej długość, najmniejsza wolna pamięć i stos, liczba alertów. Notowane co kwadrans, stąd „at least” (co najmniej) |
@@ -401,7 +465,7 @@ node: module 0.6.1 | MeshCore v1.19.0 (3 Dec 2026)
 | `saves` | ile razy od startu zapisano kontakty i kanały, która z dwóch kopii jest bieżąca, ile trwał ostatni zapis |
 | `heap`, `stack`, `psram` | wolna pamięć. Pamięć wewnętrzna (`heap`) jest tą, której bywa mało: powinna zostawać powyżej 40 k |
 
-## 7. Po restarcie
+## 8. Po restarcie
 
 Płytka mówi na `NodeCmd`, z czym wystartowała:
 
@@ -412,6 +476,10 @@ node: LoRa started after reboot
 ```
 
 - `det` i `guard` ruszają same tylko z włączonym autostartem.
+- Na płytce z jednostką detektora jednostka przejmuje pracę kilka sekund później:
+  `Detector unit connected (0.7.0): detection runs on the unit`, a po nim `Detect started: …`
+  i `Guard started` od jednostki. Po aktualizacji firmware jednostka najpierw dostaje swój
+  program, co trwa pół minuty.
 - Przy `lora autostart off` komunikat brzmi
   `LoRa is OFF (lora autostart off): no mesh traffic. 'lora on' switches it on`.
 - Po restarcie, który nie powinien się zdarzyć (spadek napięcia, awaria, watchdog), jeden alert
@@ -424,7 +492,7 @@ Co przetrwa restart i zanik zasilania: wszystkie ustawienia `det`, `guard` i `lo
 ignorowanych, pilnowane sieci, dziennik wykryć i podsumowanie poprzedniej pracy. Liczniki
 zaczynają od zera.
 
-## 8. Gdy coś jest nie tak
+## 9. Gdy coś jest nie tak
 
 | Co widzisz | Co zrobić |
 |---|---|
@@ -437,13 +505,17 @@ zaczynają od zera.
 | Alert bez odległości i kierunku | Płytka nie wie, gdzie jest: ustaw pozycję w aplikacji albo poczekaj na GPS |
 | Najpierw `DRONE noID-…`, potem ten sam dron z identyfikatorem | Pierwszy komunikat Bluetooth nie zawierał jeszcze identyfikatora; oba stają się jednym obiektem |
 | Kilka alertów naraz po połączeniu telefonu | Czekały w kolejce, gdy telefon był rozłączony |
-| Alerty `evil twin` o własnej sieci | Sieć się zmieniła (wzmacniacz, nowy router, ustawienie zabezpieczeń): `guard learn <n>` |
+| Alerty `evil twin` o własnej sieci | Sieć się zmieniła (wzmacniacz, nowy router, ustawienie zabezpieczeń) albo dołożono jednostkę detektora, która słyszy teraz jej nadajniki 5 GHz: `guard learn <n>` |
+| `Detector unit does not answer: …` | Jednostka nie została znaleziona po starcie: sprawdź jej przewody i zasilanie. Jeśli została usunięta na stałe: `unit forget` |
+| `Detector unit lost: …`, raz po raz | Jednostka restartuje się albo zawiesza: `unit` pokazuje, dlaczego ostatnio wystartowała. Słabe zasilanie widać jako `brownout` |
+| `Detector unit is waking up: send the command again.` | Przyszły trzy komendy, gdy jednostka – wyłączona, bo wykrywanie było wyłączone – dopiero startowała: wyślij ostatnią jeszcze raz |
+| `Scan FAILED: the second radio did not answer; try again` | Część listy usłyszana przez własne radio Helteca nie dotarła na czas: powtórz `guard scan` |
 | `LoRa is OFF: message NOT sent` | `lora on` |
 | `storage: a damaged file was ignored`, `(NOT saved: storage error)` | Zapisanego pliku modułu nie dało się odczytać albo zapisać; używane są ustawienia domyślne. Ustaw ustawienie ponownie; jeśli to się powtarza, wgraj firmware jeszcze raz |
 | `heap min` w `status` poniżej 40 k | Kończy się pamięć wewnętrzna: zgłoś to w zgłoszeniach (issues) projektu, z całym `status` |
 | `last restart: supply voltage dropped (brownout)` | Zasilanie nie wytrzymało: inna ładowarka, kabel albo bateria |
 
-## 9. Wszystkie komendy
+## 10. Wszystkie komendy
 
 Wpisywane na kanale `NodeCmd`.
 
@@ -451,7 +523,7 @@ Wpisywane na kanale `NodeCmd`.
 |---|---|
 | `help` | lista komend |
 | `ping` | odpowiada `pong` |
-| `status` | raport z rozdziału 6 |
+| `status` | raport z rozdziału 7 |
 | `testalert [sekundy]` | próbny alert po tym czasie (domyślnie 10 s) |
 | **Wykrywanie dronów** | |
 | `det` | stan i liczniki |
@@ -483,3 +555,6 @@ Wpisywane na kanale `NodeCmd`.
 | **Bluetooth** | |
 | `bt` | czy radio Bluetooth śpi między swoimi zdarzeniami |
 | `bt sleep on\|off` | usypianie włączone, wyłączone (domyślnie włączone; wyłączone trzyma radio obudzone i zużywa więcej baterii) |
+| **Jednostka detektora** (tylko na płytce, która ją ma) | |
+| `unit` | co się dzieje z jednostką, co znalazł jej autotest, czy radio tej płytki słucha dla niej |
+| `unit forget` | jednostka została usunięta na stałe: nie zgłaszaj jej braku przy następnym starcie |

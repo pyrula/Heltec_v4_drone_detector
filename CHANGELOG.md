@@ -9,149 +9,74 @@ All notable changes to this project are listed here. The format follows
 
 ### Added
 
-- Detector unit on an ESP32-C5 (requirements C-01…C-09), first part: the serial link between the
-  Heltec and the unit – frames with byte stuffing and a checksum, messages that must arrive in
-  order and once, the session (finding the unit, its version, noticing that it fell silent or
-  restarted), the passing of commands to the unit and of its answers and alerts back, the unit's
-  copy of the modules' stored files (kept on the Heltec only, written back whole) and the passing
-  of position and time – with PC tests; `firmware/unit_c5` and `scripts\unit_build.cmd`, which build the
-  module's code for the ESP32-C5. Nothing of it is in the Heltec's firmware yet.
-- Detector unit, moving the work: when a unit connects, the Heltec's `det` and `guard` stop, store
-  what is not stored yet and leave radio and files alone, and the unit's start in the same state;
-  when the unit is lost the Heltec's go on in the state the unit last reported. Each move is told
-  with an alert (`Detector unit connected (0.6.0): detection runs on the unit`,
-  `Detector unit lost: detection continues on this board`). PC tests with the real modules on both
-  sides.
-- Detector unit, soldered in: the Heltec looks for the unit only for 15 s after its start; a board
-  that has worked with a unit tells the user when it does not answer (`unit forget` after removing
-  it for good). A unit that hangs is restarted by its enable pin; after three failures in a row it
-  is switched off until the Heltec restarts. The unit reports the result of its self-test (why it
-  last restarted, memory, WiFi in each band, Bluetooth) and a finding is told with an alert. New
-  command `unit`. (A unit in a socket that keeps coming and going is left alone for 30 s to
-  5 minutes instead: an idea for later, requirement C-12.)
-- Detector unit, in the Heltec's firmware: the link runs on a serial port of its own (GPIO47 and
-  GPIO48, 921600 b/s) with the unit's enable pin on GPIO33, which the Heltec only pulls low or
-  lets go of. `status` gains a line about the unit on a board that has one, and its line of
-  states shows `det` and `guard` as they are on the unit while the unit does their work. A board
-  without a unit calls for one for 15 s after its start and then behaves as before. Tried on the
-  hardware so far: the wires (no error in 500 frames each at up to 4000000 b/s, restart by the
-  enable pin) and the calls of a Heltec without a unit.
-- Detector unit, its program (`firmware/unit_c5`): the session with the Heltec, the self-test
-  report, the two modules on a copy of their stored files, with a stand-in for the radio that
-  hears nothing yet. Tried on the two wired boards: the Heltec finds the unit a few seconds after
-  its start and the work moves to it, `det` and `guard` are answered by the unit, a unit that
-  hangs is restarted by its enable pin and takes the work back (about 6 s in all, the Heltec
-  detecting meanwhile).
-- Detector unit, its radio, first part: WiFi in both bands. The scanner of the Heltec
-  (`detector/Esp32Scanner`) now also builds for the ESP32-C5 and there visits the 13 channels of
-  2.4 GHz and the 24 channels 36 to 165 of 5 GHz with one radio: channel 6 every third step as
-  before, channel 149 every sixth, the others in turn (a round takes about 8 s). `det` on such a
-  radio adds a line `wifi 5 GHz: N frames`; `guard scan` lists the networks of both bands.
-  On the Heltec itself nothing changes. Tried on the wired boards: frames from both bands, no refused channel, and a Heltec
-  whose unit does not answer works alone and says so after three restarts of the unit.
-  A network that was put under watch by a Heltec alone is known by its 2.4 GHz transmitters
-  only: with a unit its 5 GHz transmitters are reported as an evil twin until the network is
-  taken in anew with `guard learn <n>`, once, after the unit was added.
-- Detector unit, its radio, second part: Bluetooth. The ESP32-C5 has another Bluetooth stack
-  (NimBLE) than the Heltec (Bluedroid); the scanner now listens with either: passively, 20 ms out
-  of every 100 ms, every advertisement counted and those carrying Remote ID passed on. The scan
-  is asked of the stack itself and the stack is never waited for. Tried on the wired boards:
-  about 19 advertisements a second next to WiFi in both bands, `det ble off` and `det ble on`
-  stop and resume it, WiFi hears about a sixth less while Bluetooth listens (its share of the
-  one radio), 140 kB of heap stay free on the unit. With the test transmitter: a drone sending
-  over Bluetooth only is reported about 3 s after it starts, with position and operator (46 of
-  about 300 advertisements heard, all of them decoded). Remote ID over Bluetooth 5 Long Range
-  (extended advertising) is not received yet: the prebuilt stack has no extended scan.
-- Detector unit, its program written by the Heltec: the Heltec's firmware now carries the
-  unit's program (`scripts\unit_build.cmd` packs it, the firmware build takes it in when it
-  is there; about 0.9 MB) and writes it into the unit over three more wires (GPIO43 and GPIO44
-  to the unit's first serial port, GPIO15 to its BOOT pin, 1 kOhm in each) through the
-  bootloader in the unit's ROM: no USB cable to the unit is needed, also not for a board
-  that holds nothing yet. The unit says which build of its program it runs (a digest, in its
-  answer to the Heltec's call; version 2 of the link); a unit with another build, or one
-  that does not answer on the link for 15 s but answers as a bootloader, gets the carried
-  program, checked after writing, and is started. At most three tries per run of the
-  Heltec (the third at the bootloader's own speed), each told with an alert; meanwhile and
-  after three failures the Heltec detects alone. A Heltec without a unit calls the
-  bootloader once (1.6 s) and says nothing. `unit` and `status` show the progress. PC tests
-  against a stand-in for the bootloader. Tried on the wired boards: a unit with an older
-  program replaced in 22 s; an erased unit programmed and at work 40 s after the Heltec's
-  start; a unit restarted in the middle of the writing: second try succeeds; a pause of the
-  Heltec's main loop of 7 s in the middle of the writing only delays it; the same program
-  on both sides: no writing, session at once.
-- A Heltec that looks for no unit any more – it has none, the unit was given up, or it cannot
-  be used – shuts down the serial driver of the link until its next restart. The driver's
-  buffers took 7 to 8 kB of internal memory from a board that had to detect by itself
-  (measured, USB firmware, `det` and `guard` on: 110 kB free without the unit's code, 103 kB
-  with it and no unit answering, 110 kB again with this change once the search is over).
-- While the unit's program is written the serial driver gets by with small buffers (512 bytes
-  for the bootloader's answers, one frame for sending): a run with programming left 99 kB of
-  internal memory free at the least instead of 91 kB (USB firmware); with the Bluetooth
-  firmware and the phone connecting meanwhile 41 kB instead of 37 kB.
-- A board that never had a unit looks for one for 5 s after its start instead of 15 s (a unit
-  with its program answers within 1 to 3 s), then calls the unit's bootloader once and gives
-  the line's memory back: all of that is over before the board's own detection starts, 8 s
-  after the board. Measured without a unit: 110 kB free, 108 kB at the least, as with the
-  firmware that has no code for a unit. A board that did have a unit keeps looking for 15 s,
-  three times. Tried: an erased unit on a board that had none before is at work 34 s after
-  the Heltec's start.
-- The link sits out the pauses of the Heltec's main loop: MeshCore's rewriting of the contact
-  file stops it for 5 to 7 s, which ended every session (and, three times in a row, switched
-  the unit off). Now the host does not count its own standstill as silence of the unit, the
-  unit waits 20 s for a silent host and goes on working meanwhile, and a side that stood still
-  for longer than the other waits leaves the session by itself. Tried: a save of 350 contacts
-  (6.7 s) with the session staying up.
-- The Bluetooth radio sleeps between its events (requirements B-01…B-06). The Arduino libraries
-  start the Bluetooth controller of the ESP32-S3 without its sleep, which keeps the radio powered
-  all the time; the module now starts the controller itself, before MeshCore does, with the sleep
-  switched on. MeshCore's files are not touched. Measured on a Heltec V4 whose detection runs on a
-  detector unit, phone disconnected: 67.5 mA instead of 122 mA; the Heltec and the unit together
-  140 mA instead of 198 mA. While the board itself listens for Bluetooth (detection without a
-  unit) the controller is kept awake as before. New commands: `bt` shows the state,
-  `bt sleep off` keeps the radio awake at once and, after the next restart, leaves the start of
-  Bluetooth to MeshCore as it was (`bt sleep on` brings the sleep back); the setting is stored.
-  `status` shows `BT sleep ON`, `OFF` or `NOT WORKING` in its line of states. Build flag
-  `WITH_BT_SLEEP`. PC tests of the commands and of the rules.
-- Detector unit, switched off while it has nothing to do (requirement C-09): when neither `det`
-  nor `guard` is at work or about to start by itself, and no command for them has come for 30 s,
-  the Heltec has the unit store what it has not stored yet, ends the session and holds the unit's
-  enable pin low. Any `det` or `guard` command lets go of the pin; the command is kept until the
-  unit is back and carried out there, so the answers are the unit's as always, about 3 s later
-  than usual. The unit is switched off again 30 s after the last command unless a module was put
-  to work. Nothing of this is told with alerts; `unit` and `status` show
-  `unit: 0.7.0, asleep 5m 10s (detection is off)`. A unit that does not come back within 10 s is
-  treated as a lost unit: the Heltec's own modules take over and carry the command out. Measured
-  on the unit's board: 2.6 mA asleep instead of 46.5 mA idle; 2.6 s from a command to its answer.
-  PC tests with the real modules on both sides.
+- **Detector unit: an optional ESP32-C5 board wired to the Heltec** (requirements C-01…C-13).
+  It takes the drone detection and the WiFi guard over and adds the 5 GHz band; the Heltec keeps
+  MeshCore, LoRa, the phone and the screen. The same code of `det` and `guard` runs on either
+  board, so commands, answers and alerts are the same with and without the unit.
+  - The work moves by itself: when the unit answers, the Heltec's `det` and `guard` stop and the
+    unit's start in the same state; when the unit falls silent the Heltec's go on within seconds.
+    Each move is told with an alert (`Detector unit connected (0.7.0): detection runs on the unit`,
+    `Detector unit lost: detection continues on this board`). A unit that hangs is restarted by
+    its enable pin; after three failures in a row it is left off until the Heltec restarts.
+  - What has to last (settings, watched networks, ignore list, detection log) stays on the
+    Heltec: the unit works on a copy and writes every change back.
+  - The serial link (921600 b/s, GPIO47 and GPIO48, the unit's enable pin on GPIO33): frames with
+    a checksum, messages that arrive once and in order, a session that notices a silent or
+    restarted peer and sits out the 5 to 7 s for which MeshCore stops the Heltec's main loop when
+    it rewrites its contact file.
+  - A unit is looked for when the Heltec starts: for 5 s on a board that never had one (it then
+    behaves, and uses its memory, exactly as before), for 15 s and three times on a board that had.
+    A unit that is missed is told with an alert; `unit forget` after removing it for good. The
+    unit tests itself at its start and reports why it last restarted and what does not work.
+  - New command `unit`; `status` gains a line about the unit and shows `det` and `guard` as they
+    are on the unit.
+- **The unit's radio**: WiFi on the 13 channels of 2.4 GHz and the 24 channels 36…165 of 5 GHz,
+  and Bluetooth advertisements (the scanner now also builds for the ESP32-C5 and its NimBLE
+  Bluetooth stack). `det` adds a line `wifi 5 GHz: N frames`; `guard scan` and the watched
+  networks cover both bands. A network put under watch by a Heltec alone is known by its 2.4 GHz
+  transmitters only: after adding a unit take it in anew once, `guard learn <n>`. Remote ID over
+  Bluetooth 5 Long Range is still not received.
+- **The Heltec writes the unit's program.** The Heltec's firmware carries it (about 0.9 MB,
+  `scripts\unit_build.cmd` builds it) and writes it through the bootloader in the unit's ROM over
+  three more wires (GPIO43, GPIO44, GPIO15 to the unit's BOOT pin): no USB cable to the unit is
+  ever needed, also not for a board that holds nothing yet. A unit with another build gets the
+  carried one in about 22 s; up to three tries, each told with an alert, the Heltec detecting
+  alone meanwhile.
+- **The Heltec's radio as a second receiver.** While the unit does the detection, the Heltec's
+  own radio listens in the 2.4 GHz band for it and hands over the frames for the drone detector,
+  the counters and what the WiFi guard counts where the frames arrive; the unit's radio keeps to
+  the 5 GHz band (channel 149 every third step) and to Bluetooth, and the modules see the two as
+  one. The counting goes on while the Heltec's main loop stands still. A Heltec whose radio
+  cannot listen leaves both bands to the unit's radio. `unit` shows
+  `this board's radio: listens for the unit (WiFi 2.4 GHz, guard)`. Measured with the test
+  transmitter next to the boards, from its start to the alert, 16 trials each and an alert every
+  time: Remote ID on channel 149 every 500 ms: median 0.7 s, longest 3.2 s (one radio for both
+  bands: about 1.9 s and 9.7 s); on channel 1 every 200 ms: 1.6 s and 2.4 s; on channel 6 once a
+  second: 0.7 s and 9.2 s; on channel 36 every 200 ms: 7.1 s and 36 s.
+- **The radio stays on a channel after a disconnect frame.** The first deauthentication or
+  disassociation frame the WiFi guard hears holds the radio where it is for 2 s, so that a thin
+  flood on a rarely visited channel shows itself; then the radio hops as usual for 20 s whatever
+  arrives, so that nobody can keep it on one channel (at worst a tenth of its time). On the
+  Heltec and on the unit. With 25 frames a second on channel 36: an alert in 8 of 8 trials,
+  median 3.0 s, where there was none within 45 s before; channels 6, 149 and 11: 1.5 s, 1.8 s
+  and 3.8 s.
+- **The unit is switched off while it has nothing to do** (C-09): when neither `det` nor `guard`
+  is at work or about to start, and no command for them has come for 30 s, the Heltec has the
+  unit store everything and holds its enable pin low. Any `det` or `guard` command wakes it and
+  is carried out there, about 3 s later than usual. No alerts; `unit` and `status` show
+  `unit: 0.7.0, asleep 5m 10s (detection is off)`. Measured on the unit's board: 2.6 mA asleep
+  instead of 46.5 mA idle.
+- **The Bluetooth radio sleeps between its events** (B-01…B-06). The Arduino libraries start the
+  Bluetooth controller of the ESP32-S3 without its sleep, which keeps the radio powered all the
+  time; the module now starts it itself with the sleep on, without touching MeshCore's files.
+  A Heltec that does not listen itself draws 67.5 mA instead of 122 mA. While the board listens
+  for Bluetooth itself (detection without a unit) the controller is kept awake as before. New
+  commands `bt` and `bt sleep on|off`; `status` shows `BT sleep ON`, `OFF` or `NOT WORKING`.
+  Build flag `WITH_BT_SLEEP`.
+- Current drawn by the Heltec and the unit together, detection on, GNSS off: 205 mA (the Heltec
+  124.5 mA of it). Without the Heltec's radio as a second receiver it was 140 mA.
 - Test transmitter for the 5 GHz band: `tools\rid_transmitter` also builds for an ESP32-C5 board
-  (WiFi channels 36…165, NAN frames on channel 149; no Bluetooth part). Tried with it against a
-  Heltec with a detector unit: Remote ID in beacons and in NAN frames on channel 149, a network
-  that looks like a drone on channels 44 and 149, and a flood of disconnect frames on channel 149
-  all raise their alerts.
-- Detector unit, the Heltec's radio as a second receiver: while a unit does the detection, the
-  Heltec's own radio – idle until now, its modules being paused – listens in the 2.4 GHz band for
-  the unit. The unit tells it what to listen for and gets what it hears: the frames for the drone
-  detector, the counters, and what the WiFi guard counts where the frames arrive (disconnect
-  frames, new networks, traces of attack tools, watched networks, scans). The counting goes on
-  while the Heltec's main loop stands still, so nothing is lost then; it arrives late. The unit's
-  own radio keeps to the 5 GHz band (channel 149 every third step, a round of the other 23
-  channels in about 4 s instead of 8 s) and to Bluetooth, and the modules on the unit see the two
-  radios as one. A Heltec whose radio cannot listen (its WiFi is the link to the app) leaves the
-  unit's radio in both bands, as before. `unit` shows a line about it:
-  `this board's radio: listens for the unit (WiFi 2.4 GHz, guard)`. Costs the current of the
-  Heltec's WiFi receiver. PC tests of the messages, of joining what two radios counted, of the
-  guard and the detector on top of two radios and of the two boards together. Tried on the wired
-  boards with the test transmitter next to them, time from its start to the alert (16 trials
-  each, an alert every time): Remote ID in a beacon on channel 149 every 500 ms: median 0.7 s,
-  longest 3.2 s (before: about 1.9 s and 9.7 s); on channel 1 every 200 ms: 1.6 s and 2.4 s; on
-  channel 6 once a second: 0.7 s and 9.2 s; on channel 36 every 200 ms: 7.1 s and 36 s.
-- The radio stays on a channel after a disconnect frame: the first deauthentication or
-  disassociation frame the WiFi guard hears makes the radio stay where it is for 2 s, so that a
-  thin flood on a channel the radio visits only for a tenth of a second every few seconds shows
-  itself; after that the radio hops as usual for 20 s, whatever arrives, so that nobody can keep
-  it on one channel (at worst a tenth of its time). On the Heltec and on the unit alike. Tried
-  with 25 frames a second on channel 36: an alert in 8 of 8 trials, median 3.0 s, where there
-  was none within 45 s before; channels 6, 149 and 11 raise theirs in 1.5 s, 1.8 s and 3.8 s.
+  (WiFi channels 36…165, NAN frames on channel 149; no Bluetooth part).
 
 ### Changed
 
@@ -167,12 +92,10 @@ All notable changes to this project are listed here. The format follows
 
 - A WiFi transmitter with an exact rhythm could stay unheard. The radio is deaf to WiFi while it
   listens for Bluetooth, 20 ms out of every 100 ms; a drone that sends its Remote ID every 500 ms
-  or every second by a timer hits those 20 ms every time or never, whatever channel the detector
-  is on. Measured with a detector unit and a transmitter in an exact rhythm of 500 ms on channel
-  149: 4 of 24 starts without an alert within 25 s (none of 12 with `det ble off`). The Bluetooth
-  scan now repeats every 101.875 ms, so such frames walk through its rhythm: 24 of 24 starts with
-  an alert, the slowest after 10 s; 12 of 12 on channel 6 with a frame a second. The same timing
-  is used on a Heltec without a unit (not measured there).
+  or every second by a timer hits those 20 ms every time or never. Measured with a detector unit
+  and such a transmitter on channel 149: 4 of 24 starts without an alert within 25 s. The
+  Bluetooth scan now repeats every 101.875 ms, so such frames walk through its rhythm: 24 of 24
+  starts with an alert. The same timing is used on a Heltec without a unit (not measured there).
 - Test transmitter: the WiFi frames keep an exact rhythm instead of falling behind by a
   millisecond or two each time.
 

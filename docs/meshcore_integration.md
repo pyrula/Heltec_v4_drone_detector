@@ -22,7 +22,7 @@ Build environments:
 
 | Environment | Contents |
 |---|---|
-| `heltec_v4_companion_radio_ble_det` | Bluetooth companion + command channel + detector + guard – **the project's firmware** |
+| `heltec_v4_companion_radio_ble_det` | Bluetooth companion + command channel + detector + guard + the link to an optional detector unit – **the project's firmware** |
 | `heltec_v4_companion_radio_usb_det` | the same with the app over a USB cable – for tests from a computer |
 | `heltec_v4_companion_radio_ble_cmd`, `…_usb_cmd` | the command channel alone, without the detector |
 
@@ -251,3 +251,40 @@ Further checks: `tools\analysis\strict_warnings.sh` (strict compiler warnings),
 | No port or no answer after flashing | press RST |
 | `status` says `BUILD ERROR`, or the `NodeCmd` channel is missing after a build by hand | object files of another environment were linked in: delete `meshcore/.pio/build/firmware` and build again (chapter 3) |
 | `test`: no `g++` or `git` | in WSL: `sudo apt install g++ git` |
+
+## 10. The detector unit's program
+
+The firmware of the Heltec is the same with and without a detector unit (an ESP32-C5 board wired
+to it, see the [README](../README.md#detector-unit-optional)). What differs is whether it carries
+the unit's program:
+
+```
+scripts\unit_build.cmd
+scripts\build.cmd
+```
+
+1. **`unit_build`** builds `firmware\unit_c5` – the module's own sources once more, for the
+   ESP32-C5 – and packs the result as `build\unit_c5_image.bin`. The ESP32-C5 needs a newer
+   PlatformIO than MeshCore is built with; the script sets one up in `build\c5_tools` at its first
+   run (several gigabytes) and leaves the one MeshCore uses alone.
+2. **`build`** takes the image in when it is there (`firmware\meshcore\embed_unit_image.py`, about
+   0.9 MB of the application); its output says whether it did. The firmware then writes the program into
+   a unit that holds none or another build of it, over the wires R4…R6, and takes only a unit that
+   runs exactly that build. Without the image the firmware is built as before and takes a unit
+   with whatever program it has.
+
+Build `unit_build` again whenever the module's sources changed: the two boards are meant to run
+the same code. Another image than the default one: the environment variable `UNIT_IMAGE`.
+
+By hand, for a board without the wires R4…R6, the unit's program can be flashed over the unit's
+own USB socket:
+
+```
+set PLATFORMIO_CORE_DIR=<project>\build\c5_tools\home
+build\c5_tools\venv\Scripts\pio.exe run -d firmware\unit_c5 -t upload --upload-port COMx
+```
+
+Build flags of the Heltec's firmware that concern the unit: `WITH_DETECTOR_UNIT` (the link, on
+GPIO47 and GPIO48, the unit's enable pin on GPIO33; the pins can be changed with `PIN_UNIT_TX`,
+`PIN_UNIT_RX`, `PIN_UNIT_EN`, `PIN_UNIT_BOOT_TX`, `PIN_UNIT_BOOT_RX`, `PIN_UNIT_BOOT`) and
+`WITH_UNIT_IMAGE` (set by the build when the image is there).
