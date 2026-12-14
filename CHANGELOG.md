@@ -27,7 +27,8 @@ All notable changes to this project are listed here. The format follows
   - A unit is looked for when the Heltec starts: for 5 s on a board that never had one (it then
     behaves, and uses its memory, exactly as before), for 15 s and three times on a board that had.
     A unit that is missed is told with an alert; `unit forget` after removing it for good. The
-    unit tests itself at its start and reports why it last restarted and what does not work.
+    unit tests itself at its start (memory, WiFi in each band, Bluetooth; 0.6 s) and reports why
+    it last restarted and what does not work.
   - New command `unit`; `status` gains a line about the unit and shows `det` and `guard` as they
     are on the unit.
 - **The unit's radio**: WiFi on the 13 channels of 2.4 GHz and the 24 channels 36…165 of 5 GHz,

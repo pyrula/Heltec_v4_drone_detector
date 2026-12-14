@@ -458,6 +458,67 @@ void Esp32Scanner::closeWifiDriver() {
   esp_wifi_deinit();
 }
 
+// Every channel this radio can receive on is allowed. For a driver that was just opened.
+void Esp32Scanner::allowAllChannels() {
+#ifdef SCANNER_WIFI_5GHZ
+  esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);   // both bands: the channel alone says which
+#endif
+  wifi_country_t country;
+  memset(&country, 0, sizeof(country));
+  memcpy(country.cc, "01", 2);   // world-safe domain, only to make channels 12 and 13 receivable
+  country.schan = 1;
+  country.nchan = det::WIFI_CHANNEL_COUNT;
+  country.policy = WIFI_COUNTRY_POLICY_MANUAL;
+#ifdef SCANNER_WIFI_5GHZ
+  // ... and every 20 MHz channel from 36 to 165 (one bit each, channel 36 is bit 1). Left at
+  // zero the driver allows the few channels of its world-safe domain only and refuses to tune
+  // to the others: four hops out of ten, seen on 2026-12-10.
+  country.wifi_5g_channel_mask = 0x03FFFFFE;
+#endif
+  esp_wifi_set_country(&country);
+}
+
+// The self-test of a board at its start: does each radio come up? Nothing is listened to;
+// whether anything can be heard depends on the surroundings and is not a fault of the board.
+void Esp32Scanner::checkRadios(RadioCheck& found, uint32_t ble_wait_millis) {
+  uint32_t started = millis();
+  found.wifi_24 = false;
+  found.wifi_5 = false;
+  found.ble = false;
+
+  if (_wifi_running) {
+    found.wifi_24 = true;   // it listens: nothing to try
+    found.wifi_5 = true;
+  } else if (openWifiDriver()) {
+    allowAllChannels();
+    if (esp_wifi_set_promiscuous(true) == ESP_OK) {
+      found.wifi_24 = esp_wifi_set_channel(6, WIFI_SECOND_CHAN_NONE) == ESP_OK;
+#ifdef SCANNER_WIFI_5GHZ
+      found.wifi_5 = esp_wifi_set_channel(REMOTE_ID_CHANNEL_5, WIFI_SECOND_CHAN_NONE) == ESP_OK &&
+                     esp_wifi_set_channel(36, WIFI_SECOND_CHAN_NONE) == ESP_OK;
+#else
+      found.wifi_5 = true;   // this chip has no such band
+#endif
+      esp_wifi_set_promiscuous(false);
+    }
+    closeWifiDriver();
+  }
+
+#ifdef SCANNER_BLE_NIMBLE
+  if (bringBleStackUp()) {
+    uint32_t waiting_since = millis();
+    while (!ble_hs_synced() && millis() - waiting_since < ble_wait_millis) {
+      delay(5);
+    }
+    found.ble = ble_hs_synced() && ble_hs_util_ensure_addr(0) == 0;
+  }
+#else
+  (void)ble_wait_millis;
+  found.ble = true;   // not tried with this stack: it is the companion's own link to the phone
+#endif
+  found.millis = (uint16_t)(millis() - started);
+}
+
 bool Esp32Scanner::startWifi() {
   if (_wifi_running) {
     return true;
@@ -476,22 +537,7 @@ bool Esp32Scanner::startWifi() {
     return false;
   }
 
-#ifdef SCANNER_WIFI_5GHZ
-  esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);   // both bands: the channel alone says which
-#endif
-  wifi_country_t country;
-  memset(&country, 0, sizeof(country));
-  memcpy(country.cc, "01", 2);   // world-safe domain, only to make channels 12 and 13 receivable
-  country.schan = 1;
-  country.nchan = det::WIFI_CHANNEL_COUNT;
-  country.policy = WIFI_COUNTRY_POLICY_MANUAL;
-#ifdef SCANNER_WIFI_5GHZ
-  // ... and every 20 MHz channel from 36 to 165 (one bit each, channel 36 is bit 1). Left at
-  // zero the driver allows the few channels of its world-safe domain only and refuses to tune
-  // to the others: four hops out of ten, seen on 2026-12-10.
-  country.wifi_5g_channel_mask = 0x03FFFFFE;
-#endif
-  esp_wifi_set_country(&country);
+  allowAllChannels();
 
   wifi_promiscuous_filter_t filter;
   filter.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT;
@@ -835,24 +881,32 @@ bool Esp32Scanner::startBle() {
   }
   setBleError("", 0);
 
-  if (!_ble_stack_started) {
-    esp_err_t result = nimble_port_init();   // the controller and the stack's host
-    if (result != ESP_OK) {
-      setBleError("stack start failed", result);
-      return false;
-    }
-    ble_hs_cfg.sync_cb = &Esp32Scanner::onBleReady;
-    ble_hs_cfg.reset_cb = &Esp32Scanner::onBleRestart;
-    _ble_stack_started = true;
-    _ble_wanted = true;                                    // before the task runs: it starts the scan
-    nimble_port_freertos_init(&Esp32Scanner::bleHostTask);
-    return true;
+  _ble_wanted = true;   // before the stack's task runs: it starts the scan when the stack is ready
+  if (!bringBleStackUp()) {
+    _ble_wanted = false;
+    return false;
   }
-
-  _ble_wanted = true;
   if (ble_hs_synced()) {
     beginBleScan();   // otherwise onBleReady() does it
   }
+  return true;
+}
+
+// The controller and the stack's host, started once. False: they did not start (the error
+// text says so).
+bool Esp32Scanner::bringBleStackUp() {
+  if (_ble_stack_started) {
+    return true;
+  }
+  esp_err_t result = nimble_port_init();
+  if (result != ESP_OK) {
+    setBleError("stack start failed", result);
+    return false;
+  }
+  ble_hs_cfg.sync_cb = &Esp32Scanner::onBleReady;
+  ble_hs_cfg.reset_cb = &Esp32Scanner::onBleRestart;
+  _ble_stack_started = true;
+  nimble_port_freertos_init(&Esp32Scanner::bleHostTask);
   return true;
 }
 

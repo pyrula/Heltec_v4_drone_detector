@@ -70,6 +70,18 @@ public:
   void leave24GhzToAnother(bool on) override { _only_5ghz = on; }
 #endif
 
+  // What a try of each radio found, for the self-test of a board at its start.
+  struct RadioCheck {
+    bool wifi_24;      // the WiFi driver starts, listens and tunes to a 2.4 GHz channel
+    bool wifi_5;       // ... and to channels of the 5 GHz band (a chip without that band: true)
+    bool ble;          // the Bluetooth stack comes up and has an address (not tried with Bluedroid: true)
+    uint16_t millis;   // how long the try took
+  };
+  // Tries each radio once, without listening to anything, and leaves WiFi off as it found
+  // it. The Bluetooth stack is waited for at most 'ble_wait_millis' and then stays up, as
+  // after a first startBle(). Call it before anything listens.
+  void checkRadios(RadioCheck& found, uint32_t ble_wait_millis);
+
   // Channel changes the driver refused since the start: a channel it does not allow.
   uint32_t hopsRefused() const { return _hops_refused; }
 
@@ -92,6 +104,10 @@ private:
   void setBleError(const char* what, int code);
   bool openWifiDriver();
   void closeWifiDriver();
+  void allowAllChannels();
+#ifdef SCANNER_BLE_NIMBLE
+  bool bringBleStackUp();
+#endif
   bool networkFrameDue(const uint8_t* address, uint32_t now_millis);
   bool allocateQueue();
   void enqueue(uint8_t transport, int8_t rssi, uint8_t channel, const uint8_t* address, const uint8_t* data,

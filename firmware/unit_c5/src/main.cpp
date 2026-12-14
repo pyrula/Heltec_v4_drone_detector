@@ -43,6 +43,19 @@ const uint32_t CONSOLE_MILLIS = 10000;
 // what two drones send in two seconds.
 const int REMOTE_FRAME_ROOM = 64;
 
+// The self-test at the start. The Bluetooth stack reports ready within a fraction of a second;
+// one that has not after this long does not work. The Heltec is answered only afterwards, so
+// this is also what a start may take longer at the most.
+const uint32_t SELF_TEST_BLE_MILLIS = 1500;
+// External RAM the tables and queues of the modules need (the board has 8 MB).
+const uint16_t SELF_TEST_PSRAM_KB = 1024;
+
+// For trials on the bench: faults the next start reports although nothing is wrong (console
+// command "fault <bits>"). Kept across the restart that the command asks for, used once.
+const uint32_t FORCED_FAULT_MARK = 0xFA017E57;
+RTC_NOINIT_ATTR uint32_t forced_fault_mark;
+RTC_NOINIT_ATTR uint8_t forced_faults;
+
 HardwareSerial link_serial(1);
 
 class LinkSerialPort : public unitlink::Port {
@@ -104,9 +117,11 @@ unitlink::UnitContext context;
 unitlink::UnitNode* node = NULL;
 cmdch::Module* switched[unitlink::SWITCHED_MODULE_COUNT];
 uint32_t next_console_at = 0;
+uint16_t self_test_millis = 0;
+uint8_t self_test_faults = 0;
 uint32_t sessions = 0;
 uint32_t losses = 0;
-char console_line[16];
+char console_line[24];
 size_t console_len = 0;
 
 // A line for the console (the board's USB port), for whoever is watching. It is dropped when
@@ -133,7 +148,8 @@ void say(const char* format, ...) {
 }
 
 // The console, for trials on the bench: "hang" stops the program for good, as a fault would,
-// so that the Heltec's way of dealing with a silent unit can be watched.
+// so that the Heltec's way of dealing with a silent unit can be watched; "fault 4" restarts
+// the unit and has its self-test report these faults (unitlink::UNIT_FAULT_... bits) once.
 void readConsole() {
   while (Serial.available()) {
     int c = Serial.read();
@@ -149,6 +165,13 @@ void readConsole() {
       say("hanging on request");
       for (;;) {
       }
+    }
+    if (strncmp(console_line, "fault ", 6) == 0) {
+      forced_faults = (uint8_t)atoi(&console_line[6]);
+      forced_fault_mark = FORCED_FAULT_MARK;
+      say("restarting; the self-test will report faults 0x%02x once", (unsigned)forced_faults);
+      delay(50);
+      ESP.restart();
     }
   }
 }
@@ -180,6 +203,24 @@ bool build(unitlink::UnitReport& report) {
     return false;
   }
   static det::RadioShare radio_share(*radios);
+
+  // The self-test of the radios, before anything listens and before the Heltec is answered.
+  Esp32Scanner::RadioCheck radio_check;
+  the_scanner.checkRadios(radio_check, SELF_TEST_BLE_MILLIS);
+  if (!radio_check.wifi_24) {
+    report.faults |= unitlink::UNIT_FAULT_WIFI_24;
+  }
+  if (!radio_check.wifi_5) {
+    report.faults |= unitlink::UNIT_FAULT_WIFI_5;
+  }
+  if (!radio_check.ble) {
+    report.faults |= unitlink::UNIT_FAULT_BLE;
+  }
+  say("self-test: wifi 2.4 GHz %s, wifi 5 GHz %s, bluetooth %s, psram %s, %u ms", radio_check.wifi_24 ? "ok" : "FAILED",
+      radio_check.wifi_5 ? "ok" : "FAILED", radio_check.ble ? "ok" : "FAILED",
+      (report.faults & unitlink::UNIT_FAULT_MEMORY) == 0 ? "ok" : "FAILED", (unsigned)radio_check.millis);
+  self_test_millis = radio_check.millis;
+  self_test_faults = report.faults;
   static det::RadioUser detector_radio(radio_share, 0x01, true);
   static det::RadioUser guard_radio(radio_share, 0x02, false);   // counts in the radio task, fetches no frames
   scanner = &the_scanner;
@@ -228,12 +269,19 @@ void setup() {
   link_serial.setTxBufferSize(LINK_TX_BUFFER);
   link_serial.begin(unitlink::LINK_BAUD, SERIAL_8N1, PIN_LINK_RX, PIN_LINK_TX);
 
-  // The self-test: what can be told before the Heltec is answered. (The radio is not tried
-  // here yet: a start that fails shows in the answers of 'det' and 'guard'.)
+  // The self-test: what can be told before the Heltec is answered. The memory here, the
+  // radios in build(), once the scanner is there.
   unitlink::UnitReport report;
   report.reset_reason = resetReason();
   report.faults = 0;
   report.psram_kb = (uint16_t)(ESP.getPsramSize() / 1024);
+  if (report.psram_kb < SELF_TEST_PSRAM_KB) {
+    report.faults |= unitlink::UNIT_FAULT_MEMORY;
+  }
+  if (forced_fault_mark == FORCED_FAULT_MARK) {   // a trial on the bench, see readConsole()
+    forced_fault_mark = 0;
+    report.faults |= forced_faults;
+  }
 
   if (!build(report)) {
     say("detector unit: NOT ENOUGH MEMORY, the unit stays silent");
@@ -262,6 +310,10 @@ void loop() {
   }
   if ((int32_t)(now - next_console_at) >= 0) {
     next_console_at = now + CONSOLE_MILLIS;
+    if (now < 60000) {   // (the line said at the start is gone before anybody can open the console)
+      say("%lu ms: the self-test took %u ms and found faults 0x%02x", (unsigned long)now,
+          (unsigned)self_test_millis, (unsigned)self_test_faults);
+    }
     det::ScanCounters heard;
     if (scanner != NULL) {
       scanner->readCounters(heard);
