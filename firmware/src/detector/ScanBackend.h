@@ -19,7 +19,10 @@ struct ScanCounters {
   uint32_t wifi_beacons = 0;   // ... of which beacons
   uint32_t ble_adverts = 0;    // Bluetooth advertisements received
   uint32_t wifi_per_channel[WIFI_CHANNEL_COUNT] = { 0 };   // frames by channel, index 0 = channel 1
+  bool wifi_5ghz = false;      // this radio listens in the 5 GHz band as well
+  uint32_t wifi_frames_5ghz = 0;   // ... and this many of the WiFi frames came from there
   uint32_t dropped_frames = 0; // interesting frames lost: queue full or frame too long
+  uint32_t channel_holds = 0;  // times the radio stayed on a channel after a disconnect frame (ChannelHold.h)
   uint16_t queue_capacity = 0; // frames the radio side can hold for the main loop; 0 = not reported
   uint16_t queue_peak = 0;     // the most it has held at once
 };
@@ -91,6 +94,10 @@ public:
   // what is on the air, and what was noticed. False: this radio side does not do it.
   virtual void setWatchList(const guard::WatchList& list) { (void)list; }
   virtual bool startNetworkScan() { return false; }
+  // The listening time of a scan is over. True: finishNetworkScan() hands over the whole
+  // list now. False: a part of it is still on its way from a radio on another board; ask
+  // again in a moment.
+  virtual bool closeNetworkScan() { return true; }
   virtual void finishNetworkScan(guard::ScanList& dest) { dest.count = 0; }
   virtual bool takeWatch(guard::WatchReport& dest) {
     (void)dest;
@@ -102,6 +109,14 @@ public:
     (void)now_millis;
     return false;
   }
+  // True once after this radio side began to listen where it did not listen before (a
+  // second radio took a band over, or gave it back): the networks that show up there in
+  // the next moments are the surroundings, not something new.
+  virtual bool surroundingsChanged() { return false; }
+
+  // For a radio with two WiFi bands: another radio listens in the 2.4 GHz band from now on
+  // (or no longer does), so this one spends its time in the 5 GHz band (or in both again).
+  virtual void leave24GhzToAnother(bool on) { (void)on; }
 };
 
 const uint16_t DEFAULT_UPDATE_SECS = 60;
@@ -162,6 +177,9 @@ public:
   // True when a stored file was found damaged and was ignored: the user should know
   // that settings or the log are not what was saved.
   virtual bool damagedDataFound() const { return false; }
+
+  // What is stored may have been changed by another board: read it anew on the next use.
+  virtual void reopen() { }
 };
 
 }  // namespace det

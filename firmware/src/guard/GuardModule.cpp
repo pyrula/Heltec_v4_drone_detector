@@ -627,9 +627,11 @@ static const char STORAGE_DAMAGED_NOTE[] = "storage: a damaged file was ignored"
 
 GuardModule::GuardModule(det::ScanBackend& backend, GuardStore& store)
     : _backend(backend), _store(store), _running(false), _first_loop_done(false), _autostart_pending(false),
-      _autostart_at(0), _now(0), _started_at(0), _taken_at(0), _learning(false), _scan_valid(false), _scanning(false),
+      _autostart_at(0), _now(0), _started_at(0), _taken_at(0), _learning(false), _learning_since(0),
+      _scan_valid(false), _scanning(false),
       _scan_started(0), _learn_index(-1), _networks_total(0), _one_clock_now(0), _frames_total(0),
-      _to_everyone_total(0), _repeats_total(0), _alerts_sent(0), _budget(&_own_budget) {
+      _to_everyone_total(0), _repeats_total(0), _alerts_sent(0), _budget(&_own_budget), _wanted(false),
+      _paused(false), _resumed(false), _start_delay(GUARD_AUTOSTART_DELAY_MILLIS) {
   memset(&_watched, 0, sizeof(_watched));
   memset(_twins, 0, sizeof(_twins));
   memset(&_scan, 0, sizeof(_scan));
@@ -645,9 +647,42 @@ void GuardModule::begin() {
   _store.load(_settings);   // defaults stay when nothing valid is stored
   _store.loadWatchList(_watched);   // empty when nothing valid is stored
   _autostart_pending = _settings.autostart;
+  _wanted = _settings.autostart;
+}
+
+void GuardModule::pause() {
+  if (_paused) {
+    return;
+  }
+  _autostart_pending = false;
+  if (_running) {
+    stop();
+  }
+  _paused = true;
+}
+
+void GuardModule::resume(bool work) {
+  if (_running) {
+    stop();   // (not paused before: start afresh all the same)
+  }
+  _paused = false;
+
+  // Everything that came from the files is read again: the other board may have changed it.
+  _store.reopen();
+  _settings = GuardSettings();
+  begin();
+
+  _wanted = work;
+  _autostart_pending = work;
+  _resumed = true;
+  _start_delay = GUARD_RESUME_DELAY_MILLIS;
+  _first_loop_done = false;   // the delay counts from the next loop() pass
 }
 
 bool GuardModule::describeState(char* text, size_t size) const {
+  if (_paused) {
+    return false;   // the work is on the detector unit, which tells its state itself
+  }
   snprintf(text, size, "guard %s", _running ? "ON" : "OFF");
   return true;
 }
@@ -725,6 +760,7 @@ bool GuardModule::start() {
   dropWhatTheRadioCounted();
   _one_clock_now = 0;
   _learning = true;
+  _learning_since = _now;
   _running = true;
   _started_at = _now;
   _taken_at = _now;
@@ -889,9 +925,12 @@ bool GuardModule::handleCommand(const char* command, const char* args, cmdch::Re
   const char* rest = nextWord(args, sub, sizeof(sub));
   nextWord(rest, value, sizeof(value));
 
-  if (sub[0] == 0) {
+  if (_paused) {   // (the commands go to the other board then: this is not expected to show)
+    reply.line("Guard is paused: the detector unit has taken over");
+  } else if (sub[0] == 0) {
     showStatus(reply);
   } else if (strcmp(sub, "on") == 0) {
+    _wanted = true;   // also when the radio refuses: another board may be able to
     _autostart_pending = false;
     if (_running) {
       reply.line("Guard is already ON");
@@ -901,6 +940,7 @@ bool GuardModule::handleCommand(const char* command, const char* args, cmdch::Re
       reply.printf("Guard NOT started: wifi unavailable (%s)", _backend.wifiError());
     }
   } else if (strcmp(sub, "off") == 0) {
+    _wanted = false;
     _autostart_pending = false;
     if (_running) {
       stop();
@@ -1357,6 +1397,21 @@ void GuardModule::finishScan(cmdch::CommandChannel& channel) {
   out.line("guard watch <number> to watch one");
 }
 
+// A part of the list did not arrive: no list rather than half of one. (Learning a watched
+// network anew from half a list would drop its transmitters in the band that is missing,
+// and they would be reported as strangers from then on.)
+void GuardModule::giveScanUp(cmdch::CommandChannel& channel) {
+  _scanning = false;
+  _backend.finishNetworkScan(_scan);   // ends it on the radio side
+  _scan.count = 0;
+  _scan_valid = false;
+  bool learning = _learn_index >= 0;
+  _learn_index = -1;
+  cmdch::Reply out(channel.sink(), channel.maxMessageLen());
+  out.line(learning ? "Learning FAILED: the second radio did not answer, nothing was changed; try again"
+                    : "Scan FAILED: the second radio did not answer; try again");
+}
+
 void GuardModule::watchFromScan(const char* value, cmdch::Reply& reply) {
   unsigned number = _scan_valid ? chosenNumber(value, _scan.count) : 0;
   if (number == 0) {
@@ -1632,17 +1687,22 @@ void GuardModule::drive(AttackLife& attack, AttackKind kind, cmdch::CommandChann
 
 void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
   _now = now_millis;
+  if (_paused) {
+    return;
+  }
 
   if (!_first_loop_done) {
     _first_loop_done = true;
-    _autostart_at = now_millis + GUARD_AUTOSTART_DELAY_MILLIS;
+    _autostart_at = now_millis + _start_delay;
   }
   // (int32_t) difference stays correct when millis() wraps around
   if (_autostart_pending && (int32_t)(now_millis - _autostart_at) >= 0) {
     _autostart_pending = false;
     if (!_running) {
       if (start()) {
-        channel.alert("Guard started after reboot");
+        channel.alert(_resumed ? "Guard started" : "Guard started after reboot");
+      } else if (_resumed) {
+        channel.alert("Guard start FAILED: wifi unavailable (%s)", _backend.wifiError());
       } else {
         channel.alert("Guard autostart FAILED: wifi unavailable (%s)", _backend.wifiError());
       }
@@ -1656,11 +1716,21 @@ void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     _taken_at = now_millis;
     takeFromRadio();
     if (_scanning && now_millis - _scan_started >= SCAN_MILLIS) {
-      finishScan(channel);
+      if (_backend.closeNetworkScan()) {
+        finishScan(channel);
+      } else if (now_millis - _scan_started >= SCAN_MILLIS + SCAN_WAIT_MILLIS) {
+        giveScanUp(channel);
+      }
+    }
+    if (_backend.surroundingsChanged()) {
+      // A second radio took a band over or gave it back: the radio that listens there now
+      // finds all its networks for the first time. They are taken in, as at the start.
+      _learning = true;
+      _learning_since = now_millis;
     }
     // After the networks counted so far: what the radio collected while the main loop
     // stood still still belongs to the time before.
-    if (_learning && now_millis - _started_at >= NETWORK_LEARNING_MILLIS) {
+    if (_learning && now_millis - _learning_since >= NETWORK_LEARNING_MILLIS) {
       _learning = false;
       _backend.newNetworkCrowd(false);   // the networks found at the start are the surroundings, not a flood
     }

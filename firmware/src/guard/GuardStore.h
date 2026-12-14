@@ -38,6 +38,8 @@ public:
   virtual bool saveWatchList(const WatchList& src) = 0;
   // True when stored data was found damaged and was ignored.
   virtual bool damagedDataFound() const { return false; }
+  // What is stored may have been changed by another board: read it anew on the next use.
+  virtual void reopen() { }
 };
 
 // The content of the guard's record: which parts hold something, then the parts.
@@ -56,6 +58,7 @@ public:
   bool loadWatchList(WatchList& dest) override;
   bool saveWatchList(const WatchList& src) override;
   bool damagedDataFound() const override { return _damaged_found; }
+  void reopen() override;
 
   static const char* const SLOT_PATHS[2];
 

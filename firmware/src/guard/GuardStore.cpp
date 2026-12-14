@@ -50,6 +50,12 @@ SealedGuardStore::SealedGuardStore(det::BlobFiles& files, uint8_t* work, size_t 
       _damaged_found(false) {
 }
 
+void SealedGuardStore::reopen() {
+  _loaded = false;
+  _damaged_found = false;
+  _record.forget();
+}
+
 bool SealedGuardStore::ensureLoaded() {
   if (!_record.usable()) {
     return false;

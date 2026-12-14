@@ -12,6 +12,7 @@
 
 #include <string.h>
 
+#include "BluetoothSleepSetup.h"
 #include "BuildCheck.h"
 #include "CommandChannel.h"
 #include "SystemModule.h"
@@ -21,6 +22,9 @@
 #endif
 #ifdef WITH_LORA_SWITCH
   #include "../lora_switch/LoraSetup.h"
+#endif
+#ifdef WITH_DETECTOR_UNIT
+  #include "../unit_link/UnitSetup.h"
 #endif
 
 #ifndef CMD_CHANNEL_NAME
@@ -97,9 +101,23 @@ void MyMesh::setupCmdChannel() {
 #ifdef WITH_LORA_SWITCH
   command_channel.addModule(setupLoraModule());
 #endif
+  command_channel.addModule(setupBluetoothSleep());   // NULL (built without it) is ignored
+#ifdef BLE_PIN_CODE
+  // The firmware brings Bluetooth up for the app right after this. A build without the
+  // Bluetooth app link leaves the radio alone until the detector listens for Bluetooth.
+  bluetoothStackStarts();
+#endif
 #ifdef WITH_DETECTOR
-  command_channel.addModule(setupDetectorModule());   // NULL (unsupported platform) is ignored
-  command_channel.addModule(setupGuardModule());
+  cmdch::Module* detector = setupDetectorModule();   // NULL (unsupported platform) is ignored
+  cmdch::Module* guard = setupGuardModule();
+#ifdef WITH_DETECTOR_UNIT
+  // The link to a detector unit: in front of the two modules, whose commands it hands over
+  // while a unit does their work.
+  command_channel.addModule(setupUnitSwitch(detector, guard, command_channel.sink(),
+                                            (uint16_t)command_channel.maxMessageLen()));
+#endif
+  command_channel.addModule(detector);
+  command_channel.addModule(guard);
 #endif
 }
 

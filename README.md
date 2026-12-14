@@ -12,7 +12,9 @@ addition:
   a transmitter answering to every network name (karma), and known attack tools by what they
   leave in their frames (Pwnagotchi, ESP32 Marauder, ESP8266 Deauther and others);
 - it **keeps the contacts and channels safe**: a restart in the middle of a save (power cut,
-  firmware upload) no longer shortens the contact list.
+  firmware upload) no longer shortens the contact list;
+- it can be given a **detector unit**: an optional ESP32-C5 board on a few wires that takes the
+  detection over and adds the **5 GHz band** – see [Detector unit](#detector-unit-optional).
 
 The module only listens – it transmits nothing over WiFi or Bluetooth.
 
@@ -29,7 +31,7 @@ This project does **not** contain MeshCore code. The firmware is made of two par
 | The detector module | this project, the `firmware\` folder |
 
 The MeshCore version is pinned in `firmware\meshcore\VERSION`. The two parts meet in a small patch
-(37 lines in three MeshCore files) and one build configuration file. Details and the manual way:
+(49 lines in four MeshCore files) and one build configuration file. Details and the manual way:
 [docs/meshcore_integration.md](docs/meshcore_integration.md).
 
 ## Quick start (Windows)
@@ -52,6 +54,7 @@ scripts\flash.cmd -Port COM3
 | `scripts\setup.cmd` | fetches MeshCore at the pinned version, applies the patch, installs the build configuration; can be run repeatedly |
 | `scripts\build.cmd [-Variant ble\|usb\|both] [-Clean]` | builds the firmware (calls `setup` first by itself) |
 | `scripts\flash.cmd -Port COMx [-Variant ble\|usb] [-Full]` | flashes the firmware; `-Full` for a board without MeshCore |
+| `scripts\unit_build.cmd` | builds the program of the detector unit; run it before `build` for firmware that carries it |
 | `scripts\test.cmd [-Filter 'Guard*']` | unit tests on a PC (needs WSL with `g++` and `git`) |
 
 Variants: `ble` – the app connects over Bluetooth (for normal use), `usb` – over a USB cable (for
@@ -63,11 +66,13 @@ On Linux and macOS: the manual steps from the integration guide and `bash script
 
 | Folder | Contents |
 |---|---|
-| `firmware\src\` | the module's code: `cmd_channel\` (command channel), `detector\` (drones), `guard\` (WiFi attacks) |
+| `firmware\src\` | the module's code: `cmd_channel\` (command channel), `detector\` (drones), `guard\` (WiFi attacks), `unit_link\` (serial link to the detector unit) |
+| `firmware\unit_c5\` | the program of the optional detector unit on an ESP32-C5; built with `scripts\unit_build.cmd`, carried by the Heltec's firmware |
 | `firmware\test\` | unit tests, run on a PC without MeshCore and without hardware |
 | `firmware\meshcore\` | the joint with MeshCore: pinned version, patch, PlatformIO environments file |
 | `scripts\` | setup, building, flashing, tests |
-| `tools\` | test tools: talking to the module over USB, a test transmitter on a second Heltec, code analysis |
+| `hardware\` | the drawing of the wires between the modules (KiCad project and PDF), and what of it is built |
+| `tools\` | test tools: talking to the module over USB, a test transmitter on a second Heltec or an ESP32-C5, code analysis |
 | `docs\` | the user manual (English and Polish), requirements and the state of the project, the guide to integrating with MeshCore |
 | `meshcore\`, `third_party\`, `build\` | fetched or created by the scripts, outside the repository |
 
@@ -94,10 +99,55 @@ start).
 | `guard learn <n>` | take watched network `n` in anew (after adding a repeater or replacing the router) |
 | `lora`, `lora on\|off` | state of the LoRa radio; switching it off to save battery (no mesh traffic meanwhile) and on again |
 | `lora autostart on\|off` | LoRa on after a restart (on by default) |
+| `bt`, `bt sleep on\|off` | whether the Bluetooth radio sleeps between its events (on by default, saves battery); `off` keeps it awake, should the phone connection ever misbehave |
+| `unit`, `unit forget` | on a board with a detector unit: where the unit is, what its self-test found and whether this board's radio listens for it; `forget` after removing the unit for good |
 
 What the answers and alerts look like and what they mean: the
 [user manual](docs/user_manual.md). The full description of how it works, the requirements and
 the known limitations: [docs/requirements.md](docs/requirements.md).
+
+## Detector unit (optional)
+
+The Heltec hears the 2.4 GHz band only and shares its processor between MeshCore, the phone and
+the detection. An ESP32-C5 board wired to it takes the detection over:
+
+- the same `det` and `guard` run on the unit, so commands, answers and alerts stay the same;
+- the unit listens in the **5 GHz band** and to Bluetooth, the Heltec's radio listens in the
+  2.4 GHz band for it: every band is heard more of the time than with one radio;
+- settings, watched networks and the detection log stay on the Heltec;
+- the Heltec finds the unit by itself, **writes its program into it** (the firmware carries it;
+  no USB cable to the unit is needed), restarts it when it hangs, switches it off while
+  detection is off, and goes on detecting alone when the unit is gone;
+- a Heltec without a unit works exactly as before.
+
+Tried with a Waveshare ESP32-C5-WIFI6-KIT. Six signal wires and ground, 1 kOhm in each signal
+wire:
+
+| Wire | Heltec V4 | Unit (ESP32-C5) | For |
+|---|---|---|---|
+| R1 | GPIO47 | GPIO4 | serial link, Heltec to unit |
+| R2 | GPIO48 | GPIO5 | serial link, unit to Heltec |
+| R3 | GPIO33 | EN | restarting the unit and switching it off |
+| R4 | GPIO43 | GPIO12 | writing the unit's program |
+| R5 | GPIO44 | GPIO11 | writing the unit's program |
+| R6 | GPIO15 | GPIO28 (BOOT) | calling the unit's bootloader |
+| – | GND | GND | |
+
+The drawing, with the pins of the headers and where the resistors sit: [hardware](hardware/README.md).
+
+To build firmware that carries the unit's program, build the program first:
+
+```
+scripts\unit_build.cmd
+scripts\build.cmd
+scripts\flash.cmd -Port COM3
+```
+
+The first run of `unit_build` fetches a PlatformIO of its own for the ESP32-C5 into the `build\`
+folder (several gigabytes). After flashing, the Heltec writes the program into the unit within
+half a minute of its start and tells so on `NodeCmd`. What the unit changes for the user: the
+[user manual](docs/user_manual.md#5-the-detector-unit-optional); every requirement and
+measurement: [docs/requirements.md](docs/requirements.md#6-detector-unit-an-optional-esp32-c5).
 
 ## Current drawn
 
@@ -112,6 +162,11 @@ averages over a few minutes:
 | the same, GNSS switched off | 123 mA |
 | the same, `lora off` | 108 mA |
 
+The first row was measured before the Bluetooth radio was put to sleep between its events
+(version 0.6.0). A board that does not listen itself draws less since: 67.5 mA with GNSS off,
+measured on a board whose detection ran on a detector unit; a board without a unit was not
+measured again. With `det` or `guard` on nothing changed (121 to 123 mA with GNSS off).
+
 What saves the most:
 
 - **GNSS off: 24 mA.** It is switched off in the MeshCore app (the module's settings), not by a
@@ -120,6 +175,16 @@ What saves the most:
 - **`lora off`: 15 mA.** For the time when only the detector is needed: the board then takes no
   part in the mesh, and a message sent from the app is refused at once, with a notice on the
   command channel. `lora on` brings the radio back without a restart.
+
+With a detector unit, GNSS off, both boards together:
+
+| State | Current |
+|---|---|
+| `det on`, `guard on` (on the unit; the Heltec's radio listens for it) | 205 mA |
+| `det off`, `guard off` (the unit is switched off) | about 70 mA (67.5 mA and 2.6 mA, measured separately) |
+
+The Bluetooth radio of the Heltec sleeps between its events (`bt`), which is why a Heltec that
+does not listen itself gets by with 67.5 mA.
 
 Short peaks on top of these: about 570 mA for the half second of a LoRa transmission at 22 dBm,
 5 mA more while the screen is lit, and brief rises while the board advertises itself over

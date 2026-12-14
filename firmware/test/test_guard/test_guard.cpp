@@ -10,6 +10,9 @@
 #include "../../src/guard/GuardFrames.h"
 #include "../../src/guard/GuardModule.h"
 #include "../../src/guard/GuardStore.h"
+#include "../../src/unit_link/LinkRadio.h"
+
+#include <deque>
 
 #include <map>
 
@@ -111,6 +114,10 @@ public:
   guard::WatchCollector watch;
   std::vector<guard::ScanEntry> scan_table;
   int crowds_started = 0;
+  bool scan_closes = true;            // false: a part of the list is still on its way
+  bool surroundings_changed = false;  // told once: this radio began to listen somewhere new
+  bool left_24 = false;               // another radio has the 2.4 GHz band
+  int guard_switched_on = 0;
 
   FakeRadio() : network_table(1024), scan_table(48) {
     networks.setTable(network_table.data(), (int)network_table.size());
@@ -152,6 +159,7 @@ public:
       networks.clear();
       tools.clear();
       watch.clear();
+      guard_switched_on++;
     }
     guard_listening = on;
   }
@@ -176,7 +184,14 @@ public:
     watch.startScan();
     return true;
   }
+  bool closeNetworkScan() override { return scan_closes; }
   void finishNetworkScan(guard::ScanList& dest) override { watch.finishScan(dest); }
+  bool surroundingsChanged() override {
+    bool changed = surroundings_changed;
+    surroundings_changed = false;
+    return changed;
+  }
+  void leave24GhzToAnother(bool on) override { left_24 = on; }
   bool takeWatch(guard::WatchReport& dest) override {
     watch.take(dest);
     return true;
@@ -4403,4 +4418,555 @@ TEST(GuardWatch, ScanAndWatchWorkThroughTheSharedRadioToo) {
   pass(300);
   ASSERT_EQ(sink.alerts().size(), 1u);
   EXPECT_NE(sink.alerts()[0].find("evil twin of \"Home\": unknown transmitter 02:BA:D0:00:00:01"), std::string::npos);
+}
+
+/* -------------------- the work moves to another board and back (cmdch::Module) -------------------- */
+
+TEST(GuardHandover, APausedGuardNeitherListensNorStartsByItselfNorTakesCommands) {
+  FakeGuardStore store;
+  store.has_data = true;
+  store.stored.autostart = true;
+  Rig rig(store);
+  EXPECT_TRUE(rig.guard_module.wantsToWork());   // not watching yet, but it is to start: that moves along
+
+  rig.guard_module.pause();
+  rig.advance(60000);
+  EXPECT_FALSE(rig.radio.wifi_on);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  int saves = store.saves;
+  EXPECT_EQ(rig.run("guard autostart off"), "Guard is paused: the detector unit has taken over");
+  EXPECT_EQ(store.saves, saves);   // the files are the other board's now
+
+  rig.guard_module.resume(true);
+  rig.advance(guard::GUARD_RESUME_DELAY_MILLIS - 200);
+  EXPECT_FALSE(rig.radio.wifi_on);   // a moment later, not in the call
+  rig.advance(400);
+  EXPECT_TRUE(rig.radio.wifi_on);
+  EXPECT_TRUE(rig.radio.guard_listening);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "Guard started");   // (no "after reboot")
+}
+
+TEST(GuardHandover, PausingStopsTheRadioAndResumingTakesWhatIsStoredNow) {
+  FakeGuardStore store;
+  Rig rig(store);
+  rig.run("guard on");
+  ASSERT_TRUE(rig.radio.wifi_on);
+  EXPECT_TRUE(rig.guard_module.wantsToWork());
+
+  rig.guard_module.pause();
+  EXPECT_FALSE(rig.radio.wifi_on);
+  EXPECT_FALSE(rig.radio.guard_listening);
+
+  store.has_data = true;   // the other board changed the settings meanwhile, and switched the guard off
+  store.stored.autostart = true;
+  rig.guard_module.resume(false);
+  EXPECT_TRUE(rig.guard_module.settings().autostart);
+  rig.advance(60000);
+  EXPECT_FALSE(rig.radio.wifi_on);   // autostart is about a restart, not about taking the work back
+  EXPECT_FALSE(rig.guard_module.wantsToWork());
+  EXPECT_TRUE(rig.sink.alerts().empty());
+}
+
+TEST(GuardHandover, AFailedStartAfterTakingOverIsToldAndTheWishStays) {
+  Rig rig;
+  rig.guard_module.pause();
+  rig.radio.wifi_can_start = false;
+  rig.guard_module.resume(true);
+  rig.advance(guard::GUARD_RESUME_DELAY_MILLIS + 300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0], "Guard start FAILED: wifi unavailable (WiFi is used for the app connection)");
+  EXPECT_TRUE(rig.guard_module.wantsToWork());   // another board may be able to
+}
+
+/* ---------------- a radio that listens somewhere new, a list that comes late ---------------- */
+
+TEST(GuardFlood, WhenTheRadioListensSomewhereNewTheNetworksThereAreTakenInNotJudged) {
+  Rig rig;
+  rig.startAndLearn(30);
+  ASSERT_TRUE(rig.sink.alerts().empty());
+
+  // a second radio took a band over: thirty networks it never heard, all at once
+  rig.radio.surroundings_changed = true;
+  rig.advance(300);
+  rig.hearNetworks(200, 30);
+  rig.advance(2000);
+  EXPECT_NE(rig.run("guard").find("(learning)"), std::string::npos);
+  rig.advanceHearing(guard::NETWORK_LEARNING_MILLIS, 200, 30);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  EXPECT_EQ(rig.run("guard").find("(learning)"), std::string::npos);
+
+  // after that a flood is a flood again
+  rig.hearNetworks(300, 25, 11, -48);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0].rfind("WIFI ATTACK: network flood, 25 new networks", 0), 0u) << rig.sink.alerts()[0];
+}
+
+TEST(GuardWatch, AScanWaitsForAListThatComesLate) {
+  WatchRig rig;
+  rig.run("guard scan");
+  size_t before = rig.sink.messages.size();
+  rig.radio.scan_closes = false;   // a part of the list is on its way from another board
+  rig.advanceWithHome(guard::SCAN_MILLIS + 6000);
+  EXPECT_EQ(rig.saidSince(before), "");
+  rig.radio.scan_closes = true;
+  rig.advanceWithHome(500);
+  EXPECT_EQ(rig.saidSince(before), "1. \"Home\" ch 6, -48, WPA2, 2 transmitters\nguard watch <number> to watch one");
+}
+
+TEST(GuardWatch, AScanWhoseListNeverComesIsGivenUpAndNothingIsChanged) {
+  WatchRig rig;
+  rig.watchHome();
+  guard::WatchList stored = rig.store.stored_watch_list;
+
+  rig.run("guard scan");
+  size_t before = rig.sink.messages.size();
+  rig.radio.scan_closes = false;
+  rig.advanceWithHome(guard::SCAN_MILLIS + guard::SCAN_WAIT_MILLIS + 500);
+  EXPECT_EQ(rig.saidSince(before), "Scan FAILED: the second radio did not answer; try again");
+  EXPECT_EQ(rig.run("guard watch 1"), "No scan to choose from: guard scan first");
+
+  // learning a watched network anew from half a list would drop transmitters: it is not done
+  rig.run("guard learn 1");
+  before = rig.sink.messages.size();
+  rig.advanceWithHome(guard::SCAN_MILLIS + guard::SCAN_WAIT_MILLIS + 500);
+  EXPECT_EQ(rig.saidSince(before), "Learning FAILED: the second radio did not answer, nothing was changed; try again");
+  EXPECT_EQ(0, memcmp(&stored, &rig.store.stored_watch_list, sizeof(stored)));
+  EXPECT_TRUE(rig.sink.alerts().empty());
+
+  // the next scan works again
+  rig.radio.scan_closes = true;
+  EXPECT_EQ(rig.scan(), "1. \"Home\" ch 6, -48, WPA2, 2 transmitters\nguard watch <number> to watch one");
+}
+
+/* -------------------- two radios: the unit's own one and the Heltec's -------------------- */
+
+namespace {
+
+// The session between the two boards, as far as the radio needs it: what was sent arrives,
+// in its order, when the other side next looks.
+struct DirectLine : unitlink::RadioLine {
+  std::deque<unitlink::Frame> on_the_way;
+  bool blocked = false;   // the queue of the session is full: nothing is taken
+  std::vector<uint8_t> sent_types;
+
+  bool send(uint8_t type, const uint8_t* payload, size_t len) override {
+    if (blocked || len > unitlink::MAX_PAYLOAD) {
+      return false;
+    }
+    unitlink::Frame frame;
+    frame.type = type;
+    frame.sequence = 0;
+    frame.session = 1;
+    frame.len = (uint16_t)len;
+    memcpy(frame.payload, payload, len);
+    on_the_way.push_back(frame);
+    sent_types.push_back(type);
+    return true;
+  }
+
+  int count(uint8_t type) const {
+    int found = 0;
+    for (uint8_t sent : sent_types) {
+      found += sent == type ? 1 : 0;
+    }
+    return found;
+  }
+};
+
+// The guard on the unit, with the unit's own radio and the Heltec's behind it.
+struct PairRig {
+  CaptureSink sink;
+  FakeRadio heltec;   // listens in the 2.4 GHz band
+  det::RadioShare heltec_share{ heltec };
+  det::RadioUser with_frames{ heltec_share, 0x04, true };
+  det::RadioUser without_frames{ heltec_share, 0x08, false };
+  unitlink::RadioServer server{ with_frames, without_frames };
+  FakeRadio own;      // the unit's: both bands, or the 5 GHz band only
+  std::vector<det::Frame> frame_room = std::vector<det::Frame>(8);
+  unitlink::RemoteRadio remote{ frame_room.data(), 8 };
+  unitlink::RadioPair pair{ own, remote };
+  DirectLine to_heltec;
+  DirectLine to_unit;
+  FakeGuardStore store;
+  guard::GuardModule guard_module{ pair, store };
+  cmdch::CommandChannel channel{ sink, 154 };
+  uint32_t now = 1000;
+  bool heltec_stands_still = false;   // its main loop does not run (MeshCore rewrites its contact file)
+  bool heltec_knows = true;           // false: a Heltec with firmware that knows nothing of this
+
+  PairRig() {
+    server.attach(to_unit);
+    remote.attach(to_heltec);
+    remote.sessionBegan();
+    guard_module.begin();
+    channel.addModule(&guard_module);
+    pass();
+  }
+
+  // one pass of both main loops
+  void pass() {
+    if (!heltec_stands_still) {
+      while (!to_heltec.on_the_way.empty()) {
+        if (heltec_knows) {
+          server.handle(to_heltec.on_the_way.front(), now);
+        }
+        to_heltec.on_the_way.pop_front();
+      }
+      if (heltec_knows) {
+        server.pump(now);
+      }
+    }
+    while (!to_unit.on_the_way.empty()) {
+      remote.handle(to_unit.on_the_way.front());
+      to_unit.on_the_way.pop_front();
+    }
+    channel.loop(now);
+    remote.pump(now);
+  }
+
+  void advance(uint32_t millis) {
+    while (millis > 0) {
+      uint32_t step = millis < 20 ? millis : 20;
+      now += step;
+      millis -= step;
+      pass();
+    }
+  }
+
+  std::string run(const std::string& command) {
+    size_t before = sink.messages.size();
+    channel.submit(command.c_str(), command.size());
+    pass();
+    return saidSince(before);
+  }
+
+  std::string saidSince(size_t from) {
+    std::string all;
+    for (size_t i = from; i < sink.messages.size(); i++) {
+      if (!sink.messages[i].is_alert) {
+        all += (all.empty() ? "" : "\n") + sink.messages[i].text;
+      }
+    }
+    return all;
+  }
+
+  // lets time pass while networks number 'first' and up announce themselves once a second
+  // on the given radio
+  void advanceHearing(FakeRadio& radio, uint32_t millis, int first, int count, uint8_t channel = 6) {
+    while (millis > 0) {
+      uint32_t step = millis < 1000 ? millis : 1000;
+      radio.hearNetworks(now, first, count, channel);
+      advance(step);
+      millis -= step;
+    }
+  }
+
+  // "Home" is on the air: its router in the 2.4 GHz band, its repeater in the 5 GHz band
+  void hearHome() {
+    heltec.hearSighting(now, HOME, "Home", guard::SECURITY_WPA2, HOME_CLOCK, 6, -48);
+    own.hearSighting(now, REPEATER, "Home", guard::SECURITY_WPA2, REPEATER_CLOCK, 36, -70);
+  }
+
+  void advanceWithHome(uint32_t millis) {
+    while (millis > 0) {
+      uint32_t step = millis < 500 ? millis : 500;
+      hearHome();
+      advance(step);
+      millis -= step;
+    }
+  }
+};
+
+}  // namespace
+
+TEST(GuardTwoRadios, AHeltecThatKnowsNothingOfItLeavesEverythingToTheUnitsRadio) {
+  PairRig rig;
+  rig.heltec_knows = false;
+  EXPECT_EQ(rig.run("guard on"), "Guard ON: watching WiFi for attacks");
+  rig.advance(2000);
+  EXPECT_TRUE(rig.own.wifi_on);
+  EXPECT_FALSE(rig.own.left_24);   // both bands, as before
+  EXPECT_FALSE(rig.heltec.wifi_on);
+  EXPECT_FALSE(rig.pair.otherListens());
+
+  rig.own.hear(HOME, 14, false, 12, -48, 11);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_NE(rig.sink.alerts()[0].find("deauth flood on 02:47:55:41:52:44 ch 11, 14 frames"), std::string::npos)
+      << rig.sink.alerts()[0];
+  // asked once what its radio can do, and then left alone
+  EXPECT_EQ(1, rig.to_heltec.count(unitlink::MSG_RADIO_WANT));
+  EXPECT_EQ(0, rig.to_heltec.count(unitlink::MSG_RADIO_TAKE));
+}
+
+TEST(GuardTwoRadios, TheHeltecsRadioTakesThe24GhzBandWhileTheGuardListens) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advance(200);
+  EXPECT_TRUE(rig.heltec.wifi_on);
+  EXPECT_TRUE(rig.heltec.guard_listening);
+  EXPECT_FALSE(rig.heltec.frame_queue);   // the guard fetches no frames
+  EXPECT_TRUE(rig.own.wifi_on);
+  EXPECT_TRUE(rig.own.left_24);
+  EXPECT_TRUE(rig.pair.otherListens());
+
+  rig.run("guard off");
+  rig.advance(200);
+  EXPECT_FALSE(rig.heltec.wifi_on);
+  EXPECT_FALSE(rig.heltec.guard_listening);
+  EXPECT_FALSE(rig.own.wifi_on);
+  EXPECT_FALSE(rig.own.left_24);   // whoever starts it next finds it in both bands
+}
+
+TEST(GuardTwoRadios, AFloodOfDisconnectsHeardByEitherRadioRaisesTheAlert) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advance(1000);
+  rig.heltec.hear(HOME, 14, false, 12, -48, 11);
+  rig.advance(600);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_NE(rig.sink.alerts()[0].find("deauth flood on 02:47:55:41:52:44 ch 11, 14 frames"), std::string::npos)
+      << rig.sink.alerts()[0];
+
+  rig.own.hear(OFFICE, 14, false, 12, -60, 149);
+  rig.advance(600);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_NE(rig.sink.alerts()[1].find("deauth flood on 02:47:55:41:52:45 ch 149, 14 frames"), std::string::npos)
+      << rig.sink.alerts()[1];
+  EXPECT_NE(rig.run("guard").find("disconnect frames: 28 "), std::string::npos);
+}
+
+TEST(GuardTwoRadios, WhatBothRadiosCountedOfOneAttackIsOneAttack) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advance(1000);
+  rig.heltec.hear(HOME, 6, false, 12, -52, 11);
+  rig.own.hear(HOME, 3, false, 12, -70, 11);
+  rig.advance(1000);
+  EXPECT_TRUE(rig.sink.alerts().empty());   // nine: below the limit
+  rig.heltec.hear(HOME, 5, false, 12, -48, 11);
+  rig.advance(600);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_NE(rig.sink.alerts()[0].find("ch 11, 14 frames"), std::string::npos) << rig.sink.alerts()[0];
+  EXPECT_EQ(1, rig.guard_module.attacksNow());
+}
+
+TEST(GuardTwoRadios, NothingIsLostWhileTheHeltecsMainLoopStandsStill) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advance(1000);
+  rig.heltec_stands_still = true;   // its radio goes on counting
+  rig.heltec.hear(HOME, 14, false, 12, -48, 11);
+  rig.advance(7000);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  EXPECT_TRUE(rig.pair.otherListens());   // the band stays in its hands meanwhile
+  rig.heltec_stands_still = false;
+  rig.advance(600);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_NE(rig.sink.alerts()[0].find("ch 11, 14 frames"), std::string::npos) << rig.sink.alerts()[0];
+}
+
+TEST(GuardTwoRadios, ASessionThatDoesNotTakeMessagesForAWhileLosesNothing) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advance(1000);
+  rig.to_unit.blocked = true;
+  rig.heltec.hear(HOME, 14, false, 12, -48, 11);
+  rig.advance(3000);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+  rig.to_unit.blocked = false;
+  rig.advance(600);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_NE(rig.sink.alerts()[0].find("ch 11, 14 frames"), std::string::npos) << rig.sink.alerts()[0];
+}
+
+TEST(GuardTwoRadios, CountsAreAskedForOneRequestAtATime) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advance(1000);
+  int asked = rig.to_heltec.count(unitlink::MSG_RADIO_TAKE);
+  EXPECT_GE(asked, 3);   // the guard comes by five times a second
+  rig.heltec_stands_still = true;
+  rig.advance(5000);
+  // 25 more visits of the guard: one request went out and waits for its answer
+  EXPECT_LE(rig.to_heltec.count(unitlink::MSG_RADIO_TAKE), asked + 1);
+  rig.heltec_stands_still = false;
+  rig.advance(1000);
+  EXPECT_GE(rig.to_heltec.count(unitlink::MSG_RADIO_TAKE), asked + 3);
+  // every request is answered, and none is sent before the answer to the one before it is here
+  EXPECT_LE(rig.to_heltec.count(unitlink::MSG_RADIO_TAKE) - rig.to_unit.count(unitlink::MSG_RADIO_REPORT), 1);
+}
+
+TEST(GuardTwoRadios, ManyNewNetworksOnTheHeltecsRadioAreAFlood) {
+  PairRig rig;
+  rig.run("guard on");
+  for (uint32_t second = 0; second <= guard::NETWORK_LEARNING_MILLIS / 1000; second++) {
+    rig.heltec.hearNetworks(rig.now, 0, 30, 6);     // the surroundings: thirty networks in one band,
+    rig.own.hearNetworks(rig.now, 500, 10, 36);     // ten in the other
+    rig.advance(1000);
+  }
+  ASSERT_TRUE(rig.sink.alerts().empty());
+  EXPECT_NE(rig.run("guard").find("networks heard: 40\n"), std::string::npos) << rig.run("guard");
+
+  rig.heltec.hearNetworks(rig.now, 100, 25, 11, -48);
+  rig.advance(600);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0].rfind("WIFI ATTACK: network flood, 25 new networks", 0), 0u) << rig.sink.alerts()[0];
+}
+
+TEST(GuardTwoRadios, TenNetworksOfOneTransmitterOnTheHeltecsRadioAreAFlood) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advance(1000);
+  for (int second = 0; second < 6; second++) {
+    rig.heltec.hearOneTransmitter(rig.now, 100, 12, 1, -55);
+    rig.own.hearNetworks(rig.now, 500, 10, 36);   // real networks, each with its own clock
+    rig.advance(1000);
+  }
+  ASSERT_GE(rig.sink.alerts().size(), 1u);
+  EXPECT_NE(rig.sink.alerts()[0].find("one transmitter"), std::string::npos) << rig.sink.alerts()[0];
+  EXPECT_EQ(1, rig.guard_module.attacksNow());
+}
+
+TEST(GuardTwoRadios, ARadioThatTakesTheBandOverLaterBringsNoFalseFlood) {
+  PairRig rig;
+  rig.heltec.wifi_can_start = false;   // not available for now
+  rig.run("guard on");
+  rig.advance(200);
+  EXPECT_FALSE(rig.own.left_24);
+  EXPECT_STREQ("WiFi is used for the app connection", rig.remote.error());
+  rig.advanceHearing(rig.own, guard::NETWORK_LEARNING_MILLIS + 2000, 0, 30);
+  ASSERT_TRUE(rig.sink.alerts().empty());
+
+  // the detector is switched on: the Heltec is asked again, and this time its radio starts
+  rig.heltec.wifi_can_start = true;
+  rig.pair.setFrameQueue(true);
+  rig.advance(200);
+  ASSERT_TRUE(rig.heltec.wifi_on);
+  ASSERT_TRUE(rig.own.left_24);
+  // it hears the thirty networks of the band for the first time, all within a second
+  rig.advanceHearing(rig.heltec, guard::NETWORK_LEARNING_MILLIS + 2000, 0, 30);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+
+  rig.heltec.hearNetworks(rig.now, 100, 25, 11, -48);
+  rig.advance(600);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0].rfind("WIFI ATTACK: network flood, 25 new networks", 0), 0u) << rig.sink.alerts()[0];
+}
+
+TEST(GuardTwoRadios, SwitchingTheDetectorOnBesideTheGuardChangesNothingForTheGuard) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advanceHearing(rig.heltec, guard::NETWORK_LEARNING_MILLIS + 2000, 0, 30);
+  ASSERT_EQ(rig.run("guard").find("(learning)"), std::string::npos);
+  int switched_on = rig.heltec.guard_switched_on;
+
+  rig.pair.setFrameQueue(true);   // the detector starts to fetch frames
+  rig.advance(1000);
+  EXPECT_TRUE(rig.heltec.frame_queue);
+  EXPECT_TRUE(rig.own.left_24);
+  EXPECT_EQ(switched_on, rig.heltec.guard_switched_on);   // its table of networks was not emptied
+  EXPECT_EQ(rig.run("guard").find("(learning)"), std::string::npos);
+  EXPECT_EQ(1, rig.heltec.wifi_starts);                   // and its radio never stopped
+}
+
+TEST(GuardTwoRadios, SwitchingTheGuardOffAndOnStartsAfreshOnBothRadios) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advance(1000);
+  rig.heltec_stands_still = true;
+  rig.heltec.hear(HOME, 14, false, 12, -48, 11);   // counted, and not fetched yet
+  rig.advance(500);
+  rig.run("guard off");
+  rig.run("guard on");
+  rig.heltec_stands_still = false;
+  rig.advance(3000);
+  EXPECT_TRUE(rig.sink.alerts().empty());   // what was counted before is not of this time
+  EXPECT_NE(rig.run("guard").find("disconnect frames: 0 "), std::string::npos) << rig.run("guard");
+  EXPECT_TRUE(rig.heltec.guard_listening);
+  EXPECT_TRUE(rig.own.left_24);
+}
+
+TEST(GuardTwoRadios, AScanListsWhatBothRadiosHeard) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advance(500);
+  EXPECT_EQ(rig.run("guard scan"), "Scanning for 10 s: the list follows");
+  size_t before = rig.sink.messages.size();
+  rig.own.hearSighting(rig.now, numbered(1), "Cafe", guard::SECURITY_OPEN, 1, 149, -80);
+  rig.advanceWithHome(guard::SCAN_MILLIS - 1000);
+  EXPECT_EQ(rig.saidSince(before), "");
+  rig.advanceWithHome(1500);
+  EXPECT_EQ(rig.saidSince(before), "1. \"Home\" ch 6, -48, WPA2, 2 transmitters\n"
+                                   "2. \"Cafe\" ch 149, -80, open\n"
+                                   "guard watch <number> to watch one");
+
+  // both transmitters of "Home" are remembered, whichever radio heard them
+  EXPECT_EQ(rig.run("guard watch 1"), "Watching \"Home\": WPA2, 2 transmitters");
+  rig.advanceWithHome(60000);
+  EXPECT_TRUE(rig.sink.alerts().empty());
+}
+
+TEST(GuardTwoRadios, AScanWaitsForAHeltecThatStandsStill) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advance(500);
+  rig.run("guard scan");
+  size_t before = rig.sink.messages.size();
+  rig.advanceWithHome(guard::SCAN_MILLIS - 1000);
+  rig.heltec_stands_still = true;
+  rig.advance(7000);
+  EXPECT_EQ(rig.saidSince(before), "");   // no list of one band only
+  rig.heltec_stands_still = false;
+  rig.advance(600);
+  EXPECT_EQ(rig.saidSince(before), "1. \"Home\" ch 6, -48, WPA2, 2 transmitters\nguard watch <number> to watch one");
+}
+
+TEST(GuardTwoRadios, AnEvilTwinInEitherBandIsReported) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advance(500);
+  rig.run("guard scan");
+  rig.advanceWithHome(guard::SCAN_MILLIS + 1000);
+  ASSERT_EQ(rig.run("guard watch 1"), "Watching \"Home\": WPA2, 2 transmitters");
+  rig.advanceWithHome(5000);
+  ASSERT_TRUE(rig.sink.alerts().empty());
+
+  rig.heltec.hearSighting(rig.now, STRANGER, "Home", guard::SECURITY_OPEN, OTHER_CLOCK, 6, -40);
+  rig.advance(600);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0],
+            "WIFI ATTACK: evil twin of \"Home\": unknown transmitter 02:BA:D0:00:00:01 ch 6, rssi -40, open (yours: WPA2)");
+
+  // the same name from a transmitter in the 5 GHz band that is not remembered either
+  rig.own.hearSighting(rig.now, numbered(7), "Home", guard::SECURITY_WPA2, 99, 44, -66);
+  rig.advance(600);
+  EXPECT_NE(rig.run("guard list").find("evil twin of \"Home\""), std::string::npos);
+}
+
+TEST(GuardTwoRadios, WhenTheSessionEndsTheUnitsRadioIsOnItsOwnAgain) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advance(500);
+  ASSERT_TRUE(rig.own.left_24);
+  // the Heltec is gone: the unit's node pauses the modules and tells the radio
+  rig.guard_module.pause();
+  rig.remote.sessionEnded();
+  rig.server.release();
+  EXPECT_FALSE(rig.heltec.wifi_on);
+  EXPECT_FALSE(rig.heltec.guard_listening);
+  EXPECT_FALSE(rig.own.wifi_on);
+  EXPECT_FALSE(rig.own.left_24);
+
+  // a new session: everything as at the start
+  rig.remote.sessionBegan();
+  rig.guard_module.resume(true);
+  rig.advance(guard::GUARD_RESUME_DELAY_MILLIS + 500);
+  EXPECT_TRUE(rig.heltec.wifi_on);
+  EXPECT_TRUE(rig.own.left_24);
+  rig.heltec.hear(HOME, 14, false, 12, -48, 11);
+  rig.advance(600);
+  EXPECT_EQ(rig.guard_module.attacksNow(), 1);
 }

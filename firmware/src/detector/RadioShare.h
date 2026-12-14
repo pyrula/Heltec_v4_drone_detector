@@ -92,8 +92,10 @@ public:
   }
   void setWatchList(const guard::WatchList& list) override { _share._radio.setWatchList(list); }
   bool startNetworkScan() override { return _share._radio.startNetworkScan(); }
+  bool closeNetworkScan() override { return _share._radio.closeNetworkScan(); }
   void finishNetworkScan(guard::ScanList& dest) override { _share._radio.finishNetworkScan(dest); }
   bool takeWatch(guard::WatchReport& dest) override { return _share._radio.takeWatch(dest); }
+  bool surroundingsChanged() override { return _share._radio.surroundingsChanged(); }
 
 private:
   void updateFrameQueue() {

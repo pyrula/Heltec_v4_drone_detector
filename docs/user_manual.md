@@ -1,6 +1,6 @@
 # User manual
 
-For the owner of a Heltec V4 that already runs MeshCore with this module (version 0.6.1). How to
+For the owner of a Heltec V4 that already runs MeshCore with this module (version 0.7.0). How to
 build and flash it is in the [README](../README.md); how it is built inside, with every limit and
 measurement, in the [requirements](requirements.md). Polish version:
 [user_manual_pl.md](user_manual_pl.md).
@@ -9,11 +9,12 @@ measurement, in the [requirements](requirements.md). Polish version:
 2. [First steps](#2-first-steps)
 3. [Drone detection](#3-drone-detection)
 4. [WiFi attack detection](#4-wifi-attack-detection)
-5. [Saving battery](#5-saving-battery)
-6. [The status report](#6-the-status-report)
-7. [After a restart](#7-after-a-restart)
-8. [When something is not as expected](#8-when-something-is-not-as-expected)
-9. [All commands](#9-all-commands)
+5. [The detector unit (optional)](#5-the-detector-unit-optional)
+6. [Saving battery](#6-saving-battery)
+7. [The status report](#7-the-status-report)
+8. [After a restart](#8-after-a-restart)
+9. [When something is not as expected](#9-when-something-is-not-as-expected)
+10. [All commands](#10-all-commands)
 
 ## 1. What the device does
 
@@ -30,13 +31,17 @@ does not need:
 Both only listen: the module never transmits on WiFi and sends no Bluetooth scan requests. Both
 work without the phone: what they find waits in the message queue and shows on the board's screen.
 
+An optional second board, the **detector unit**, adds the 5 GHz band (chapter 5).
+
 What it cannot do:
 
 | Not detected | Why |
 |---|---|
-| Drones that broadcast Remote ID only in the 5 GHz band, or only over Bluetooth 5 Long Range | the board's radio is 2.4 GHz, Bluetooth 4 reception |
+| Drones that broadcast Remote ID only in the 5 GHz band | the board's own radio is 2.4 GHz: detected only with the detector unit (chapter 5) |
+| Drones that broadcast Remote ID only over Bluetooth 5 Long Range | Bluetooth 4 reception only |
 | Drones without Remote ID that use their own radio link (DJI OcuSync, FPV, ELRS) | the WiFi/Bluetooth chip cannot receive such signals |
-| Attacks on 5 GHz networks, passive eavesdropping, jamming | nothing to hear on 2.4 GHz WiFi |
+| Attacks on 5 GHz networks | detected only with the detector unit (chapter 5) |
+| Passive eavesdropping, jamming | nothing to hear in WiFi frames |
 
 Reception was tried with a test transmitter and reference frames, not with a real drone or a real
 attack tool. The range has not been measured.
@@ -314,8 +319,9 @@ node: Learned "HomeNet": WPA2, 2 transmitters
 
 Scan and learn at a moment without alerts: they take in whatever announces the name then. A scan
 listens for 10 s on hopping channels, so a weak transmitter can be missed; if the number of
-transmitters looks too small, run `guard learn` again. Only the 2.4 GHz band is heard: the 5 GHz
-side of your router is neither learned nor watched. A hidden network cannot be watched.
+transmitters looks too small, run `guard learn` again. Without a detector unit only the 2.4 GHz
+band is heard: the 5 GHz side of your router is neither learned nor watched (with a unit it is:
+chapter 5). A hidden network cannot be watched.
 
 The list of other people's networks is shown only on `guard scan` and is not stored.
 
@@ -328,7 +334,60 @@ The list of other people's networks is shown only on `guard scan` and is not sto
 - An access point that announces ten or more networks from one radio, or four or more names
   under one address, would be reported as a flood or as karma.
 
-## 5. Saving battery
+## 5. The detector unit (optional)
+
+A second small board (an ESP32-C5) can be wired to the Heltec inside the device. It takes the
+detection over and adds the **5 GHz band**; the Heltec keeps MeshCore, LoRa, the phone and the
+screen. Nothing has to be set up: the Heltec finds the unit when it starts, writes the unit's
+program into it when it holds none or an older one, and from then on `det` and `guard` run on the
+unit. How to wire one: the [README](../README.md#detector-unit-optional).
+
+For you nothing changes in the commands. What you will notice:
+
+- **More is heard.** Remote ID and drones' networks in the 5 GHz band, attacks on 5 GHz networks,
+  and both bands more of the time: while the unit listens in the 5 GHz band and to Bluetooth, the
+  Heltec's own radio listens in the 2.4 GHz band for it.
+- **`det` has one more line**, `wifi 5 GHz: 2686 frames`, and `guard scan` lists the networks of
+  both bands.
+- **Messages about the unit** on `NodeCmd`:
+
+  | Message | Meaning |
+  |---|---|
+  | `Detector unit connected (0.7.0): detection runs on the unit` | the unit took the work over; `det` and `guard` go on as they were |
+  | `Detector unit lost: detection continues on this board` | the unit fell silent; the Heltec detects alone (2.4 GHz only) and restarts the unit, which takes the work back when it answers |
+  | `Detector unit: writing its program into it (try 1 of 3). Detection runs on this board meanwhile.` then `Detector unit: program written in 22 s, starting it` | after a firmware update of the Heltec, or with a new unit: the unit gets the program that belongs to this firmware |
+  | `Detector unit does not answer: detection runs on this board. If the unit was removed: unit forget` | a board that had a unit does not find it after its start: check the wires, or send `unit forget` if it was removed for good |
+  | `Detector unit FAILED 3 times in a row: switched off until this board restarts, …` | the unit keeps failing; the Heltec works alone. Restart the board to try again |
+  | `Detector unit reports: …` | the unit's self-test found a fault, or the unit restarted for a reason that should not happen (crash, watchdog, voltage drop) |
+
+- **`unit`** tells where the unit is:
+
+  ```
+  > unit
+  node: unit: 0.7.0, connected 2h 10m
+        self-test OK, last restart: power on, psram 8192 k
+        this board's radio: listens for the unit (WiFi 2.4 GHz, guard)
+  ```
+
+  The last line says whether the Heltec's own radio helps the unit. `not asked for` means that
+  detection is off; `NOT used (…)` that the radio could not start – the unit then listens in both
+  bands by itself.
+
+- **With `det` and `guard` both off the unit is switched off** after half a minute, to save
+  battery; `unit` and `status` then show `asleep`. The next `det` or `guard` command wakes it by
+  itself and is answered about 3 s later than usual.
+
+**Watched networks after adding a unit.** A network that was put under watch before the unit was
+there is known by its 2.4 GHz transmitters only. Its 5 GHz transmitters would now be reported as
+an evil twin: send `guard learn <n>` once for each watched network.
+
+Limits: Remote ID over Bluetooth 5 Long Range is still not received. In the 5 GHz band channel
+149 (where Remote ID is sent) is listened to a third of the time; any other 5 GHz channel only for
+a tenth of a second about every 4 s, so a drone there is reported after several seconds, sometimes
+after half a minute. The counters of `det` and `guard` start from zero whenever the work moves
+between the boards.
+
+## 6. Saving battery
 
 Measured at the board's USB port (5 V), Bluetooth firmware, GNSS module fitted:
 
@@ -359,15 +418,24 @@ What can be switched off:
 
 - **Detection itself** (39 mA): `det off` and `guard off` when it is not needed.
 
+With a detector unit (chapter 5), GNSS off, both boards together: 205 mA with `det` and `guard`
+on, about 70 mA with both off (the unit is switched off then).
+
+The Bluetooth radio sleeps between its events by itself; nothing has to be switched on for that.
+Should the connection to the phone ever misbehave, `bt sleep off` keeps the radio awake (about
+55 mA more whenever the board does not listen itself) and `bt sleep on` brings the sleep back,
+after a restart when the message says so. `bt` shows the state.
+
 A LoRa transmission at 22 dBm draws about 570 mA for half a second. The time of work on a
 battery has not been measured yet.
 
-## 6. The status report
+## 7. The status report
 
 ```
 > status
-node: module 0.6.1 | MeshCore v1.19.0 (3 Dec 2026)
-      LoRa ON, det ON, guard ON
+node: module 0.7.0 | MeshCore v1.19.0 (3 Dec 2026)
+      LoRa ON, BT sleep ON, det ON, guard ON
+      unit: 0.7.0, connected 9h 14m
       up 0d 09:15, bat 4.12 V
       last restart: power on
       previous run: at least 2d 03h, heap min 47 k, stack min 4332, alerts 0
@@ -382,7 +450,8 @@ node: module 0.6.1 | MeshCore v1.19.0 (3 Dec 2026)
 | Line | Meaning |
 |---|---|
 | `module … \| MeshCore …` | version of this module and of the MeshCore firmware it is built into |
-| `LoRa ON, det ON, guard ON` | what is switched on now |
+| `LoRa ON, BT sleep ON, det ON, guard ON` | what is switched on now |
+| `unit: …` | only on a board with a detector unit: its program version and whether it is `connected`, `asleep` (detection is off), `lost`, or being given its program |
 | `up …, bat …` | time since the start; battery voltage |
 | `last restart` | why the board last started: `power on` (also the reset button and a firmware upload), `supply voltage dropped (brownout)`, `firmware crash`, `watchdog (firmware hung)`, … |
 | `previous run` | how the run before that restart went: its length, the least free memory and stack, the number of alerts. Noted every quarter of an hour, hence "at least" |
@@ -392,7 +461,7 @@ node: module 0.6.1 | MeshCore v1.19.0 (3 Dec 2026)
 | `saves` | how often contacts and channels were saved since the start, which of the two copies is current, how long the last save took |
 | `heap`, `stack`, `psram` | free memory. Internal memory (`heap`) is the scarce one: it should stay above 40 k |
 
-## 7. After a restart
+## 8. After a restart
 
 The board tells on `NodeCmd` what it started with:
 
@@ -403,6 +472,10 @@ node: LoRa started after reboot
 ```
 
 - `det` and `guard` start by themselves only with their autostart on.
+- On a board with a detector unit the unit takes the work over a few seconds later:
+  `Detector unit connected (0.7.0): detection runs on the unit`, followed by `Detect started: …`
+  and `Guard started` from the unit. After a firmware update the unit is given its program
+  first, which takes half a minute.
 - With `lora autostart off` the message is
   `LoRa is OFF (lora autostart off): no mesh traffic. 'lora on' switches it on`.
 - After a restart that should not happen (voltage drop, crash, watchdog) one alert names the
@@ -415,7 +488,7 @@ What is kept across a restart and a loss of power: all settings of `det`, `guard
 the ignore list, the watched networks, the detection log, and the summary of the previous run.
 Counters start from zero.
 
-## 8. When something is not as expected
+## 9. When something is not as expected
 
 | What you see | What to do |
 |---|---|
@@ -428,13 +501,17 @@ Counters start from zero.
 | An alert without distance and direction | The board does not know where it is: set the position in the app or wait for GPS |
 | First `DRONE noID-…`, then the same drone with its identifier | The first Bluetooth message carried no identifier yet; the two become one object |
 | Several alerts at once after connecting the phone | They waited in the queue while the phone was away |
-| `evil twin` alerts about your own network | The network changed (repeater, new router, security setting): `guard learn <n>` |
+| `evil twin` alerts about your own network | The network changed (repeater, new router, security setting), or a detector unit was added and now hears its 5 GHz transmitters: `guard learn <n>` |
+| `Detector unit does not answer: …` | The unit is not found after the start: check its wires and its power. If it was removed for good: `unit forget` |
+| `Detector unit lost: …`, again and again | The unit restarts or hangs: `unit` shows why it last restarted. A weak supply shows as `brownout` |
+| `Detector unit is waking up: send the command again.` | Three commands came while the unit, switched off with detection off, was starting: send the last one again |
+| `Scan FAILED: the second radio did not answer; try again` | The part of the list heard by the Heltec's own radio did not arrive in time: `guard scan` again |
 | `LoRa is OFF: message NOT sent` | `lora on` |
 | `storage: a damaged file was ignored`, `(NOT saved: storage error)` | A stored file of the module could not be read or written; the defaults are in use. Set the setting again; if it repeats, flash the firmware again |
 | `heap min` in `status` below 40 k | Internal memory is running short: please report it in the project's issues, with the whole `status` |
 | `last restart: supply voltage dropped (brownout)` | The power supply gave way: another charger, cable or battery |
 
-## 9. All commands
+## 10. All commands
 
 Typed on the `NodeCmd` channel.
 
@@ -442,7 +519,7 @@ Typed on the `NodeCmd` channel.
 |---|---|
 | `help` | the list of commands |
 | `ping` | answers `pong` |
-| `status` | the report of chapter 6 |
+| `status` | the report of chapter 7 |
 | `testalert [seconds]` | a trial alert after that time (default 10 s) |
 | **Drone detection** | |
 | `det` | state and counters |
@@ -471,3 +548,9 @@ Typed on the `NodeCmd` channel.
 | `lora` | state |
 | `lora on`, `lora off` | LoRa radio on, off (off saves battery; no mesh traffic) |
 | `lora autostart on\|off` | LoRa on after a restart (default on) |
+| **Bluetooth** | |
+| `bt` | does the Bluetooth radio sleep between its events |
+| `bt sleep on\|off` | the sleep on, off (default on; off keeps the radio awake and uses more battery) |
+| **Detector unit** (only on a board that has one) | |
+| `unit` | where the unit is, what its self-test found, whether this board's radio listens for it |
+| `unit forget` | the unit was removed for good: do not miss it at the next start |

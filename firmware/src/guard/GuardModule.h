@@ -46,6 +46,7 @@ namespace guard {
 
 const uint32_t TAKE_INTERVAL_MILLIS = 200;        // how often the counts are fetched from the radio side
 const uint32_t GUARD_AUTOSTART_DELAY_MILLIS = 9000;   // after the rest of the firmware, and after the detector
+const uint32_t GUARD_RESUME_DELAY_MILLIS = 1000;      // from taking the work over from another board; after the detector
 
 // Frames are counted over the last 5 to 10 seconds. The radio hops through 13 channels
 // and hears any one of them only part of the time (channel 6 a third, the others about
@@ -102,6 +103,9 @@ const int TOOL_CAPACITY = 4;                      // tools nearby followed at th
 
 // A scan listens long enough for the radio to come by every channel several times.
 const uint32_t SCAN_MILLIS = 10000;
+// The part of the list that a radio on another board heard is waited for this long after
+// that (the board's main loop can stand still for 5 to 7 s); without it there is no list.
+const uint32_t SCAN_WAIT_MILLIS = 15000;
 
 const uint32_t ATTACK_OVER_MILLIS = 30000;        // silence after which an attack counts as over
 const uint32_t REMINDER_MILLIS = 300000;          // an attack that goes on is mentioned again this often
@@ -243,6 +247,12 @@ public:
 
   void begin();   // loads the settings; call once at boot
 
+  // The work moves to the detector unit and back, see cmdch::Module.
+  bool wantsToWork() const override { return _wanted; }
+  void pause() override;
+  void resume(bool work) override;
+  bool isPaused() const { return _paused; }
+
   // Makes this module count its alerts against a limit it shares with other modules.
   void shareAlertBudget(cmdch::AlertBudget& shared) { _budget = &shared; }
 
@@ -281,6 +291,7 @@ private:
   void absorbWatch(const WatchReport& report);
   void startScan(cmdch::Reply& reply, int learn_index);
   void finishScan(cmdch::CommandChannel& channel);
+  void giveScanUp(cmdch::CommandChannel& channel);
   void showWatched(cmdch::Reply& reply);
   void watchFromScan(const char* value, cmdch::Reply& reply);
   void unwatch(const char* value, cmdch::Reply& reply);
@@ -301,6 +312,7 @@ private:
   uint32_t _started_at;
   uint32_t _taken_at;
   bool _learning;         // just started: the networks around are taken in, not judged
+  uint32_t _learning_since;
 
   Incident _incidents[INCIDENT_CAPACITY];
   Incident _many;         // frames about networks that are not under attack themselves, taken together
@@ -325,6 +337,11 @@ private:
   uint32_t _alerts_sent;
   cmdch::AlertBudget _own_budget;   // used unless a shared one is set
   cmdch::AlertBudget* _budget;
+
+  bool _wanted;            // watching, or to start by itself: what the user last asked for
+  bool _paused;            // another board does the work
+  bool _resumed;           // the pending start is not the one after a reboot
+  uint32_t _start_delay;   // from the first loop() pass to the start that is pending
 };
 
 // Texts for the command channel.

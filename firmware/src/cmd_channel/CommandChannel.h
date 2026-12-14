@@ -85,6 +85,18 @@ public:
   // What 'status' says of this module, in a word or two: "det ON". False when it has
   // nothing to say.
   virtual bool describeState(char* text, size_t size) const { return false; }
+
+  // The three below are for modules whose work can move to another board (the detector
+  // unit) and back. Other modules leave them as they are.
+  //
+  // Is the module at work, or is it to start by itself? This state moves with the work.
+  virtual bool wantsToWork() const { return false; }
+  // Another board takes over: stop, store what is not stored yet, and until resume() use
+  // neither the radio nor the stored files.
+  virtual void pause() { }
+  // The work is here (again): read the stored files anew, the other board may have changed
+  // them, and go to work when 'work' says so, whatever the stored settings say.
+  virtual void resume(bool work) { (void)work; }
 };
 
 class CommandChannel {
@@ -111,6 +123,8 @@ public:
 
   bool hasPendingCommands() const { return _pending_count > 0 || _dropped; }
   size_t maxMessageLen() const { return _max_message_len; }
+  // (the detector unit learns the length its host takes only when the two connect)
+  void setMaxMessageLen(size_t max_message_len) { _max_message_len = max_message_len; }
 
   // For alerts of several lines: cmdch::Reply alert(channel.sink(), channel.maxMessageLen(), true);
   Sink& sink() { return _sink; }

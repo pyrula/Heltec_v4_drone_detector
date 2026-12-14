@@ -2,7 +2,20 @@
 
 #include "Esp32Scanner.h"
 
-#include <BLEDevice.h>
+#ifdef SCANNER_BLE_BLUEDROID
+  #include <BLEDevice.h>
+
+  #include "../cmd_channel/BluetoothSleepSetup.h"
+#endif
+#ifdef SCANNER_BLE_NIMBLE
+  #include <host/ble_hs.h>
+  #include <host/util/util.h>
+  #include <nimble/nimble_port.h>
+  #include <nimble/nimble_port_freertos.h>
+  #if __has_include(<esp32-hal-bt-mem.h>)
+    #include <esp32-hal-bt-mem.h>   // tells the Arduino core to keep the memory of the Bluetooth controller
+  #endif
+#endif
 #include <WiFi.h>
 #include <esp_event.h>
 #include <esp_heap_caps.h>
@@ -24,12 +37,45 @@
 static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 6, 3, 4, 6, 5, 7, 6, 8, 9, 6, 10, 11, 6, 12, 13 };
 #define HOP_SEQUENCE_LEN (sizeof(HOP_SEQUENCE) / sizeof(HOP_SEQUENCE[0]))
 
-// Bluetooth scan timing, in units of 0.625 ms: listen 20 ms out of every 100 ms.
+#ifdef SCANNER_WIFI_5GHZ
+// One radio for both bands has 37 channels to visit. Channel 6 keeps its share (every third
+// step); channel 149, where Remote ID is sent in the 5 GHz band, gets every sixth; the other
+// 35 channels of both bands share the rest, one band after the other in turns. A round of
+// all of them takes 70 steps, about 8.4 s.
+static const uint8_t OTHER_CHANNELS[] = { 1,  36,  2,   40,  3,   44,  4,   48,  5,   52,  7,   56,
+                                          8,  60,  9,   64,  10,  100, 11,  104, 12,  108, 13,  112,
+                                          116, 120, 124, 128, 132, 136, 140, 153, 157, 161, 165 };
+#define OTHER_CHANNEL_COUNT (sizeof(OTHER_CHANNELS) / sizeof(OTHER_CHANNELS[0]))
+#define REMOTE_ID_CHANNEL_24 6
+#define REMOTE_ID_CHANNEL_5  149
+#define HOP_ROUND_STEPS (2 * OTHER_CHANNEL_COUNT)   // every other step is one of the two above
+
+// While another radio listens in the 2.4 GHz band (the Heltec's, see unit_link/LinkRadio.h)
+// this one has the 24 channels of the 5 GHz band to itself. Channel 149 gets every third
+// step; the other 23 share the rest: a round of them takes 35 steps, about 4.1 s, half of
+// what it takes with both bands.
+static const uint8_t OTHER_CHANNELS_5GHZ[] = { 36,  40,  44,  48,  52,  56,  60,  64,  100, 104, 108, 112,
+                                               116, 120, 124, 128, 132, 136, 140, 153, 157, 161, 165 };
+#define OTHER_CHANNEL_5GHZ_COUNT (sizeof(OTHER_CHANNELS_5GHZ) / sizeof(OTHER_CHANNELS_5GHZ[0]))
+#define HOP_ROUND_STEPS_5GHZ (3 * OTHER_CHANNEL_5GHZ_COUNT)   // two of three steps are one of the 23
+#endif
+
+// Bluetooth scan timing, in units of 0.625 ms: listen 20 ms out of every 101.875 ms.
 // One radio serves WiFi and Bluetooth in turns. Bluetooth Remote ID repeats several
 // times a second on three channels and is caught quickly even with a small share;
 // WiFi needs the time, because it has 13 channels to visit.
-#define BLE_SCAN_INTERVAL 160
+//
+// Not 100 ms: while Bluetooth listens WiFi is deaf, and a WiFi transmitter with a period that
+// is a multiple of the scan's (500 ms, 1 s - what a timer in a drone gives) would hit those
+// 20 ms every time, or never. One in five such transmitters was not heard at all (measured:
+// 4 of 24 starts without an alert within 25 s, none of 12 with Bluetooth off). With 163 units
+// its frames walk through the scan's rhythm by several milliseconds each.
+#define BLE_SCAN_INTERVAL 163
 #define BLE_SCAN_WINDOW   32
+
+// NimBLE only: a Bluetooth scan that is wanted and has not been running for this long is
+// reported and asked for again.
+#define BLE_SILENT_MILLIS 5000
 
 // Receive buffers of the WiFi driver. The static ones (1.6 kB each, internal heap) take
 // frames straight from the radio; the count is the one Arduino uses.
@@ -64,10 +110,19 @@ static const uint8_t HOP_SEQUENCE[] = { 6, 1, 2, 6, 3, 4, 6, 5, 7, 6, 8, 9, 6, 1
 Esp32Scanner* Esp32Scanner::_instance = NULL;
 
 Esp32Scanner::Esp32Scanner()
-    : _wifi_running(false), _wifi_error(""), _hop_index(0), _hop_timer(NULL), _ble_wanted(false),
-      _wifi_frames(0), _wifi_beacons(0), _ble_adverts(0), _dropped_frames(0), _queue(NULL), _queue_capacity(0),
+    : _wifi_running(false), _wifi_error(""), _hop_index(0), _hops_refused(0), _hop_timer(NULL), _ble_wanted(false),
+      _wifi_frames(0), _wifi_beacons(0), _wifi_frames_5ghz(0), _ble_adverts(0), _dropped_frames(0), _queue(NULL),
+      _queue_capacity(0),
       _queue_enabled(false), _queue_head(0), _queue_count(0), _queue_peak(0), _guard(NULL), _guard_listening(false),
       _network_table(NULL), _network_capacity(0), _scan_table(NULL) {
+#ifdef SCANNER_WIFI_5GHZ
+  _only_5ghz = false;
+  _hop_index_5ghz = 0;
+#endif
+#ifdef SCANNER_BLE_NIMBLE
+  _ble_stack_started = false;
+  _ble_silent_since = 0;
+#endif
   portMUX_INITIALIZE(&_queue_lock);
   void* guard_memory = heap_caps_malloc(sizeof(GuardCounting), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (guard_memory == NULL) {
@@ -295,6 +350,8 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
   uint8_t channel = packet->rx_ctrl.channel;
   if (channel >= 1 && channel <= det::WIFI_CHANNEL_COUNT) {
     self->_wifi_per_channel[channel - 1]++;
+  } else if (channel > 14) {
+    self->_wifi_frames_5ghz++;
   }
 
   if (self->_guard_listening) {
@@ -303,6 +360,7 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
       portENTER_CRITICAL(&self->_queue_lock);
       self->_guard->disconnects.add(disconnect, (int8_t)packet->rx_ctrl.rssi, channel);
       portEXIT_CRITICAL(&self->_queue_lock);
+      self->_hold.suspect(millis());   // a flood, if it is one, shows itself when the radio stays here
       return;   // counted; such a frame carries nothing else of interest
     }
     guard::Beacon beacon;
@@ -400,6 +458,67 @@ void Esp32Scanner::closeWifiDriver() {
   esp_wifi_deinit();
 }
 
+// Every channel this radio can receive on is allowed. For a driver that was just opened.
+void Esp32Scanner::allowAllChannels() {
+#ifdef SCANNER_WIFI_5GHZ
+  esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);   // both bands: the channel alone says which
+#endif
+  wifi_country_t country;
+  memset(&country, 0, sizeof(country));
+  memcpy(country.cc, "01", 2);   // world-safe domain, only to make channels 12 and 13 receivable
+  country.schan = 1;
+  country.nchan = det::WIFI_CHANNEL_COUNT;
+  country.policy = WIFI_COUNTRY_POLICY_MANUAL;
+#ifdef SCANNER_WIFI_5GHZ
+  // ... and every 20 MHz channel from 36 to 165 (one bit each, channel 36 is bit 1). Left at
+  // zero the driver allows the few channels of its world-safe domain only and refuses to tune
+  // to the others: four hops out of ten, seen on 2026-12-10.
+  country.wifi_5g_channel_mask = 0x03FFFFFE;
+#endif
+  esp_wifi_set_country(&country);
+}
+
+// The self-test of a board at its start: does each radio come up? Nothing is listened to;
+// whether anything can be heard depends on the surroundings and is not a fault of the board.
+void Esp32Scanner::checkRadios(RadioCheck& found, uint32_t ble_wait_millis) {
+  uint32_t started = millis();
+  found.wifi_24 = false;
+  found.wifi_5 = false;
+  found.ble = false;
+
+  if (_wifi_running) {
+    found.wifi_24 = true;   // it listens: nothing to try
+    found.wifi_5 = true;
+  } else if (openWifiDriver()) {
+    allowAllChannels();
+    if (esp_wifi_set_promiscuous(true) == ESP_OK) {
+      found.wifi_24 = esp_wifi_set_channel(6, WIFI_SECOND_CHAN_NONE) == ESP_OK;
+#ifdef SCANNER_WIFI_5GHZ
+      found.wifi_5 = esp_wifi_set_channel(REMOTE_ID_CHANNEL_5, WIFI_SECOND_CHAN_NONE) == ESP_OK &&
+                     esp_wifi_set_channel(36, WIFI_SECOND_CHAN_NONE) == ESP_OK;
+#else
+      found.wifi_5 = true;   // this chip has no such band
+#endif
+      esp_wifi_set_promiscuous(false);
+    }
+    closeWifiDriver();
+  }
+
+#ifdef SCANNER_BLE_NIMBLE
+  if (bringBleStackUp()) {
+    uint32_t waiting_since = millis();
+    while (!ble_hs_synced() && millis() - waiting_since < ble_wait_millis) {
+      delay(5);
+    }
+    found.ble = ble_hs_synced() && ble_hs_util_ensure_addr(0) == 0;
+  }
+#else
+  (void)ble_wait_millis;
+  found.ble = true;   // not tried with this stack: it is the companion's own link to the phone
+#endif
+  found.millis = (uint16_t)(millis() - started);
+}
+
 bool Esp32Scanner::startWifi() {
   if (_wifi_running) {
     return true;
@@ -418,13 +537,7 @@ bool Esp32Scanner::startWifi() {
     return false;
   }
 
-  wifi_country_t country;
-  memset(&country, 0, sizeof(country));
-  memcpy(country.cc, "01", 2);   // world-safe domain, only to make channels 12 and 13 receivable
-  country.schan = 1;
-  country.nchan = det::WIFI_CHANNEL_COUNT;
-  country.policy = WIFI_COUNTRY_POLICY_MANUAL;
-  esp_wifi_set_country(&country);
+  allowAllChannels();
 
   wifi_promiscuous_filter_t filter;
   filter.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT;
@@ -454,13 +567,48 @@ bool Esp32Scanner::startWifi() {
     }
   }
 
-  _hop_index = esp_random() % HOP_SEQUENCE_LEN;   // no fixed starting point either
-  esp_wifi_set_channel(HOP_SEQUENCE[_hop_index], WIFI_SECOND_CHAN_NONE);
+#ifdef SCANNER_WIFI_5GHZ
+  _hop_index = (uint16_t)(esp_random() % HOP_ROUND_STEPS);   // no fixed starting point either
+#else
+  _hop_index = (uint16_t)(esp_random() % HOP_SEQUENCE_LEN);   // no fixed starting point either
+#endif
+  tune(nextChannel());
+  _hold.clear();
 
   _wifi_error = "";
   _wifi_running = true;
   armHopTimer();
   return true;
+}
+
+// The channel of the next step.
+uint8_t Esp32Scanner::nextChannel() {
+#ifdef SCANNER_WIFI_5GHZ
+  if (_only_5ghz) {
+    // 149, two of the others, 149, two of the others ...
+    _hop_index_5ghz = (uint16_t)((_hop_index_5ghz + 1) % HOP_ROUND_STEPS_5GHZ);
+    uint16_t in_three = _hop_index_5ghz % 3;
+    if (in_three == 0) {
+      return REMOTE_ID_CHANNEL_5;
+    }
+    return OTHER_CHANNELS_5GHZ[(_hop_index_5ghz / 3 * 2 + in_three - 1) % OTHER_CHANNEL_5GHZ_COUNT];
+  }
+  _hop_index = (uint16_t)((_hop_index + 1) % HOP_ROUND_STEPS);
+  if (_hop_index % 2 == 1) {
+    return OTHER_CHANNELS[_hop_index / 2];
+  }
+  // the even steps: 6, 149, 6, 6, 149, 6 ... - two out of three for channel 6
+  return (_hop_index / 2) % 3 == 1 ? REMOTE_ID_CHANNEL_5 : REMOTE_ID_CHANNEL_24;
+#else
+  _hop_index = (uint16_t)((_hop_index + 1) % HOP_SEQUENCE_LEN);
+  return HOP_SEQUENCE[_hop_index];
+#endif
+}
+
+void Esp32Scanner::tune(uint8_t channel) {
+  if (esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
+    _hops_refused = _hops_refused + 1;   // the radio stays where it was until the next step
+  }
 }
 
 // The next channel change, after a stay of random length on the current one.
@@ -475,8 +623,12 @@ void Esp32Scanner::onHopTimer(void* self_pointer) {
   if (!self->_wifi_running) {
     return;   // stopped in the meantime
   }
-  self->_hop_index = (uint8_t)((self->_hop_index + 1) % HOP_SEQUENCE_LEN);
-  esp_wifi_set_channel(HOP_SEQUENCE[self->_hop_index], WIFI_SECOND_CHAN_NONE);
+  uint32_t stay_millis = self->_hold.left(millis());
+  if (stay_millis > 0) {
+    esp_timer_start_once(self->_hop_timer, (uint64_t)stay_millis * 1000);   // a disconnect frame: stay
+    return;
+  }
+  self->tune(self->nextChannel());
   self->armHopTimer();
 }
 
@@ -492,7 +644,24 @@ void Esp32Scanner::stopWifi() {
 }
 
 void Esp32Scanner::loop(uint32_t now_millis) {
+#ifdef SCANNER_BLE_NIMBLE
+  // Receiving does not depend on this. It is a look from outside: a scan that is wanted but
+  // has not been running for a while is said so and asked for again.
+  if (!_ble_wanted || !_ble_stack_started || ble_gap_disc_active()) {
+    _ble_silent_since = 0;
+  } else if (_ble_silent_since == 0) {
+    _ble_silent_since = now_millis | 1;
+  } else if (now_millis - _ble_silent_since >= BLE_SILENT_MILLIS) {
+    _ble_silent_since = now_millis | 1;
+    if (ble_hs_synced()) {
+      beginBleScan();
+    } else {
+      setBleError("stack not ready", 0);
+    }
+  }
+#else
   (void)now_millis;   // nothing here needs the main loop: see the note in the header
+#endif
 }
 
 /* ---------------------------------- Bluetooth ---------------------------------- */
@@ -518,6 +687,8 @@ const char* Esp32Scanner::bleError() const {
   _ble_error_shown[sizeof(_ble_error_shown) - 1] = 0;
   return _ble_error_shown;
 }
+
+#ifdef SCANNER_BLE_BLUEDROID
 
 void Esp32Scanner::onGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
   Esp32Scanner* self = _instance;
@@ -573,6 +744,7 @@ bool Esp32Scanner::startBle() {
     return false;
   }
   if (!BLEDevice::getInitialized()) {
+    bluetoothStackStarts();
     BLEDevice::init("");   // builds without the Bluetooth app link: bring the stack up for listening
   }
   BLEDevice::setCustomGapHandler(&Esp32Scanner::onGapEvent);
@@ -588,9 +760,11 @@ bool Esp32Scanner::startBle() {
 
   setBleError("", 0);
   _ble_wanted = true;
+  bluetoothScanning(true);   // the radio stays awake for the listening, as it always did
   esp_err_t result = esp_ble_gap_set_scan_params(&params);   // scanning starts in onGapEvent()
   if (result != ESP_OK) {
     _ble_wanted = false;
+    bluetoothScanning(false);
     setBleError("scan setup refused", result);
     return false;
   }
@@ -603,7 +777,160 @@ void Esp32Scanner::stopBle() {
   }
   _ble_wanted = false;
   esp_ble_gap_stop_scanning();
+  bluetoothScanning(false);
 }
+
+#elif defined(SCANNER_BLE_NIMBLE)
+
+// The scan is asked of the stack itself (ble_gap_disc) and every report is looked at right
+// in the stack's task. Arduino's BLEScan is not used: it keeps every advertiser it hears and
+// adds each repeat to a stored copy, which uses up the heap within minutes.
+//
+// The stack is brought up at the first start and then stays up; it tells in a task of its
+// own when it is ready, and the scan begins there. Nothing here waits for it.
+
+void Esp32Scanner::bleHostTask(void* unused) {
+  (void)unused;
+  nimble_port_run();   // returns only when the stack is stopped, which this program never does
+  nimble_port_freertos_deinit();
+}
+
+// Called from the stack's task: the stack is ready (again).
+void Esp32Scanner::onBleReady() {
+  Esp32Scanner* self = _instance;
+  if (self != NULL && self->_ble_wanted) {
+    self->beginBleScan();
+  }
+}
+
+// Called from the stack's task: the controller was restarted. onBleReady() follows when it is back.
+void Esp32Scanner::onBleRestart(int reason) {
+  Esp32Scanner* self = _instance;
+  if (self != NULL) {
+    self->setBleError("stack restarted", reason);
+  }
+}
+
+// Called from the stack's task and from the main loop; the stack takes its own lock.
+void Esp32Scanner::beginBleScan() {
+  uint8_t own_address_type = BLE_OWN_ADDR_PUBLIC;   // asked for by the call, never sent: the scan is passive
+  int result = ble_hs_util_ensure_addr(0);
+  if (result == 0) {
+    result = ble_hs_id_infer_auto(0, &own_address_type);
+  }
+  if (result != 0) {
+    setBleError("no address", result);
+    return;
+  }
+
+  struct ble_gap_disc_params params;
+  memset(&params, 0, sizeof(params));
+  params.itvl = BLE_SCAN_INTERVAL;
+  params.window = BLE_SCAN_WINDOW;
+  params.passive = 1;             // passive: no scan requests are sent
+  params.filter_duplicates = 0;   // Remote ID repeats from one address
+
+  result = ble_gap_disc(own_address_type, BLE_HS_FOREVER, &params, &Esp32Scanner::onBleEvent, NULL);
+  if (result == 0 || result == BLE_HS_EALREADY) {
+    setBleError("", 0);
+  } else {
+    setBleError("scan start failed", result);
+  }
+}
+
+int Esp32Scanner::onBleEvent(struct ble_gap_event* event, void* unused) {
+  (void)unused;
+  Esp32Scanner* self = _instance;
+  if (self == NULL) {
+    return 0;
+  }
+
+  switch (event->type) {
+    case BLE_GAP_EVENT_DISC: {
+      self->_ble_adverts++;
+      const struct ble_gap_disc_desc& heard = event->disc;
+      if (rid::isBleRemoteId(heard.data, heard.length_data)) {
+        uint8_t address[6];
+        for (int i = 0; i < 6; i++) {
+          address[i] = heard.addr.val[5 - i];   // this stack keeps addresses last byte first
+        }
+        self->enqueue(det::TRANSPORT_BLE, heard.rssi, 0, address, heard.data, heard.length_data);
+      }
+      break;
+    }
+
+    case BLE_GAP_EVENT_DISC_COMPLETE:
+      if (self->_ble_wanted) {
+        self->beginBleScan();   // the scan ended by itself: keep listening
+      }
+      break;
+
+    default:
+      break;
+  }
+  return 0;
+}
+
+bool Esp32Scanner::startBle() {
+  if (_ble_wanted) {
+    return true;
+  }
+  if (!allocateQueue()) {
+    setBleError("out of memory", 0);
+    return false;
+  }
+  setBleError("", 0);
+
+  _ble_wanted = true;   // before the stack's task runs: it starts the scan when the stack is ready
+  if (!bringBleStackUp()) {
+    _ble_wanted = false;
+    return false;
+  }
+  if (ble_hs_synced()) {
+    beginBleScan();   // otherwise onBleReady() does it
+  }
+  return true;
+}
+
+// The controller and the stack's host, started once. False: they did not start (the error
+// text says so).
+bool Esp32Scanner::bringBleStackUp() {
+  if (_ble_stack_started) {
+    return true;
+  }
+  esp_err_t result = nimble_port_init();
+  if (result != ESP_OK) {
+    setBleError("stack start failed", result);
+    return false;
+  }
+  ble_hs_cfg.sync_cb = &Esp32Scanner::onBleReady;
+  ble_hs_cfg.reset_cb = &Esp32Scanner::onBleRestart;
+  _ble_stack_started = true;
+  nimble_port_freertos_init(&Esp32Scanner::bleHostTask);
+  return true;
+}
+
+void Esp32Scanner::stopBle() {
+  if (!_ble_wanted) {
+    return;
+  }
+  _ble_wanted = false;
+  if (ble_gap_disc_active()) {
+    ble_gap_disc_cancel();
+  }
+}
+
+#else   // a build without a Bluetooth stack
+
+bool Esp32Scanner::startBle() {
+  setBleError("no Bluetooth in this build", 0);
+  return false;
+}
+
+void Esp32Scanner::stopBle() {
+}
+
+#endif
 
 /* ----------------------------------- counters ----------------------------------- */
 
@@ -612,8 +939,13 @@ void Esp32Scanner::readCounters(det::ScanCounters& dest) const {
   dest.wifi_beacons = _wifi_beacons;
   dest.ble_adverts = _ble_adverts;
   dest.dropped_frames = _dropped_frames;
+#ifdef SCANNER_WIFI_5GHZ
+  dest.wifi_5ghz = true;
+#endif
+  dest.wifi_frames_5ghz = _wifi_frames_5ghz;
   dest.queue_capacity = _queue_capacity;
   dest.queue_peak = _queue_peak;
+  dest.channel_holds = _hold.holds();
   for (int i = 0; i < det::WIFI_CHANNEL_COUNT; i++) {
     dest.wifi_per_channel[i] = _wifi_per_channel[i];
   }
