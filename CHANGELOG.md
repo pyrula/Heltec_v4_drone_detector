@@ -5,7 +5,7 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-14
 
 ### Added
 
