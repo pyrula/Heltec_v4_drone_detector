@@ -76,6 +76,9 @@ All notable changes to this project are listed here. The format follows
   Build flag `WITH_BT_SLEEP`.
 - Current drawn by the Heltec and the unit together, detection on, GNSS off: 205 mA (the Heltec
   124.5 mA of it). Without the Heltec's radio as a second receiver it was 140 mA.
+- The drawing of the device's wires, as a KiCad project and a PDF, in `hardware\`: the Heltec, the
+  detector unit and the six wires between them as built and tested; battery power, the clock and
+  the external 2.4 GHz antenna as designed, not built yet.
 - Test transmitter for the 5 GHz band: `tools\rid_transmitter` also builds for an ESP32-C5 board
   (WiFi channels 36…165, NAN frames on channel 149; no Bluetooth part).
 

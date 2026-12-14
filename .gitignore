@@ -18,8 +18,12 @@ __pycache__/
 /tools/*.json
 /tools/.*.json
 
-# A KiCad project that only serves as the local workspace
+# The KiCad project in the main folder is the local workspace; what is published is its copy in hardware/
 /heltec_detector.kicad_*
+/detector_modules.kicad_sym
+/sym-lib-table
+/vector-drafts/
+*.kicad_prl
 *.lck
 *-backups/
 fp-info-cache

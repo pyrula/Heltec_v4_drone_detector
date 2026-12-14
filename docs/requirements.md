@@ -679,6 +679,8 @@ changes.
 | R6 | GPIO15 | GPIO28 (BOOT) | calling the bootloader |
 | – | GND | GND | |
 
+The drawing of the whole device, and what of it is built: [../hardware/README.md](../hardware/README.md).
+
 The unit's program is in `firmware/unit_c5`; `scripts\unit_build.cmd` builds it and packs it for the
 Heltec's firmware, which takes it in when it is there. The ESP32-C5 needs a newer PlatformIO than
 MeshCore is built with: the script keeps one of its own in the project's `build` folder (several

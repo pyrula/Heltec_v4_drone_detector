@@ -71,6 +71,7 @@ On Linux and macOS: the manual steps from the integration guide and `bash script
 | `firmware\test\` | unit tests, run on a PC without MeshCore and without hardware |
 | `firmware\meshcore\` | the joint with MeshCore: pinned version, patch, PlatformIO environments file |
 | `scripts\` | setup, building, flashing, tests |
+| `hardware\` | the drawing of the wires between the modules (KiCad project and PDF), and what of it is built |
 | `tools\` | test tools: talking to the module over USB, a test transmitter on a second Heltec or an ESP32-C5, code analysis |
 | `docs\` | the user manual (English and Polish), requirements and the state of the project, the guide to integrating with MeshCore |
 | `meshcore\`, `third_party\`, `build\` | fetched or created by the scripts, outside the repository |
@@ -131,6 +132,8 @@ wire:
 | R5 | GPIO44 | GPIO11 | writing the unit's program |
 | R6 | GPIO15 | GPIO28 (BOOT) | calling the unit's bootloader |
 | – | GND | GND | |
+
+The drawing, with the pins of the headers and where the resistors sit: [hardware](hardware/README.md).
 
 To build firmware that carries the unit's program, build the program first:
 

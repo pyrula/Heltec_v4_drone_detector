@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "detector_modules")(type "KiCad")(uri "${KIPRJMOD}/detector_modules.kicad_sym")(options "")(descr "Modules of the detector, drawn for this project"))
+)
