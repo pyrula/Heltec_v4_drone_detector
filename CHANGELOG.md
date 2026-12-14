@@ -5,6 +5,20 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [0.7.2] - 2026-12-14
+
+No change in the firmware.
+
+### Added
+
+- Tools `tools\hackrf`: Bluetooth Remote ID of the made-up test drone for a HackRF, built
+  independently of the test transmitter. `ble_adv.py` writes the advertisements as radio samples
+  (GFSK, 8-bit I/Q) and, cut short by a byte, as a list for the BLE TX app of the PortaPack
+  Mayhem firmware; `identify.py` reads what a HackRF says about itself. Tried on 2026-12-07 with
+  a Heltec without a detector unit: the full frames, sent with Universal Radio Hacker, were
+  received and the drone's identifier read correctly; the frames cut short were counted as
+  rejected (145) and raised no alert.
+
 ## [0.7.1] - 2026-12-14
 
 No change in the firmware.
