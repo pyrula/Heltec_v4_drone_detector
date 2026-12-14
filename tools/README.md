@@ -82,6 +82,39 @@ A copied address needs a real network next to the transmitter: `hotspot.ps1 star
 watch it, then `set ssid TEST-HOTSPOT`, `set net off`, `set twinsec wpa2`,
 `set twinaddr <address of the hotspot>`, `set twin on`, `start 30`.
 
+## Power and reception trial for an ESP32-C5 board
+
+`c5_power_trial\` – a separate small program for a bare ESP32-C5 board (not the detector unit, no
+link to a Heltec). It listens the way the unit does and is switched between modes by commands
+typed on its serial port, so that the current of each mode can be read from a USB meter. It only
+listens: it sends no frames and its searches are passive. After a reset nothing is switched on,
+which is the base line of the board.
+
+| Command | What it does |
+|---|---|
+| `wifi off\|24\|5\|both` | WiFi listening for management frames, hopping over the band or bands |
+| `ble off\|<ms>` | passive Bluetooth scan, listening `<ms>` out of every 100 ms (1…100) |
+| `cpu 80\|160\|240` | processor clock |
+| `park <channel> [s]` | stays on one channel (30 s unless told otherwise, at most 600 s) and counts every access point's beacons against the number it must have sent in that time: how well each one is heard, with its signal level |
+| `scan` | the chip's own passive search for networks in both bands, with signal levels |
+| `stat` | one line with the counters now |
+| `quiet on\|off` | the line every 10 s off or on |
+
+`park` is the tool for comparing antennas, boards and places: the share of beacons received does
+not depend on how many networks happen to be around.
+
+It needs the newer PlatformIO that `scripts\unit_build.cmd` sets up in the project's
+`build\c5_tools` folder. The console (115200 b/s) is on the board's "UART" socket:
+
+```
+set PLATFORMIO_CORE_DIR=<project>\build\c5_tools\home
+build\c5_tools\venv\Scripts\pio.exe run -d tools\c5_power_trial -t upload --upload-port COMx
+build\c5_tools\venv\Scripts\pio.exe device monitor -p COMx -b 115200
+```
+
+A board that serves as a detector unit gets the unit's program back from the Heltec at the
+Heltec's next start.
+
 ## Bluetooth from a computer
 
 `ble_scan.py` (whether the module is visible over Bluetooth), `ble_rid_transmitter.py` (Remote ID
