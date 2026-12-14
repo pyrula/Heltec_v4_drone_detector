@@ -2,6 +2,9 @@
 # The serial tools need only pyserial, which PlatformIO's Python already has.
 bleak>=3.1
 
+# For the USB meter: fnb58_log.py (hidapi), fnb58_stats.py (numpy).
+hidapi>=0.14
+
 # For the HackRF tools: hackrf\ble_adv.py (numpy), hackrf\identify.py (pyusb, libusb-package).
 numpy>=2.0
 pyusb>=1.3

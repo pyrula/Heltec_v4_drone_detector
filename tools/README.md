@@ -24,6 +24,7 @@ Python has it:
 | `cmd_channel_usb_test.py`, `detector_usb_test.py` | hardware tests of the command channel and of the scanning engine |
 | `lora_switch_usb_test.py` | hardware test of `lora off` and `lora on`: prompt answers while off, a message from the app refused with a notice, nothing transmitted. It sends its test message only after the module confirmed that LoRa is off |
 | `alert_latency.py`, `detect_latency.py`, `latency_watch.py`, `response_times.py`, `time_commands.py` | timing measurements: from transmission to alert, answer time, pauses of the main loop |
+| `detect_trials.py` | a series of trials with the test transmitter: the time from its `start` to the alert, with the median and the longest. The detection times given in the changelog and the requirements since 0.7.0 were measured with it |
 | `serial_probe.py`, `enter_bootloader.py` | diagnostics of the USB port and entering the flashing mode |
 
 Rules from practice: do not send commands with two tools at once; when the module does not answer,
@@ -112,8 +113,49 @@ build\c5_tools\venv\Scripts\pio.exe run -d tools\c5_power_trial -t upload --uplo
 build\c5_tools\venv\Scripts\pio.exe device monitor -p COMx -b 115200
 ```
 
+Two scripts drive it from the computer (PlatformIO's Python, as above):
+
+| File | What for |
+|---|---|
+| `c5_power_trial\c5_power_run.py` | goes through a fixed list of states (nothing on, WiFi 5 GHz, with Bluetooth, both bands, processor clocks), each for the given time, and writes the clock times of every state into a log: the meter's log is cut by them |
+| `c5_power_trial\c5_reception.py` | the chip's search, then `park` on every channel that has an access point: how well each one is heard |
+
 A board that serves as a detector unit gets the unit's program back from the Heltec at the
 Heltec's next start.
+
+## Current drawn: the USB meter
+
+The currents in `docs\requirements.md` (chapter 4) were measured with a **FNIRSI FNB58**, a USB
+meter that sits in the cable: power source (a USB port of the computer or a charger) → meter →
+board. Its second socket, marked PC, goes to the computer, where the meter reports voltage and
+current about 100 times a second. With a detector unit both boards were fed from the meter's
+outputs for the sum, and one of them from another source for each board's share.
+
+| File | What for |
+|---|---|
+| `fnb58_log.py` | writes what the meter reports into a CSV file (`time,volts,amps`; unix time), for hours if need be. Stop it by creating a file named like the log with `.stop` added, not by killing it: a meter whose packets nobody takes freezes until it is restarted, so the script reads it empty before letting go |
+| `fnb58_stats.py` | mean, median, percentiles and the range of one-second means of a stretch of such a log |
+
+```
+tools\.venv\Scripts\python tools\fnb58_log.py tools\logs\run.csv 3        (3 hours at most)
+tools\.venv\Scripts\python tools\fnb58_stats.py tools\logs\run.csv -300 0  (the last 5 minutes)
+```
+
+They need the `hidapi` and `numpy` modules (`requirements.txt`). Without this meter: any USB
+meter that shows an average will do for the mean values, read over a few minutes in each state;
+and `fnb58_stats.py` takes a log from any other instrument written with the same three columns.
+
+## The detector unit on the bench
+
+The unit's program has a console on the chip's own USB port (the board's "USB" socket, 115200
+b/s). It prints what the unit does and takes two words meant for trials: `hang` stops the
+program for good, as a fault would, and `fault <bits>` restarts the unit and has its self-test
+report made-up faults once.
+
+| File | What for |
+|---|---|
+| `unit_console.py` | writes the console into a file with the computer's clock, across restarts of the unit; can type a word into it after a given time |
+| `fault_trial.py` | sends `fault <bits>` to the unit and prints what the detector (firmware in the `usb` variant) says about it: the alert and the `unit` report |
 
 ## Test signals for a HackRF
 

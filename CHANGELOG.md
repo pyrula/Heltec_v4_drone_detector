@@ -5,6 +5,20 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [0.7.3] - 2026-12-14
+
+No change in the firmware.
+
+### Added
+
+- The scripts the published measurements were made with, in `tools\`, described in
+  `tools\README.md`: `detect_trials.py` (time from the test transmitter's start to the alert
+  over a series of trials), `fnb58_log.py` and `fnb58_stats.py` (the current, logged from a
+  FNIRSI FNB58 USB meter, and its statistics), `unit_console.py` and `fault_trial.py` (the
+  detector unit's console and its made-up self-test faults), `c5_power_trial\c5_power_run.py`
+  and `c5_reception.py` (the drivers of the power and reception trial). `tools\README.md` also
+  tells how the meter was connected and what to do without one.
+
 ## [0.7.2] - 2026-12-14
 
 No change in the firmware.
