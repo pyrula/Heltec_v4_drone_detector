@@ -5,6 +5,34 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [0.8.0] - 2026-12-15
+
+### Added
+
+- **The network's name in alerts about disconnect frames** (G-30). Such frames carry only the
+  network's address; the radio side now keeps a table of the names and channels the networks
+  announce in their beacons (128 places, external RAM), and the alert reads
+  `WIFI ATTACK: deauth flood on "Home WiFi" AA:BB:CC:DD:EE:FF ch 6, …`. The channel is the one
+  the network announces, no longer the neighbouring one on which its frames happened to be heard
+  loudest. A hidden or unheard network is given by its address as before; a long name is
+  shortened to 24 characters so that the alert stays one message. With a detector unit the
+  Heltec, whose radio hears the 2.4 GHz band, tells the unit the names in a new message of the
+  link ahead of its report. Tried with the test transmitter: `"TEST-GUARD-NET" … ch 6`.
+
+### Changed
+
+- **Disconnect frames in bursts are one attack** (G-46). A burst within 10 minutes of the one
+  before belongs to the same attack: no new alert, reminders every 5 minutes as before, and one
+  summary after 10 minutes of quiet with the number of bursts (`lasted 1h 15m in 92 bursts`).
+  The first burst is reported at once, as before. Seen in one night: a neighbour's router sent a
+  device off every 50 s for 76 minutes and gave 184 alerts; the same case gives about 17 now.
+  On the bench, 4 bursts 46 s apart: one alert and one summary. Other kinds of attack unchanged.
+- **MeshCore's queue of unread messages moved to external RAM, and holds 512 messages instead of
+  256.** It took 45 kB of the internal RAM, the scarce one; the patch of MeshCore now allocates
+  it in PSRAM (90 kB of 2 MB). Free internal memory in the Bluetooth version with a detector unit:
+  88 kB, 82 kB at the lowest with the phone connecting and synchronising, where version 0.7.0 fell
+  to 39 kB in one night. The queue keeps MeshCore's rules. `hooks.patch` grows from 49 to 78 lines.
+
 ## [0.7.3] - 2026-12-14
 
 No change in the firmware.

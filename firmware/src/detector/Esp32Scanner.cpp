@@ -327,6 +327,16 @@ bool Esp32Scanner::takeDisconnects(guard::DisconnectReport& dest) {
   return true;
 }
 
+bool Esp32Scanner::findNetworkName(const uint8_t* address, guard::NetworkName& dest) {
+  if (_guard == NULL) {
+    return false;
+  }
+  portENTER_CRITICAL(&_queue_lock);
+  bool found = _guard->names.find(address, dest);
+  portEXIT_CRITICAL(&_queue_lock);
+  return found;
+}
+
 /* ------------------------------------ WiFi ------------------------------------ */
 
 void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
@@ -381,6 +391,7 @@ void Esp32Scanner::onWifiFrame(void* buffer, wifi_promiscuous_pkt_type_t type) {
                                  (uint32_t)packet->rx_ctrl.timestamp);
       self->_guard->tools.add(announcement, (int8_t)packet->rx_ctrl.rssi, channel, now);
       self->_guard->watch.add(sighting, (int8_t)packet->rx_ctrl.rssi, channel, now);
+      self->_guard->names.note(beacon, channel);
       portEXIT_CRITICAL(&self->_queue_lock);
       // no return: such a frame can also carry Remote ID or be a drone's own network
     }

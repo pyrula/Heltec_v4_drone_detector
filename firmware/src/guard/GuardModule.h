@@ -109,6 +109,15 @@ const uint32_t SCAN_WAIT_MILLIS = 15000;
 
 const uint32_t ATTACK_OVER_MILLIS = 30000;        // silence after which an attack counts as over
 const uint32_t REMINDER_MILLIS = 300000;          // an attack that goes on is mentioned again this often
+// Disconnect frames about one network that come in bursts with pauses between them: a router
+// that throws a device off again and again, as it pushes it to another band, and the device
+// that comes back each time (measured on 2026-12-14: a burst every 50 s for 76 minutes), or an
+// attacker who pauses. A burst within this long after the one before is the same attack: no
+// new alert, and the summary goes out once it has been quiet this long. The first burst is
+// reported at once as before, and so are the reminders while it goes on.
+const uint32_t ATTACK_MERGE_MILLIS = 600000;
+// A network whose name or channel is not known yet is asked about again after this long.
+const uint32_t NAME_ASK_MILLIS = 2000;
 const int INCIDENT_CAPACITY = 8;                  // networks followed at the same time
 
 // A count over the last 5 to 10 seconds, kept in two halves.
@@ -136,6 +145,7 @@ struct AttackLife {
   uint32_t first_frame_at;   // millis
   uint32_t last_frame_at;
   uint32_t last_alert_at;
+  uint16_t bursts;           // times it came back after a pause (ATTACK_MERGE_MILLIS); 0 = it went on without one
 };
 
 enum AttackKind : uint8_t {
@@ -164,6 +174,11 @@ struct Incident : AttackLife {
   bool reasons_differ;
   uint16_t sequence;         // the running number of the first frame
   bool sequences_differ;     // not all frames carried that number
+  // what the network announces about itself, when it was heard (ScanBackend::findNetworkName)
+  char name[NETWORK_NAME_SIZE];   // "" = hidden or not known (yet)
+  uint8_t network_channel;        // its own channel; 0 = not known: 'channel' is said instead
+  bool name_asked;                // asked for at least once
+  uint32_t name_asked_at;
 };
 
 // Networks that were not there before, appearing in numbers.
@@ -281,6 +296,7 @@ private:
   void showList(cmdch::Reply& reply);
 
   void absorb(const DisconnectReport& report);
+  void askNetworkName(Incident& incident);
   void count(Incident& incident, const DisconnectBucket& heard);
   Incident* findIncident(const uint8_t* network);
   Incident* incidentFor(const uint8_t* network);

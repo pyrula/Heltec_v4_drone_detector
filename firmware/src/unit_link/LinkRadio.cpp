@@ -423,6 +423,36 @@ void clearReport(guard::WatchReport& report) {
   }
 }
 
+/* ------------------------------- names of networks ------------------------------- */
+
+size_t encodeNetworkNames(const guard::NetworkName* names, int count, uint8_t* dest, size_t dest_size) {
+  if (count < 0 || count > NAMES_PER_MESSAGE) {
+    return 0;
+  }
+  Writer out(dest, dest_size);
+  out.u8((uint8_t)count);
+  for (int i = 0; i < count; i++) {
+    out.bytes(names[i].address, 6);
+    out.u8(names[i].channel);
+    out.name(names[i].name);
+  }
+  return out.length();
+}
+
+int decodeNetworkNames(const uint8_t* src, size_t len, guard::NetworkName* dest, int max_count) {
+  Reader in(src, len);
+  int count = in.u8();
+  if (count > max_count || count > NAMES_PER_MESSAGE) {
+    return -1;
+  }
+  for (int i = 0; i < count; i++) {
+    in.bytes(dest[i].address, 6);
+    dest[i].channel = in.u8();
+    in.name(dest[i].name);
+  }
+  return in.intact() && in.atEnd() ? count : -1;
+}
+
 size_t encodeRadioReports(uint8_t kinds, const RadioReports& reports, uint8_t* dest, size_t dest_size) {
   Writer out(dest, dest_size);
   if ((kinds & REPORT_DISCONNECTS) != 0) {
@@ -812,10 +842,11 @@ RadioServer::RadioServer(det::ScanBackend& with_frames, det::ScanBackend& withou
     : _with_frames(with_frames), _without_frames(without_frames), _line(NULL), _user(USER_NONE), _guard_on(false),
       _serial(0), _generation(0), _state_due(false), _baseline_taken(false), _counters_sent(false), _counters_at(0),
       _take_kinds(0), _empty_kinds(0), _fetched_kinds(0), _fetched_present(0), _scan_number(0),
-      _scan_running(false), _scan_next(-1), _frame_held(false) {
+      _scan_running(false), _scan_next(-1), _frame_held(false), _told_next(0) {
   _error[0] = 0;
   memset(&_watch, 0, sizeof(_watch));
   memset(&_scan, 0, sizeof(_scan));
+  memset(_told, 0, sizeof(_told));
 }
 
 void RadioServer::release() {
@@ -843,6 +874,8 @@ void RadioServer::release() {
   _scan_running = false;
   _scan_next = -1;
   _frame_held = false;
+  memset(_told, 0, sizeof(_told));   // a unit that restarted knows no names: tell them anew
+  _told_next = 0;
 }
 
 uint8_t RadioServer::stateFlags() const {
@@ -1007,6 +1040,9 @@ bool RadioServer::sendReports(uint32_t now_millis) {
     _take_kinds = 0;
     _empty_kinds = 0;
   }
+  if ((_fetched_present & REPORT_DISCONNECTS) != 0 && !sendNames(now_millis)) {
+    return false;   // tried again on the next pass; the names go ahead of the report
+  }
   const size_t header = 3;
   while (_fetched_kinds != 0) {
     uint8_t answered = _fetched_kinds;
@@ -1030,6 +1066,51 @@ bool RadioServer::sendReports(uint32_t now_millis) {
     }
     _fetched_kinds &= (uint8_t)~answered;
     _fetched_present &= (uint8_t)~answered;
+  }
+  return true;
+}
+
+// The names and channels of the networks the report of disconnect frames speaks of, as far
+// as this radio heard them announce themselves, for the alerts the unit's guard writes.
+// Each network once in a while: the unit keeps what it was told.
+bool RadioServer::sendNames(uint32_t now_millis) {
+  const guard::DisconnectReport& report = _reports.disconnects;
+  guard::NetworkName names[NAMES_PER_MESSAGE];
+  int count = 0;
+  int marked[NAMES_PER_MESSAGE];
+  for (int b = 0; b <= report.count; b++) {
+    bool last = b == report.count;
+    if (!last) {
+      const uint8_t* network = report.buckets[b].network;
+      bool told = false;
+      for (int t = 0; t < NAMES_TOLD; t++) {
+        if (_told[t].used && memcmp(_told[t].address, network, 6) == 0 &&
+            now_millis - _told[t].at < NAME_RESEND_MILLIS) {
+          told = true;
+          break;
+        }
+      }
+      guard::NetworkName known;
+      if (!told && _without_frames.findNetworkName(network, known) &&
+          (known.name[0] != 0 || known.channel != 0)) {
+        marked[count] = b;
+        names[count++] = known;
+      }
+    }
+    if (count == NAMES_PER_MESSAGE || (last && count > 0)) {
+      size_t len = encodeNetworkNames(names, count, _buffer, sizeof(_buffer));
+      if (len == 0 || !_line->send(MSG_RADIO_NAMES, _buffer, len)) {
+        return false;
+      }
+      for (int i = 0; i < count; i++) {   // told: remembered in the place told longest ago
+        Told& place = _told[_told_next];
+        _told_next = (_told_next + 1) % NAMES_TOLD;
+        memcpy(place.address, report.buckets[marked[i]].network, 6);
+        place.used = true;
+        place.at = now_millis;
+      }
+      count = 0;
+    }
   }
   return true;
 }
@@ -1324,6 +1405,14 @@ bool RemoteRadio::handle(const Frame& frame) {
         }
       }
       return true;
+    case MSG_RADIO_NAMES: {
+      guard::NetworkName names[NAMES_PER_MESSAGE];
+      int count = decodeNetworkNames(frame.payload, frame.len, names, NAMES_PER_MESSAGE);
+      for (int i = 0; i < count; i++) {   // (-1, damaged: none taken)
+        _names.put(names[i]);
+      }
+      return true;
+    }
     default:
       return false;
   }

@@ -45,6 +45,8 @@ const uint8_t MSG_RADIO_CROWD = RELIABLE_FLAG | 0x57;    // unit -> host: a new 
 const uint8_t MSG_RADIO_SCAN = RELIABLE_FLAG | 0x58;     // unit -> host: start (1) or finish (0) a scan, its number
 const uint8_t MSG_RADIO_SCAN_PART = RELIABLE_FLAG | 0x59;   // host -> unit: number of the scan, last part (1), networks in
                                                             // this part, then these
+const uint8_t MSG_RADIO_NAMES = RELIABLE_FLAG | 0x5A;   // host -> unit, ahead of a report of disconnect frames: the name
+                                                        // and channel of networks it speaks of (count, then each)
 
 const uint8_t RADIO_WIFI = 0x01;      // listen to WiFi
 const uint8_t RADIO_FRAMES = 0x02;    // ... and hand over the frames for the detector
@@ -96,6 +98,15 @@ void clearReport(guard::WatchReport& report);
 // do the other three together.
 size_t encodeRadioReports(uint8_t kinds, const RadioReports& reports, uint8_t* dest, size_t dest_size);
 bool decodeRadioReports(const uint8_t* src, size_t len, uint8_t kinds, RadioReports& dest);
+
+// The names and channels of networks, for MSG_RADIO_NAMES: each one as its address, its channel
+// and its name. Returns the length, 0 when they do not fit; the decoder returns how many it
+// read, -1 when the message is damaged.
+const int NAMES_PER_MESSAGE = 12;
+size_t encodeNetworkNames(const guard::NetworkName* names, int count, uint8_t* dest, size_t dest_size);
+int decodeNetworkNames(const uint8_t* src, size_t len, guard::NetworkName* dest, int max_count);
+// A network the unit was told the name of is told again after this long, at the earliest.
+const uint32_t NAME_RESEND_MILLIS = 300000;
 
 const size_t SCAN_NETWORK_MAX = 1 + (guard::NETWORK_NAME_SIZE - 1) + 5 + guard::WATCH_TRANSMITTERS * 6;
 size_t encodeScanNetwork(const guard::ScanNetwork& network, uint8_t* dest, size_t dest_size);   // 0: does not fit
@@ -182,6 +193,7 @@ private:
   uint8_t stateFlags() const;
   bool sendState();
   bool sendReports(uint32_t now_millis);
+  bool sendNames(uint32_t now_millis);
   bool sendScanParts();
   void sendFrames();
   void sendCounters(uint32_t now_millis);
@@ -215,6 +227,16 @@ private:
   bool _frame_held;         // a frame taken from the radio that the line did not take yet
   det::Frame _frame;
   uint8_t _buffer[MAX_PAYLOAD];
+
+  // the networks whose names the unit was told lately
+  static const int NAMES_TOLD = 16;
+  struct Told {
+    uint8_t address[6];
+    bool used;
+    uint32_t at;
+  };
+  Told _told[NAMES_TOLD];
+  int _told_next;
 };
 
 /* ------------------------------------ the unit's end ------------------------------------ */
@@ -262,6 +284,11 @@ public:
   bool closeScan();
   // The list of the scan, or NULL when there is none; the scan is over either way.
   const guard::ScanList* finishScan();
+
+  // What the Heltec told about a network's name and channel.
+  bool findNetworkName(const uint8_t* address, guard::NetworkName& dest) const {
+    return _names.find(address, dest);
+  }
 
 private:
   enum ScanState : uint8_t {
@@ -313,6 +340,8 @@ private:
   ScanState _scan_state;
   uint8_t _scan_number;
   guard::ScanList _scan;
+
+  guard::NetworkNames _names;   // kept across sessions: a network keeps its name
 };
 
 // The unit's own radio and the Heltec's, as one radio for the detection modules.
@@ -348,6 +377,9 @@ public:
   bool takeWatch(guard::WatchReport& dest) override;
   bool takeTools(guard::ToolReport& dest, uint32_t now_millis) override;
   bool surroundingsChanged() override;
+  bool findNetworkName(const uint8_t* address, guard::NetworkName& dest) override {
+    return _own.findNetworkName(address, dest) || _other.findNetworkName(address, dest);
+  }
 
   // The Heltec's radio has the 2.4 GHz band now.
   bool otherListens() const { return _other_listens; }

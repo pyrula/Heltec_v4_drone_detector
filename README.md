@@ -31,7 +31,7 @@ This project does **not** contain MeshCore code. The firmware is made of two par
 | The detector module | this project, the `firmware\` folder |
 
 The MeshCore version is pinned in `firmware\meshcore\VERSION`. The two parts meet in a small patch
-(49 lines in four MeshCore files) and one build configuration file. Details and the manual way:
+(78 lines in four MeshCore files) and one build configuration file. Details and the manual way:
 [docs/meshcore_integration.md](docs/meshcore_integration.md).
 
 ## Quick start (Windows)

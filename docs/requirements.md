@@ -259,7 +259,7 @@ module the alert gives only the coordinates of the drone and the pilot.
 |---|---|---|---|---|
 | N-01 | Privacy: the module neither stores nor sends data of devices that are not a detection; only counters remain of the rest of the traffic | M | Done | |
 | N-02 | A drone broadcasting Remote ID within range is reported within 15 s | M | Done | At close range: 7.8 s at the slowest in 25 trials; the range is not measured |
-| N-03 | With the scan on, free internal memory does not fall below 40 kB (readable with the `status` command) | M | Done | In the Bluetooth version 51 kB at the lowest |
+| N-03 | With the scan on, free internal memory does not fall below 40 kB (readable with the `status` command) | M | Done | In the Bluetooth version 51 kB at the lowest; with the detector unit 39 kB in one night of version 0.7.0, hence MeshCore's queue of unread messages in external RAM from 0.8.0: 88 kB free, 82 kB at the lowest with the phone connecting |
 | N-04 | With detection off, the WiFi radio is off and the module behaves like the ordinary firmware | M | Done | |
 | N-06 | The Remote ID decoder does not depend on the hardware and has PC tests on reference frames | M | Done | |
 | N-07 | `det selftest` passes reference frames through the whole path, from the decoder to the alert, without using the radio | S | Done | |
@@ -353,8 +353,9 @@ detection and still transmits nothing.
 
 | ID | Requirement | Prio | Status | Notes |
 |---|---|---|---|---|
-| G-30 | The alert says: kind of attack, name and address of the network, channel, number of frames, signal strength | M | In progress | Alerts about disconnections give the address without the network name for now; alerts about a watched network give its name. For disconnections it also gives the direction of the frames (`from the network`, `from devices`, `both ways`) and the reason code |
-| G-31 | After the attack stops a summary comes: duration, total number of frames, strongest signal | M | Done | After 30 s of quiet |
+| G-30 | The alert says: kind of attack, name and address of the network, channel, number of frames, signal strength | M | Done | The name and the channel are what the network announces in its beacons, when it was heard; a hidden or unheard network is given by its address and the channel its frames were heard loudest on. A name is shortened to 24 characters so that the alert stays one message. With a detector unit the board whose radio heard the network tells the other one. For disconnections it also gives the direction of the frames (`from the network`, `from devices`, `both ways`) and the reason code |
+| G-31 | After the attack stops a summary comes: duration, total number of frames, strongest signal | M | Done | After 30 s of quiet; for disconnect frames after 10 minutes (G-46) |
+| G-46 | Disconnect frames about one network that come in bursts with pauses are one attack: one alert at its start, reminders while it goes on, one summary with the number of bursts | M | Done | A burst within 10 minutes of the one before belongs to the attack; the summary comes after 10 minutes of quiet ("lasted 1h 15m in 92 bursts"). Seen on 2026-12-14: a router sent a device off every 50 s for 76 minutes, 184 alerts; on the bench with 4 bursts: one alert and one summary |
 | G-32 | An attack that goes on does not bury the user in alerts: a reminder every 5 minutes (a tool nearby: every 30 minutes); a shared limit of 6 alerts per minute with drone detection | M | Done | The reminders were checked in the PC tests only |
 | G-33 | `guard log` shows the latest events; the log survives a restart | S | Planned | |
 | G-34 | The alert shows on the OLED screen like drone alerts | M | Done | |

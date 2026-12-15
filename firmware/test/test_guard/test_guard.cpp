@@ -13,6 +13,7 @@
 #include "../../src/unit_link/LinkRadio.h"
 
 #include <deque>
+#include <memory>
 
 #include <map>
 
@@ -192,6 +193,19 @@ public:
     return changed;
   }
   void leave24GhzToAnother(bool on) override { left_24 = on; }
+  guard::NetworkNames names;   // what the radio side knows of the networks' names and channels
+  bool findNetworkName(const uint8_t* address, guard::NetworkName& dest) override {
+    return names.find(address, dest);
+  }
+  // A network announced itself with this name, saying it is on 'own_channel' (0: says nothing).
+  void knowName(const Address& network, const char* name, uint8_t own_channel, uint8_t heard_on = 6) {
+    guard::Beacon beacon;
+    memset(&beacon, 0, sizeof(beacon));
+    memcpy(beacon.network, network.bytes, 6);
+    snprintf(beacon.name, sizeof(beacon.name), "%s", name);
+    beacon.channel = own_channel;
+    names.note(beacon, heard_on);
+  }
   bool takeWatch(guard::WatchReport& dest) override {
     watch.take(dest);
     return true;
@@ -777,6 +791,130 @@ TEST(Guard, AnAttackThatGoesOnIsNotRepeatedButRemindedOf) {
   EXPECT_EQ(rig.run("guard list"), "1. deauth flood on 02:47:55:41:52:44 ch 6, 5m 09s, 6200 frames, from the network, reason 7, strongest rssi -41");
 }
 
+// A router that throws a device off again and again (measured on 2026-12-14: a burst of
+// disconnect frames every 50 s for 76 minutes) is one attack, not 92 of them.
+TEST(Guard, BurstsWithPausesAreOneAttack) {
+  Rig rig;
+  rig.run("guard on");
+  rig.advance(guard::NETWORK_LEARNING_MILLIS);
+  const int bursts = 92;
+  for (int burst = 0; burst < bursts; burst++) {
+    rig.radio.hear(HOME, 15, false, 12, -80, 6);
+    rig.advance(50000);
+  }
+  std::vector<std::string> alerts = rig.sink.alerts();
+  ASSERT_GE(alerts.size(), 2u);
+  EXPECT_EQ(alerts[0].rfind("WIFI ATTACK: deauth flood on 02:47:55:41:52:44", 0), 0u) << alerts[0];
+  for (size_t i = 1; i < alerts.size(); i++) {   // the rest are reminders, every 5 minutes at most
+    EXPECT_EQ(alerts[i].rfind("WIFI ATTACK goes on: ", 0), 0u) << alerts[i];
+  }
+  EXPECT_LE(alerts.size(), 1u + 76 / 5 + 1);
+  EXPECT_NE(alerts.back().find(" bursts"), std::string::npos) << alerts.back();
+  EXPECT_EQ(rig.run("guard list").rfind("No attacks now", 0), 0u);   // between two bursts: quiet
+
+  // the summary waits for a long silence, and counts the bursts
+  size_t before = alerts.size();
+  rig.advance(guard::ATTACK_MERGE_MILLIS - 60000);
+  EXPECT_EQ(rig.sink.alerts().size(), before);
+  rig.advance(60000);
+  ASSERT_EQ(rig.sink.alerts().size(), before + 1);
+  std::string summary = rig.sink.alerts().back();
+  EXPECT_EQ(summary.rfind("WIFI ATTACK over: deauth flood on 02:47:55:41:52:44 ch 6, lasted 1h 15m in 92 bursts, ", 0), 0u)
+      << summary;
+  EXPECT_LE(summary.size(), 150u);
+}
+
+// An attack that goes on without a pause looks as before: no bursts in its texts.
+// On the bench on 2026-12-15 the summary with the network's name had no room left for the
+// bursts: they go into the duration and stay, the clues go first.
+TEST(Guard, BurstsAreKeptWhenTheSummaryIsLong) {
+  Rig rig;
+  rig.radio.knowName(HOME, "TEST-GUARD-NET", 6);
+  rig.run("guard on");
+  for (int burst = 0; burst < 4; burst++) {
+    for (int second = 0; second < 3; second++) {
+      rig.radio.hear(HOME, 25, false, 12, -36, 6);
+      rig.advance(1000);
+    }
+    rig.advance(43000);
+  }
+  rig.advance(guard::ATTACK_MERGE_MILLIS);
+  std::vector<std::string> alerts = rig.sink.alerts();
+  ASSERT_EQ(alerts.size(), 2u);
+  EXPECT_NE(alerts[1].find("\"TEST-GUARD-NET\" 02:47:55:41:52:44 ch 6, lasted 2m "), std::string::npos) << alerts[1];
+  EXPECT_NE(alerts[1].find("s in 4 bursts, 300 frames"), std::string::npos) << alerts[1];
+  EXPECT_LE(alerts[1].size(), 150u) << alerts[1];
+}
+
+TEST(Guard, AnAttackWithoutPausesHasNoBursts) {
+  Rig rig;
+  rig.run("guard on");
+  for (int second = 0; second < 40; second++) {
+    rig.radio.hear(HOME, 5);
+    rig.advance(1000);
+  }
+  rig.advance(guard::ATTACK_MERGE_MILLIS + 1000);
+  ASSERT_EQ(rig.sink.alerts().size(), 2u);
+  EXPECT_EQ(rig.sink.alerts()[1].find("bursts"), std::string::npos) << rig.sink.alerts()[1];
+}
+
+// The alert names the network and gives the channel it announces, not the one next to it
+// on which its frames happened to be heard loudest.
+TEST(Guard, AnAlertNamesTheNetworkAndItsOwnChannel) {
+  Rig rig;
+  rig.radio.knowName(HOME, "Kowalski Home", 6);
+  rig.run("guard on");
+  rig.radio.hear(HOME, 12, false, 12, -60, 7);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0],
+            "WIFI ATTACK: deauth flood on \"Kowalski Home\" 02:47:55:41:52:44 ch 6, 12 frames in 1 s, "
+            "from the network, reason 7, rssi -60");
+  EXPECT_NE(rig.run("guard list").find("\"Kowalski Home\" 02:47:55:41:52:44 ch 6"), std::string::npos);
+}
+
+TEST(Guard, AnUnknownOrHiddenNetworkIsGivenByItsAddress) {
+  Rig rig;
+  rig.radio.knowName(OFFICE, "", 0, 11);   // hidden name; heard on channel 11
+  rig.run("guard on");
+  rig.radio.hear(HOME, 12, false, 12, -50, 1);
+  rig.radio.hear(OFFICE, 12, false, 12, -50, 10);
+  rig.advance(300);
+  std::vector<std::string> alerts = rig.sink.alerts();
+  ASSERT_EQ(alerts.size(), 2u);
+  EXPECT_NE(alerts[0].find("on 02:47:55:41:52:44 ch 1,"), std::string::npos) << alerts[0];
+  EXPECT_NE(alerts[1].find("on 02:47:55:41:52:45 ch 11,"), std::string::npos) << alerts[1];
+}
+
+TEST(Guard, ANameThatComesLaterIsUsedInTheNextAlerts) {
+  Rig rig;
+  rig.run("guard on");
+  rig.radio.hear(HOME, 12);
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_EQ(rig.sink.alerts()[0].find("Late"), std::string::npos);
+  rig.radio.knowName(HOME, "Late Name", 6);   // told a moment later (by the other board)
+  for (int second = 0; second < 310; second++) {
+    rig.radio.hear(HOME, 5);
+    rig.advance(1000);
+  }
+  ASSERT_GE(rig.sink.alerts().size(), 2u);
+  EXPECT_NE(rig.sink.alerts()[1].find("\"Late Name\" 02:47:55:41:52:44"), std::string::npos) << rig.sink.alerts()[1];
+}
+
+TEST(Guard, ALongNameIsShortenedAndTheAlertStaysInOnePiece) {
+  Rig rig;
+  rig.radio.knowName(HOME, "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345", 13);
+  // (the bursts of a long summary are kept: see BurstsAreKeptWhenTheSummaryIsLong)
+  rig.run("guard on");
+  rig.radio.hear(HOME, 30, true, 10, -100, 13);   // disassociations to all devices: the longest wording
+  rig.advance(300);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  std::string alert = rig.sink.alerts()[0];
+  EXPECT_LE(alert.size(), 150u) << alert;
+  EXPECT_NE(alert.find("\"ABCDEFGHIJKLMNOPQRSTUVWX..\" 02:47:55:41:52:44 ch 13"), std::string::npos) << alert;
+}
+
 TEST(Guard, TheEndOfAnAttackIsReportedWithASummary) {
   Rig rig;
   rig.run("guard on");
@@ -786,8 +924,10 @@ TEST(Guard, TheEndOfAnAttackIsReportedWithASummary) {
   }
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
 
-  rig.advance(guard::ATTACK_OVER_MILLIS - 1500);
-  EXPECT_EQ(rig.sink.alerts().size(), 1u);   // not yet: it may only be a gap
+  rig.advance(guard::ATTACK_OVER_MILLIS + 1000);
+  EXPECT_EQ(rig.run("guard list"), "No attacks now");   // quiet now ...
+  rig.advance(guard::ATTACK_MERGE_MILLIS - guard::ATTACK_OVER_MILLIS - 2500);
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);   // ... but no summary yet: another burst may follow
   rig.advance(2000);
   ASSERT_EQ(rig.sink.alerts().size(), 2u);
   EXPECT_EQ(rig.sink.alerts()[1],
@@ -808,9 +948,10 @@ TEST(Guard, AGapShorterThanTheLimitDoesNotEndTheAttack) {
   rig.radio.hear(HOME, 15);
   rig.advance(guard::ATTACK_OVER_MILLIS - 2000);
   EXPECT_EQ(rig.sink.alerts().size(), 1u);
-  rig.advance(3000);
+  rig.advance(guard::ATTACK_MERGE_MILLIS);
   ASSERT_EQ(rig.sink.alerts().size(), 2u);
   EXPECT_NE(rig.sink.alerts()[1].find("30 frames"), std::string::npos);
+  EXPECT_EQ(rig.sink.alerts()[1].find("bursts"), std::string::npos);   // a gap below the limit is no pause
 }
 
 TEST(Guard, TwoNetworksAreFollowedSeparately) {
@@ -888,7 +1029,7 @@ TEST(Guard, WorksAcrossTheWrapAroundOfTheMillisecondCounter) {
     rig.advance(1000);
   }
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
-  rig.advance(guard::ATTACK_OVER_MILLIS + 1000);
+  rig.advance(guard::ATTACK_MERGE_MILLIS + 1000);
   ASSERT_EQ(rig.sink.alerts().size(), 2u);
   EXPECT_EQ(rig.sink.alerts()[1],
             "WIFI ATTACK over: deauth flood on 02:47:55:41:52:44 ch 6, lasted 39s, 200 frames, from the network, reason 7, strongest rssi -50");
@@ -1079,7 +1220,7 @@ TEST(Guard, RepetitionsAreShownButDoNotCountTowardsTheLimit) {
   hearRouterGivingUp(rig.radio, HOME, 3, 7, 3200);
   rig.advance(300);
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
-  rig.advance(guard::ATTACK_OVER_MILLIS + 1000);
+  rig.advance(guard::ATTACK_MERGE_MILLIS + 1000);
   ASSERT_EQ(rig.sink.alerts().size(), 2u);
   EXPECT_EQ(rig.sink.alerts()[1],
             "WIFI ATTACK over: deauth flood on 02:47:55:41:52:44 ch 11, lasted 0s, 12 frames (+84 repeats), "
@@ -1515,6 +1656,83 @@ TEST(GuardNetworks, ReadsABeaconWithItsName) {
   frame = beaconFrame(HOME, name_last);
   ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
   EXPECT_STREQ(beacon.name, "Behind");
+}
+
+TEST(GuardNetworks, TheChannelANetworkAnnouncesIsRead) {
+  Bytes elements = nameElement("Cafe");
+  Bytes rates = { 0x01, 0x02, 0x82, 0x84 };
+  elements.insert(elements.end(), rates.begin(), rates.end());
+  Bytes channel = { 0x03, 0x01, 0x0B };   // channel 11
+  elements.insert(elements.end(), channel.begin(), channel.end());
+  guard::Beacon beacon;
+  Bytes frame = beaconFrame(HOME, elements);
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_STREQ(beacon.name, "Cafe");
+  EXPECT_EQ(beacon.channel, 11);
+
+  // in the 5 GHz band only the high-throughput element says it: its first byte
+  Bytes five = nameElement("Cafe 5G");
+  Bytes ht = { 61, 22, 149 };
+  ht.insert(ht.end(), 21, 0x00);
+  five.insert(five.end(), ht.begin(), ht.end());
+  frame = beaconFrame(HOME, five);
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_EQ(beacon.channel, 149);
+
+  frame = beaconFrame(HOME, nameElement("Silent"));
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_EQ(beacon.channel, 0);   // not said
+
+  Bytes cut = nameElement("Cut");
+  cut.push_back(0x03);
+  cut.push_back(0x05);   // claims 5 bytes, has none
+  frame = beaconFrame(HOME, cut);
+  ASSERT_TRUE(guard::readBeacon(frame.data(), frame.size(), beacon));
+  EXPECT_STREQ(beacon.name, "Cut");
+  EXPECT_EQ(beacon.channel, 0);
+}
+
+TEST(GuardNetworks, NamesAreKeptAndAFloodDoesNotPushThemOut) {
+  std::unique_ptr<guard::NetworkNames> names(new guard::NetworkNames());
+  guard::Beacon beacon;
+  memset(&beacon, 0, sizeof(beacon));
+  memcpy(beacon.network, HOME.bytes, 6);
+  snprintf(beacon.name, sizeof(beacon.name), "Home");
+  beacon.channel = 6;
+  names->note(beacon, 7);
+  names->note(beacon, 7);   // heard more than once
+  guard::NetworkName known;
+  ASSERT_TRUE(names->find(HOME.bytes, known));
+  EXPECT_STREQ(known.name, "Home");
+  EXPECT_EQ(known.channel, 6);
+  EXPECT_FALSE(names->find(OFFICE.bytes, known));
+
+  beacon.name[0] = 0;   // hidden now: the name it gave stays
+  beacon.channel = 0;   // and says no channel: the one it is heard on
+  names->note(beacon, 1);
+  ASSERT_TRUE(names->find(HOME.bytes, known));
+  EXPECT_STREQ(known.name, "Home");
+  EXPECT_EQ(known.channel, 1);
+
+  for (int n = 0; n < 20000; n++) {   // a flood of ever-new addresses, each heard once
+    guard::Beacon fake;
+    memset(&fake, 0, sizeof(fake));
+    memcpy(fake.network, numbered(1000 + n).bytes, 6);
+    snprintf(fake.name, sizeof(fake.name), "Fake-%d", n);
+    names->note(fake, 6);
+  }
+  ASSERT_TRUE(names->find(HOME.bytes, known));
+  EXPECT_STREQ(known.name, "Home");
+
+  guard::NetworkName told;   // what another radio told
+  memset(&told, 0, sizeof(told));
+  memcpy(told.address, OFFICE.bytes, 6);
+  snprintf(told.name, sizeof(told.name), "Office");
+  told.channel = 36;
+  names->put(told);
+  ASSERT_TRUE(names->find(OFFICE.bytes, known));
+  EXPECT_STREQ(known.name, "Office");
+  EXPECT_EQ(known.channel, 36);
 }
 
 TEST(GuardNetworks, HiddenAndUnreadableNamesAreEmptyOrMadeSafe) {
@@ -4699,6 +4917,31 @@ TEST(GuardTwoRadios, AHeltecThatKnowsNothingOfItLeavesEverythingToTheUnitsRadio)
   // asked once what its radio can do, and then left alone
   EXPECT_EQ(1, rig.to_heltec.count(unitlink::MSG_RADIO_WANT));
   EXPECT_EQ(0, rig.to_heltec.count(unitlink::MSG_RADIO_TAKE));
+}
+
+// The Heltec's radio heard the network announce itself; the alert is written on the unit,
+// which never heard it: the name and the channel come over the line ahead of the report.
+TEST(GuardTwoRadios, TheNameOfANetworkHeardByTheHeltecComesWithTheAlert) {
+  PairRig rig;
+  rig.heltec.knowName(HOME, "Kowalski Home", 6);
+  rig.own.knowName(OFFICE, "Office 5G", 36);   // the unit's own radio, in the 5 GHz band
+  rig.run("guard on");
+  rig.advance(2000);
+  ASSERT_TRUE(rig.pair.otherListens());
+
+  rig.heltec.hear(HOME, 14, false, 12, -80, 7);
+  rig.own.hear(OFFICE, 14, false, 12, -70, 40);
+  rig.advance(1500);
+  std::vector<std::string> alerts = rig.sink.alerts();
+  ASSERT_EQ(alerts.size(), 2u);
+  std::string both = alerts[0] + "\n" + alerts[1];
+  EXPECT_NE(both.find("deauth flood on \"Kowalski Home\" 02:47:55:41:52:44 ch 6, 14 frames"), std::string::npos) << both;
+  EXPECT_NE(both.find("deauth flood on \"Office 5G\" 02:47:55:41:52:45 ch 36, 14 frames"), std::string::npos) << both;
+  EXPECT_EQ(1, rig.to_unit.count(unitlink::MSG_RADIO_NAMES));   // told once ...
+
+  rig.heltec.hear(HOME, 14, false, 12, -80, 7);
+  rig.advance(1500);
+  EXPECT_EQ(1, rig.to_unit.count(unitlink::MSG_RADIO_NAMES));   // ... and not again for every report
 }
 
 TEST(GuardTwoRadios, TheHeltecsRadioTakesThe24GhzBandWhileTheGuardListens) {

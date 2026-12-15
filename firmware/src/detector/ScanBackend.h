@@ -117,6 +117,14 @@ public:
   // For a radio with two WiFi bands: another radio listens in the 2.4 GHz band from now on
   // (or no longer does), so this one spends its time in the 5 GHz band (or in both again).
   virtual void leave24GhzToAnother(bool on) { (void)on; }
+
+  // The name and the channel of a network this radio side heard announce itself (or was told
+  // about), for alerts about disconnect frames, which carry only its address. False: unknown.
+  virtual bool findNetworkName(const uint8_t* address, guard::NetworkName& dest) {
+    (void)address;
+    (void)dest;
+    return false;
+  }
 };
 
 const uint16_t DEFAULT_UPDATE_SECS = 60;

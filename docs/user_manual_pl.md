@@ -259,10 +259,14 @@ Kilka ramek rozłączających to rzecz normalna: wysyłają je także routery. `
 Każdy alert mówi, co się dzieje, której sieci dotyczy albo z jakiego adresu pochodzi, na którym
 kanale i z jaką siłą sygnału. O trwającym ataku strażnik przypomina co 5 minut
 (`WIFI ATTACK goes on: …`); 30 s po jego ustaniu przychodzi podsumowanie (`WIFI ATTACK over: …`).
+Ramki rozłączające często przychodzą seriami z przerwami, na przykład od routera, który raz po raz
+wyrzuca jedno urządzenie: serie w odstępach do 10 minut to jeden atak, a jego podsumowanie
+przychodzi po 10 minutach ciszy, z liczbą serii (`lasted 1h 15m in 92 bursts`). Jeśli sieć była
+słyszana, jak się ogłasza, alert podaje jej nazwę w cudzysłowie i kanał, na którym pracuje.
 
 | Alert zaczyna się od | Co się dzieje | Co możesz zrobić |
 |---|---|---|
-| `WIFI ATTACK: deauth flood on <adres> ch 6, 14 frames in 2 s, …` | Ktoś wysyła ramki wyrzucające urządzenia z sieci o tym adresie. Zwykle pierwszy krok przechwytywania hasła WiFi albo zwykłe zakłócanie | Jeśli to Twoja sieć: spodziewaj się zrywanych połączeń. Routery i urządzenia z „ochroną ramek zarządzających” (część WPA3, opcja w WPA2) ignorują takie ramki |
+| `WIFI ATTACK: deauth flood on "<sieć>" <adres> ch 6, 14 frames in 2 s, …` | Ktoś wysyła ramki wyrzucające urządzenia z sieci o tym adresie. Zwykle pierwszy krok przechwytywania hasła WiFi albo zwykłe zakłócanie | Jeśli to Twoja sieć: spodziewaj się zrywanych połączeń. Routery i urządzenia z „ochroną ramek zarządzających” (część WPA3, opcja w WPA2) ignorują takie ramki |
 | `WIFI ATTACK: network flood, 28 new networks in 3 s, …` albo `… 12 networks from one transmitter, …` | Jedno urządzenie ogłasza dziesiątki nieistniejących sieci | Uciążliwość; nie łącz się z nieznanymi sieciami |
 | `WIFI ATTACK: fake networks, like ESP32 Marauder (…), 8 networks, …` | Kilka fałszywych sieci ze śladem znanego narzędzia | jak wyżej |
 | `WIFI ATTACK: karma, <adres> gives 5 network names, …` | Jeden nadajnik odpowiada na każdą nazwę sieci, o którą pytają telefony w pobliżu, żeby same się z nim połączyły | Wyłącz automatyczne łączenie z otwartymi sieciami, których kiedyś użyłeś; nie loguj się nigdzie przez sieć, która „pojawiła się sama” |
