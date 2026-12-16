@@ -88,11 +88,13 @@ start).
 | `testalert [s]` | a trial alert after the given time |
 | `det`, `det on\|off` | state of drone detection; switching it on and off |
 | `det list [n]`, `det log [all\|clear]` | drones heard now; earlier detections |
+| `det stats [reset]`, `guard stats [reset]` | the counters, kept across restarts until reset; setting them to zero |
 | `det autostart on\|off`, `det update <s>\|off` | start after a restart; interval of updates about a drone |
 | `det possible on\|off`, `det ignore [n\|clear]` | networks that look like a drone; the ignore list |
 | `det selftest` | check of the decoder and of the alert |
 | `guard`, `guard on\|off` | state of WiFi attack detection; switching it on and off |
 | `guard list` | attacks going on now, attack tools nearby |
+| `guard log [n\|day\|clear]` | the log of attacks (beginnings and ends, restarts of watched networks), kept in flash |
 | `guard autostart on\|off` | start after a restart |
 | `guard scan` | the WiFi networks heard now (the list comes after 10 s) |
 | `guard watch [n]`, `guard unwatch <n>` | watch network `n` of the last scan for somebody pretending to be it; the watched networks; stop watching one |

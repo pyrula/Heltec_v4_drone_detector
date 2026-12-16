@@ -110,21 +110,36 @@ odległość i kierunek.
 | `det on`, `det off` | rozpoczęcie i zakończenie nasłuchu |
 | `det autostart on` / `off` | samoczynny start po restarcie (domyślnie: wyłączony) |
 | `det` | stan |
+| `det stats` | liczniki, także przy wyłączonym wykrywaniu |
+| `det stats reset` | wyzerowanie liczników |
 
 ```
 > det
 node: detect ON, autostart on, running 2h 10m
-      wifi: 51260 frames, 21200 beacons, 9/s
-      ble: 187780 adverts, 18/s
+      counting since 2026-12-14 18:02 UTC, detecting 1d 21h
+      wifi: 1451260 frames, 921200 beacons, 9/s
+      ble: 2187780 adverts, 18/s
       rid: 0 decoded, 0 rejected
       now: 0 drones | alerts: 0
       queue: peak 3 of 256
 ```
 
-- `wifi`, `ble`: ile dotąd odebrano i przejrzano oraz ile na sekundę teraz. Rosnące liczby
-  oznaczają, że radio słyszy.
+- `running`: od `det on` albo od ostatniego startu.
+- `counting since … UTC, detecting …`: liczniki poniżej trwają mimo restartów, zaników zasilania
+  i przechodzenia pracy na jednostkę detektora; zeruje je tylko `det stats reset`. `detecting` to
+  czas, przez który od tamtej chwili wykrywanie było włączone. Czasy są w UTC, tak jak prowadzi je
+  zegar płytki (polski czas zimowy to UTC+1). Liczenie rozpoczęte przy nieustawionym zegarze
+  pokazuje `counting for … (clock not set)` i dostaje datę, gdy zegar zostanie ustawiony (z
+  telefonu albo GPS); rozpoczęte we wcześniejszej pracy bez zegara pokazuje
+  `counting since before …`.
+- `wifi`, `ble`: ile odebrano i przejrzano; liczba na sekundę dotyczy chwili obecnej. Rosnące
+  liczby oznaczają, że radio słyszy.
 - `rid`: odczytane komunikaty Remote ID i komunikaty odrzucone jako uszkodzone.
-- `now`: drony śledzone w tej chwili; `alerts`: alerty wysłane od startu.
+- `now`: drony śledzone w tej chwili; `alerts`: wysłane alerty.
+
+Liczniki trafiają do pamięci flash co 5 minut przy włączonym wykrywaniu oraz przy jego
+wyłączeniu; z jednostką detektora jednostka przekazuje je Heltecowi co 10 s. Zanik zasilania
+całego urządzenia może kosztować ostatnie 5 minut liczenia.
 
 ### Dron z Remote ID
 
@@ -239,20 +254,25 @@ zapisywane i przetrwają restart. Samo `det on` nie jest zapisywane: do tego sł
 | `guard autostart on` / `off` | samoczynny start po restarcie (domyślnie: wyłączony) |
 | `guard` | stan |
 | `guard list` | trwające ataki i narzędzia ataku w pobliżu |
+| `guard stats`, `guard stats reset` | liczniki, także przy wyłączonym strażniku; wyzerowanie |
+| `guard log` | dziennik ataków (niżej) |
 
 `guard` i `det` są niezależne: radio słucha, dopóki włączony jest przynajmniej jeden z nich.
 
 ```
 > guard
 node: guard ON, autostart on, running 2h 10m
-      disconnect frames: 12 (0 to all devices), repeats: 9
+      counting since 2026-12-14 18:02 UTC, watching 1d 21h, attacks 3
+      disconnect frames: 1791 (0 to all devices), repeats: 33
       networks heard: 43, most sharing a clock: 1
-      attacks now: 0 | tools nearby: 0 | alerts: 0
+      attacks now: 0 | tools nearby: 0 | alerts: 9
       watched networks: 2
 ```
 
-Kilka ramek rozłączających to rzecz normalna: wysyłają je także routery. `(learning)` po
-`networks heard` oznacza pierwsze 30 s, w których strażnik poznaje otoczenie.
+Kilka ramek rozłączających to rzecz normalna: wysyłają je także routery. Linia liczenia i liczniki
+działają jak w `det` (`guard stats reset` je zeruje); `networks heard` i `most sharing a clock`
+dotyczą bieżącej pracy. `(learning)` po `networks heard` oznacza pierwsze 30 s, w których
+strażnik poznaje otoczenie.
 
 ### Co znaczą alerty
 
@@ -284,6 +304,43 @@ Szczegóły, które mogą pojawić się w alercie:
   siecią.
 
 Moduł nie potrafi powiedzieć, gdzie jest nadajnik; jest tylko siła sygnału.
+
+### Dziennik ataków
+
+Wszystko, co strażnik wykrył, trafia też do dziennika w pamięci flash płytki, który przetrwa
+restarty i zaniki zasilania: początek i koniec każdego ataku i każdego narzędzia ataku w pobliżu,
+ataki jeszcze trwające w chwili, gdy strażnik przestał je śledzić, restarty pilnowanych sieci,
+`guard on` / `guard off` i każdy start urządzenia. Tekst jest taki jak w alercie; czas to chwila
+zdarzenia (koniec ataku: jego ostatnia ramka, choć podsumowanie przychodzi później).
+
+```
+> guard log
+node: guard log: 37 entries, 5 of 512 kB (0%), times UTC
+      12-16 16:18:11 WIFI ATTACK over: deauth flood on 02:47:55:41:52:44 ch 6, lasted 3s, 73 frames, …
+      12-16 16:18:08 WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 40 frames in 1 s, …
+      12-16 15:43:04 Guard ON
+      12-16 15:43:01 Guard OFF
+      12-16 15:37:52 Detector started, guard autostart on
+      +32 older: 'guard log <n>' (up to 50) or 'guard log <day>'
+```
+
+| Komenda | Skutek |
+|---|---|
+| `guard log` | 5 najnowszych wpisów i liczba starszych |
+| `guard log <n>` | n najnowszych wpisów, najwyżej 50 |
+| `guard log <dzień>` | wpisy z jednego dnia: `2026-12-16`, `12-16`, `today`, `yesterday` (UTC; trzy ostatnie wymagają ustawionego zegara) |
+| `guard log clear` | usuwa cały dziennik |
+
+- `not followed further (guard off): …` – atak jeszcze trwał, gdy strażnik został wyłączony (albo
+  praca przeszła na drugą płytkę): to, co było o nim wiadomo w tej chwili.
+- `[clock not set, up 2h 13m]` zamiast daty: wpis pochodzi z czasu, gdy zegar nie był ustawiony,
+  i nic z tamtej pracy nie wskazuje daty; pokazany jest czas od tamtego startu.
+- Dziennik mieści do 512 kB, około 4000 wpisów. Przy zapełnieniu w 95% przychodzi alert; potem, gdy
+  brakuje miejsca, usuwana jest najstarsza ósma część dziennika, a zapis trwa dalej.
+- Z jednostką detektora dziennik nadal prowadzi Heltec: jednostka wysyła swoje wpisy przewodami
+  i przechowuje je, dopóki nie dotrą.
+- Wpisy są zapisywane 2 s po zdarzeniu, najczęściej raz na 30 s: zanik zasilania w tej chwili może
+  kosztować najnowsze z nich (same alerty do Ciebie dotarły).
 
 ### Pilnowanie własnej sieci
 
@@ -392,8 +449,7 @@ twin: wyślij raz `guard learn <n>` dla każdej pilnowanej sieci.
 Ograniczenia: Remote ID przez Bluetooth 5 Long Range nadal nie jest odbierane. W paśmie 5 GHz
 kanał 149 (tam nadawane jest Remote ID) jest słuchany przez jedną trzecią czasu; każdy inny kanał
 5 GHz tylko przez dziesiątą część sekundy mniej więcej co 4 s, więc dron na takim kanale jest
-zgłaszany po kilku sekundach, czasem po pół minuty. Liczniki `det` i `guard` zaczynają od zera za
-każdym razem, gdy praca przechodzi między płytkami.
+zgłaszany po kilku sekundach, czasem po pół minuty.
 
 ## 6. Oszczędzanie baterii
 
@@ -493,8 +549,8 @@ node: LoRa started after reboot
   lista sprzed tego zapisu.
 
 Co przetrwa restart i zanik zasilania: wszystkie ustawienia `det`, `guard` i `lora`, lista
-ignorowanych, pilnowane sieci, dziennik wykryć i podsumowanie poprzedniej pracy. Liczniki
-zaczynają od zera.
+ignorowanych, pilnowane sieci, dziennik wykryć, dziennik strażnika, liczniki `det` i `guard` (bez
+ostatnich najwyżej 5 minut) i podsumowanie poprzedniej pracy. Liczniki `status` zaczynają od zera.
 
 ## 9. Gdy coś jest nie tak
 
@@ -537,6 +593,7 @@ Wpisywane na kanale `NodeCmd`.
 | `det list` | drony słyszane teraz |
 | `det list <n>` | wszystko o dronie `n` z listy |
 | `det log`, `det log all`, `det log clear` | 5 ostatnich wykryć; wszystkie 20; wyczyszczenie dziennika |
+| `det stats`, `det stats reset` | liczniki od ostatniego wyzerowania; wyzerowanie |
 | `det update <sekundy>\|off` | odstęp aktualizacji o dronie (10–3600 s, domyślnie 60) |
 | `det possible on\|off` | alerty o sieciach WiFi wyglądających na drona |
 | `det ignore <n>`, `det ignore`, `det ignore clear` | nie zgłaszaj więcej możliwego drona `n`; lista ignorowanych; wyczyszczenie tej listy |
@@ -548,6 +605,8 @@ Wpisywane na kanale `NodeCmd`.
 | `guard on`, `guard off` | start, stop |
 | `guard autostart on\|off` | start po restarcie |
 | `guard list` | trwające ataki, narzędzia ataku w pobliżu |
+| `guard stats`, `guard stats reset` | liczniki od ostatniego wyzerowania; wyzerowanie |
+| `guard log`, `guard log <n>`, `guard log <dzień>`, `guard log clear` | dziennik ataków: 5 najnowszych; n najnowszych (do 50); jeden dzień; wyczyszczenie |
 | `guard scan` | sieci WiFi słyszane teraz (lista przychodzi po 10 s) |
 | `guard watch <n>` | pilnuj sieci `n` z ostatniego skanu |
 | `guard watch` | pilnowane sieci |

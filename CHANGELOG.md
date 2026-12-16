@@ -5,6 +5,40 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [0.9.0] - 2026-12-16
+
+### Added
+
+- **The counters of `det` and `guard` last** (A-13, G-48). Frames, advertisements, Remote ID
+  frames, disconnect frames, attacks, alerts and the time spent detecting or watching go on across
+  restarts, losses of power and the work moving between the Heltec and the detector unit; only
+  `det stats reset` / `guard stats reset` set them to zero. `det` and `guard` show
+  `counting since 2026-12-16 15:37 UTC, detecting 2m 01s` (the guard adds the number of attacks);
+  `det stats` and `guard stats` show the totals also while switched off. One small record with a
+  checksum holds the counters of both, apart from the settings: written every 5 minutes and when
+  a module stops or hands its work over. The unit sends its counters every 10 s; the Heltec keeps
+  them in memory and stores them every 5 minutes and when the unit is gone, so a lost unit costs
+  at most 10 s of counting and a power cut of the whole detector at most 5 minutes. A count begun
+  while the clock was not set gets its date once the clock is set. Times are in UTC. Tried on the
+  wired boards: the counters went on across a restart of the unit and a restart of the Heltec.
+- **`guard log`: a log of attacks that survives restarts and power cuts** (G-33, G-49). The
+  beginning and the end of every attack and of every tool nearby (dated to the first and the last
+  frame), attacks still going on when the guard stops (`not followed further (guard off): …`),
+  restarts of watched networks, `guard on`/`guard off` and every start of the detector. Kept by
+  the Heltec for the guard of either board: the unit sends its entries over the link and keeps them
+  until they have arrived, also across a lost session. Up to 512 kB in 8 files, about 4000 entries;
+  when full, the oldest eighth goes; an alert at 95%. Every entry has a checksum. `guard log`,
+  `guard log <n>` (up to 50), `guard log <day>` (`2026-12-16`, `12-16`, `today`, `yesterday`),
+  `guard log clear`. Tried with the test transmitter: the beginning and the summary of a flood of
+  disconnect frames handled by the unit, in the Heltec's log, kept across a restart of the Heltec.
+
+### Changed
+
+- The status of `det` and `guard` while switched on has one line more (the counting line); the
+  counts in it are those since the last reset instead of those since the radio started.
+- External RAM of the Heltec: about 140 kB more in use (the index of the guard's log), 1633 kB
+  free with a detector unit.
+
 ## [0.8.0] - 2026-12-15
 
 ### Added
