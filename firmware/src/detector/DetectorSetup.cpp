@@ -322,6 +322,14 @@ cmdch::Module* setupGuardModule() {
     guard_module->attachEventLog(*guardLog());
   }
   guard_module->begin();
+  // The log tells every start of the detector (a unit may take the work over before the guard
+  // here starts by itself): gaps in watching can be told from quiet times.
+  if (guardLog() != NULL) {
+    guardLog()->record(guard::EVENT_NOTE,
+                       guard_module->settings().autostart ? "Detector started, guard autostart on"
+                                                          : "Detector started, guard autostart off",
+                       0);
+  }
   return guard_module;
 }
 

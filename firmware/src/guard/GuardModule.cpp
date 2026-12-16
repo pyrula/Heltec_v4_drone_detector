@@ -2071,9 +2071,6 @@ void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     if (!_running) {
       if (start()) {
         channel.alert(_resumed ? "Guard started" : "Guard started after reboot");
-        if (!_resumed) {
-          logEvent(EVENT_NOTE, "Guard started after reboot", 0);
-        }
       } else if (_resumed) {
         channel.alert("Guard start FAILED: wifi unavailable (%s)", _backend.wifiError());
       } else {
