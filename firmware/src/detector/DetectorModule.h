@@ -2,6 +2,7 @@
 
 #include "../cmd_channel/AlertBudget.h"
 #include "../cmd_channel/CommandChannel.h"
+#include "EventLog.h"
 #include "RemoteId.h"
 #include "ScanBackend.h"
 #include "StatsStore.h"
@@ -12,7 +13,7 @@
 //   det                     state and counters
 //   det on | off            start / stop listening (not kept across a reboot)
 //   det list [n]            drones heard now; with a number, everything known about one
-//   det log [all | clear]   past detections, newest first; kept in flash, so they survive a restart
+//   det log ...             past detections: answered by the Heltec (evlog::LogCommands), not here
 //   det stats [reset]       the counters since they were last reset (kept in flash); reset them
 //   det autostart on | off  whether detection starts by itself after a reboot (stored)
 //   det update <s> | off    how often a drone that stays in range is reported again (stored)
@@ -24,7 +25,8 @@
 //   det selftest            runs sample Remote ID frames through decoder, tracker and alert text
 //
 // Alerts are sent by the module itself: when a drone appears, while it stays (at the
-// update interval) and when it has gone.
+// update interval) and when it has gone. The first and the last go to the log as well
+// (attachEventLog), and so does a drone still heard when detection stops.
 //
 // This class has no hardware dependencies; the radio is behind det::ScanBackend.
 
@@ -37,13 +39,6 @@ const int MAX_FRAMES_PER_PASS = 8;              // frames decoded in one main lo
 
 const int ALERTS_PER_MINUTE = cmdch::ALERTS_PER_MINUTE;   // so a busy sky cannot flood the message queue
 const uint32_t ALERT_WINDOW_MILLIS = cmdch::ALERT_WINDOW_MILLIS;
-const int LOG_LINES_DEFAULT = 5;
-
-// The log goes to flash when it has changed: a little after the change, so that events
-// that come together make one write, and not more often than once in a while, because
-// a write pauses the firmware for about a second.
-const uint32_t LOG_SAVE_DELAY_MILLIS = 2000;
-const uint32_t LOG_SAVE_INTERVAL_MILLIS = 30000;
 
 // The counters kept across restarts (StatsStore), in the order they are stored.
 enum DetectorTotal {
@@ -65,7 +60,7 @@ public:
   DetectorModule(ScanBackend& backend, SettingsStore& store, Tracker& tracker, PositionSource& position,
                  TimeSource& clock);
 
-  void begin();   // loads the settings and the saved log; call once at boot
+  void begin();   // loads the settings; call once at boot
 
   // Keeps the counters across restarts in 'store', written this often while detecting (and
   // when detection stops). Without it they count from the start of the board.
@@ -73,9 +68,10 @@ public:
     _stats = &store;
     _stats_save_millis = save_millis;
   }
+  // Where the beginnings and ends of detections go ("det log").
+  void attachEventLog(evlog::EventSink& log) { _events = &log; }
 
   // The work moves to the detector unit and back, see cmdch::Module.
-  // pause() also writes the log at once: the other board reads it next.
   bool wantsToWork() const override { return _wanted; }
   void pause() override;
   void resume(bool work) override;
@@ -103,7 +99,11 @@ public:
 
 private:
   bool start();
-  void stop();
+  void stop(const char* reason);   // 'reason': for the log, why drones still heard are not followed further
+  void logBegin(Track& track, const Position& own);
+  void logLost(const Track& track);
+  void logStopped(const char* reason, bool networks_only);
+  void logEvent(uint8_t kind, const char* text, uint32_t age_millis);
   void describeStart(char* dest, size_t dest_size) const;
   void showStatus(cmdch::Reply& reply);
   void showTotals(cmdch::Reply& reply);
@@ -116,7 +116,6 @@ private:
   void saveTotalsWhenDue();
   void showChannels(cmdch::Reply& reply);
   void showList(const char* argument, cmdch::Reply& reply);
-  void showLog(const char* argument, cmdch::Reply& reply);
   void selfTest(cmdch::Reply& reply);
   void setRadio(bool is_wifi, bool enable, cmdch::Reply& reply);
   void setUpdate(const char* value, cmdch::Reply& reply);
@@ -129,8 +128,6 @@ private:
   Track* feedNetwork(const Frame& frame, Tracker& tracker, bool use_ignore_list);
   void driveAlerts(cmdch::CommandChannel& channel);
   bool allowAlert();
-  void saveLogWhenDue();
-  void saveLog(uint32_t revision);
 
   ScanBackend& _backend;
   SettingsStore& _store;
@@ -159,14 +156,6 @@ private:
   uint32_t _rid_rejected;    // frames that claimed to be Remote ID but were damaged
   Frame _frame;              // work buffer for the frame being handled
 
-  uint32_t _saved_log_revision;   // what is in flash
-  bool _log_change_pending;
-  uint32_t _log_changed_at;
-  bool _log_saved_before;
-  uint32_t _log_saved_at;
-  bool _log_save_failed;
-  uint8_t _log_blob[LOG_BLOB_MAX_SIZE];   // work buffer for reading and writing the log
-
   uint32_t _alerts_sent;
 
   // the counters kept across restarts
@@ -182,6 +171,8 @@ private:
   uint32_t _counted_millis;  // detecting time not yet a whole second in the totals
   uint32_t _rid_decoded_counted;
   uint32_t _rid_rejected_counted;
+
+  evlog::EventSink* _events;
 
   cmdch::AlertBudget _own_budget;   // used unless a shared one is set
   cmdch::AlertBudget* _budget;

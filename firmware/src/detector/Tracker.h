@@ -43,7 +43,6 @@ const int QUIET_CAPACITY = 8;                    // networks remembered that way
 
 const int MAX_TRACK_ADDRESSES = 2;
 const int TRACK_CAPACITY = 8;
-const int LOG_CAPACITY = 20;
 
 struct Position {
   bool valid;
@@ -58,7 +57,7 @@ public:
   virtual Position ownPosition() = 0;
 };
 
-// The date and time, for log entries that have to make sense after a restart.
+// The date and time, for log entries and counters that have to make sense after a restart.
 class TimeSource {
 public:
   virtual ~TimeSource() { }
@@ -96,7 +95,7 @@ struct Track {
   uint32_t last_seen;
   uint32_t last_alert_at;
   bool heard_since_alert;
-  uint16_t log_serial;                           // its entry in the detection log, 0 = none
+  bool logged;                                   // its beginning went to the log (DetectorModule)
 
   bool has_id;
   rid::BasicId id;
@@ -122,26 +121,6 @@ struct Track {
   uint32_t quiet_until;                          // ... before this time
 };
 
-struct LogEntry {
-  uint16_t serial;                               // 0 = unused; counts up with every detection
-  bool active;                                   // still being tracked
-  bool restored;                                 // read back from flash: from before the last restart
-  uint8_t kind;                                  // TrackKind
-  uint8_t seen_via;
-  uint32_t first_seen;                           // millis; meaningless in a restored entry
-  uint32_t last_seen;
-  uint32_t first_epoch;                          // when it was first heard, seconds since 1970; 0 = clock was not set
-  uint32_t duration_secs;                        // restored entry: how long it had been tracked
-  bool closest_known;
-  float closest_m;
-  char label[2 * rid::ID_SIZE + 1];
-};
-
-// The log as it is kept in flash: a header and one fixed-size record per entry.
-const size_t LOG_BLOB_HEADER_SIZE = 4;
-const size_t LOG_BLOB_ENTRY_SIZE = 56;
-const size_t LOG_BLOB_MAX_SIZE = LOG_BLOB_HEADER_SIZE + LOG_CAPACITY * LOG_BLOB_ENTRY_SIZE;
-
 struct Distance {
   bool valid;
   float meters;
@@ -163,10 +142,9 @@ size_t appendText(char* dest, size_t dest_size, size_t used, const char* format,
 
 class Tracker {
 public:
-  Tracker(Track* tracks, int capacity, LogEntry* log, int log_capacity);
+  Tracker(Track* tracks, int capacity);
 
-  void clear();          // forget the tracked drones (their log entries are closed), keep the log
-  void clearLog();
+  void clear();          // forget the tracked drones
 
   // Takes in one decoded frame. Returns the drone it belongs to, or NULL when the table
   // is full and this transmitter is weaker than every tracked one.
@@ -186,27 +164,12 @@ public:
   const Track* visible(int number) const;        // 1-based, in table order; NULL if there is no such drone
 
   bool readyToAnnounce(const Track& track, uint32_t now) const;
-  // 'now_epoch': the date and time, 0 when the clock is not set.
-  void markAnnounced(Track& track, uint32_t now, uint32_t now_epoch = 0);
+  void markAnnounced(Track& track, uint32_t now);
   void markUpdated(Track& track, uint32_t now);  // an update alert went out
   bool hasGoneSilent(const Track& track, uint32_t now) const;
-  void release(Track& track);                    // drone gone: close its log entry, free the slot
+  void release(Track& track);                    // drone gone: free the slot
   void releaseLost(Track& track, uint32_t now);  // the same after its "lost" alert went out
   uint32_t quietMillisLeft(const Track& track, uint32_t now) const;   // 0 = alerts are not held back
-
-  int logCount() const;
-  const LogEntry* logEntry(int age_rank) const;  // 0 = newest
-
-  // Counts up whenever the log changes in a way worth keeping: a detection added,
-  // reported again, ended, or the log cleared.
-  uint32_t logRevision() const { return _log_revision; }
-
-  // The log for flash, oldest entry first. Returns the number of bytes written to
-  // 'dest', which must hold LOG_BLOB_MAX_SIZE.
-  size_t exportLog(uint8_t* dest, uint32_t now, uint32_t now_epoch) const;
-  // Replaces the log with a saved one; its entries count as ended. False, and nothing
-  // changed, when the data is damaged.
-  bool importLog(const uint8_t* src, size_t len);
 
   uint32_t ignoredFrames() const { return _ignored_frames; }   // table full, transmitter too weak
   uint32_t evictedTracks() const { return _evicted_tracks; }   // dropped to make room for a stronger one
@@ -217,15 +180,9 @@ private:
   Track* allocate(int8_t rssi, uint8_t kind);
   void addAddress(Track& track, const uint8_t* address);
   void merge(Track& from, Track& into);
-  LogEntry* logEntryOf(const Track& track);
-  void syncLog(const Track& track);
 
   Track* _tracks;
   int _capacity;
-  LogEntry* _log;
-  int _log_capacity;
-  uint16_t _next_serial;
-  uint32_t _log_revision;
   uint32_t _ignored_frames;
   uint32_t _evicted_tracks;
 
@@ -247,6 +204,5 @@ void describeUpdate(const Track& track, const Position& own, cmdch::Reply& reply
 void describeLost(const Track& track, cmdch::Reply& reply);
 void describeListLine(const Track& track, int number, const Position& own, uint32_t now, cmdch::Reply& reply);
 void describeDetails(const Track& track, const Position& own, uint32_t now, cmdch::Reply& reply);
-void describeLogLine(const LogEntry& entry, uint32_t now, uint32_t now_epoch, cmdch::Reply& reply);
 
 }  // namespace det

@@ -110,9 +110,10 @@ void MyMesh::setupCmdChannel() {
 #ifdef WITH_DETECTOR
   cmdch::Module* detector = setupDetectorModule();   // NULL (unsupported platform) is ignored
   cmdch::Module* guard = setupGuardModule();
-  // The guard's log is kept on this board, whichever board the guard works on: its commands
-  // ("guard log ...") are answered here, ahead of the link that hands "guard" over.
-  command_channel.addModule(setupGuardLogModule());
+  // The logs are kept on this board, whichever board the modules work on: their commands
+  // ("det log ...", "guard log ...") are answered here, ahead of the link that hands "det" and
+  // "guard" over.
+  command_channel.addModule(setupLogCommands());
 #ifdef WITH_DETECTOR_UNIT
   // The link to a detector unit: in front of the two modules, whose commands it hands over
   // while a unit does their work.

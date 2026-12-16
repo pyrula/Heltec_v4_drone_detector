@@ -5,6 +5,29 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [0.10.0] - 2026-12-16
+
+### Changed
+
+- **`det log` works like `guard log`** (A-08, A-12). It was the latest 20 detections, kept in the
+  detector's settings record and written whole at every change (with a detector unit: the whole
+  record over the link each time). It is now a log of its own on the Heltec: up to 512 kB in 8
+  files (`/dlog0`…), about 3000 drone alerts, an alert at 95%, the oldest eighth removed when it is
+  full, a checksum per entry. Logged: the first alert about every drone and possible drone (the
+  whole alert, dated to its first frame, also when the limit on alerts held it back), the note that
+  it is gone (dated to its last frame), drones still heard when detection stops, possible drones
+  that turn out to be drones with Remote ID or are ignored, `det on`/`det off` and every start of
+  the detector; not the updates every minute. `det log`, `det log <n>` (up to 50; `all`: 50),
+  `det log <day>`, `det log clear`, answered by the Heltec. The unit sends its entries over the
+  link with those of the guard. The old 20 entries are not taken over: their place in the settings
+  record is wiped at the first start (the record keeps its size, so the settings stay). Tried with
+  the test transmitter: the alert and the `lost` note in the log, kept across a restart.
+- The two logs share one implementation and one module for their commands.
+- An entry of several lines (an alert about a drone) is shown line by line, so that the answer is
+  split into messages between lines.
+- External RAM of the Heltec: about 75 kB more in use (the index of the detection log), 1559 kB
+  free with a detector unit.
+
 ## [0.9.0] - 2026-12-16
 
 ### Added

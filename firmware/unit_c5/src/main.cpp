@@ -186,10 +186,9 @@ bool build(unitlink::UnitReport& report) {
   uint8_t* guard_work = (uint8_t*)allocateForGood(guard::GUARD_STORE_WORK_SIZE);
   uint8_t* stats_work = (uint8_t*)allocateForGood(det::STATS_STORE_WORK_SIZE);
   det::Track* tracks = (det::Track*)allocateForGood(sizeof(det::Track) * det::TRACK_CAPACITY);
-  det::LogEntry* log = (det::LogEntry*)allocateForGood(sizeof(det::LogEntry) * det::LOG_CAPACITY);
   det::Frame* remote_frames = (det::Frame*)allocateForGood(sizeof(det::Frame) * REMOTE_FRAME_ROOM);
   if (queue == NULL || files_memory == NULL || detector_work == NULL || guard_work == NULL || stats_work == NULL ||
-      tracks == NULL || log == NULL || remote_frames == NULL) {
+      tracks == NULL || remote_frames == NULL) {
     return false;
   }
 
@@ -235,11 +234,11 @@ bool build(unitlink::UnitReport& report) {
   static det::SealedStore detector_store(mirror, detector_work, det::STORE_WORK_SIZE);
   static guard::SealedGuardStore guard_store(mirror, guard_work, guard::GUARD_STORE_WORK_SIZE);
   static det::SealedStatsStore stats_store(mirror, stats_work, det::STATS_STORE_WORK_SIZE);
-  static det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
+  static det::Tracker tracker(tracks, det::TRACK_CAPACITY);
   det::DetectorModule* detector_module =
       createForGood<det::DetectorModule>(detector_radio, detector_store, tracker, context, context);
   guard::GuardModule* guard_module = createForGood<guard::GuardModule>(guard_radio, guard_store);
-  // the guard's log is kept on the Heltec: its events go there
+  // the logs are kept on the Heltec: the modules' events go there
   uint32_t run = esp_random();
   unitlink::EventRelay* events = createForGood<unitlink::EventRelay>(run);
   if (!mirror.usable() || detector_module == NULL || guard_module == NULL || events == NULL) {
@@ -250,7 +249,8 @@ bool build(unitlink::UnitReport& report) {
   // The counters go to the Heltec every few seconds: lost with this board is little of them.
   detector_module->attachStats(stats_store, det::STATS_SAVE_MILLIS_ON_UNIT);
   guard_module->attachStats(stats_store, context, det::STATS_SAVE_MILLIS_ON_UNIT);
-  guard_module->attachEventLog(*events);
+  detector_module->attachEventLog(events->port(evlog::LOG_DETECTOR));
+  guard_module->attachEventLog(events->port(evlog::LOG_GUARD));
 
   channel.addModule(detector_module);
   channel.addModule(guard_module);

@@ -128,25 +128,19 @@ bool sameIgnoreList(const det::IgnoreList& a, const det::IgnoreList& b) {
   return true;
 }
 
-// A detection log as the tracker exports it, with 'entries' detections.
+// A detection log as firmware up to 0.9.0 kept it, with 'entries' detections (4 + 56 bytes each).
 Bytes makeLog(int entries, char tag) {
-  Bytes log(det::LOG_BLOB_HEADER_SIZE + (size_t)entries * det::LOG_BLOB_ENTRY_SIZE, 0);
+  Bytes log(4 + (size_t)entries * 56, 0);
   log[0] = 'D';
   log[1] = 'L';
   log[2] = 1;
   log[3] = (uint8_t)entries;
   for (int i = 0; i < entries; i++) {
-    uint8_t* record = &log[det::LOG_BLOB_HEADER_SIZE + (size_t)i * det::LOG_BLOB_ENTRY_SIZE];
+    uint8_t* record = &log[4 + (size_t)i * 56];
     record[8] = (uint8_t)(i + 1);
     snprintf((char*)&record[16], 40, "DRONE-%c-%03d", tag, i);
   }
   return log;
-}
-
-Bytes loadLog(SealedStore& store) {
-  uint8_t buffer[det::LOG_BLOB_MAX_SIZE];
-  size_t len = store.loadLog(buffer, sizeof(buffer));
-  return Bytes(buffer, buffer + len);
 }
 
 // Everything the store holds, as one value to compare.
@@ -155,11 +149,10 @@ struct Content {
   det::Settings settings;
   bool has_list;
   det::IgnoreList list;
-  Bytes log;
 
   bool operator==(const Content& other) const {
     return has_settings == other.has_settings && (!has_settings || sameSettings(settings, other.settings)) &&
-           has_list == other.has_list && (!has_list || sameIgnoreList(list, other.list)) && log == other.log;
+           has_list == other.has_list && (!has_list || sameIgnoreList(list, other.list));
   }
 };
 
@@ -167,7 +160,6 @@ Content readAll(SealedStore& store) {
   Content content;
   content.has_settings = store.load(content.settings);
   content.has_list = store.loadIgnoreList(content.list);
-  content.log = loadLog(store);
   return content;
 }
 
@@ -289,20 +281,17 @@ TEST(SealedStore, NothingStoredLoadsNothing) {
   EXPECT_TRUE(sameSettings(settings, untouched));
   det::IgnoreList list;
   EXPECT_FALSE(run.store.loadIgnoreList(list));
-  EXPECT_TRUE(loadLog(run.store).empty());
   EXPECT_FALSE(run.store.damagedDataFound());
 }
 
-TEST(SealedStore, SavesAndLoadsAllThreeParts) {
+TEST(SealedStore, SavesAndLoadsBothParts) {
   FakeFiles files;
   det::Settings settings = makeSettings(120, true);
   det::IgnoreList list = makeIgnoreList(3, 'A');
-  Bytes log = makeLog(20, 'A');
   {
     Boot run(files);
     ASSERT_TRUE(run.store.save(settings));
     ASSERT_TRUE(run.store.saveIgnoreList(list));
-    ASSERT_TRUE(run.store.saveLog(log.data(), log.size()));
   }
   // exactly the two files, both of the fixed size
   ASSERT_EQ(files.files.size(), 2u);
@@ -315,21 +304,63 @@ TEST(SealedStore, SavesAndLoadsAllThreeParts) {
   ASSERT_TRUE(content.has_list);
   EXPECT_TRUE(sameSettings(content.settings, settings));
   EXPECT_TRUE(sameIgnoreList(content.list, list));
-  EXPECT_EQ(content.log, log);
   EXPECT_FALSE(after_restart.store.damagedDataFound());
 }
 
-TEST(SealedStore, AShorterLogReplacesALongerOneCompletely) {
+// Version 0.9.0 and earlier kept the detection log in the record, right after the ignore list.
+// A record of theirs is read as it is, and its log is wiped once.
+TEST(SealedStore, TheDetectionLogOfEarlierFirmwareIsWipedAndTheSettingsStay) {
   FakeFiles files;
-  Bytes long_log = makeLog(20, 'L');
-  Bytes short_log = makeLog(2, 'S');
-  Bytes empty_log = makeLog(0, 'E');
-  Boot run(files);
-  ASSERT_TRUE(run.store.saveLog(long_log.data(), long_log.size()));
-  ASSERT_TRUE(run.store.saveLog(short_log.data(), short_log.size()));
-  EXPECT_EQ(readAfterRestart(files).log, short_log);
-  ASSERT_TRUE(run.store.saveLog(empty_log.data(), empty_log.size()));
-  EXPECT_EQ(readAfterRestart(files).log, empty_log);
+  det::Settings settings = makeSettings(120, true);
+  det::IgnoreList list = makeIgnoreList(2, 'W');
+  {
+    Boot run(files);
+    ASSERT_TRUE(run.store.save(settings));
+    ASSERT_TRUE(run.store.saveIgnoreList(list));
+  }
+  // what 0.9.0 wrote: the same record with the log part set (flag 0x04, its length, its entries)
+  Bytes log = makeLog(5, 'O');
+  for (const char* path : SealedStore::SLOT_PATHS) {
+    Bytes& record = files.files[path];
+    uint8_t* content = &record[det::STORE_HEADER_SIZE];
+    size_t log_offset = 2 + det::SETTINGS_BLOB_SIZE + det::IGNORE_BLOB_SIZE;
+    content[0] |= 0x04;
+    content[log_offset] = (uint8_t)(log.size() & 0xFF);
+    content[log_offset + 1] = (uint8_t)(log.size() >> 8);
+    memcpy(&content[log_offset + 2], log.data(), log.size());
+    // sealed anew, as the earlier firmware would have
+    uint32_t sequence = record[4] | (record[5] << 8) | (record[6] << 16) | ((uint32_t)record[7] << 24);
+    uint32_t crc = det::crc32(&record[2], 6);
+    crc = det::crc32(&record[det::STORE_HEADER_SIZE], det::STORE_CONTENT_SIZE, crc);
+    record[8] = (uint8_t)crc;
+    record[9] = (uint8_t)(crc >> 8);
+    record[10] = (uint8_t)(crc >> 16);
+    record[11] = (uint8_t)(crc >> 24);
+    (void)sequence;
+  }
+  {
+    Boot run(files);
+    Content content = readAll(run.store);
+    ASSERT_TRUE(content.has_settings);
+    EXPECT_TRUE(sameSettings(content.settings, settings));
+    EXPECT_TRUE(sameIgnoreList(content.list, list));
+    EXPECT_FALSE(run.store.damagedDataFound());
+  }
+  // the latest record no longer holds a byte of it
+  uint32_t sequence_a = 0;
+  uint32_t sequence_b = 0;
+  const Bytes& a = files.files[SealedStore::SLOT_PATHS[0]];
+  const Bytes& b = files.files[SealedStore::SLOT_PATHS[1]];
+  bool valid_a = det::storeRecordValid(a.data(), a.size(), sequence_a);
+  bool valid_b = det::storeRecordValid(b.data(), b.size(), sequence_b);
+  ASSERT_TRUE(valid_a || valid_b);
+  const Bytes& latest = valid_b && (!valid_a || (int32_t)(sequence_b - sequence_a) > 0) ? b : a;
+  const uint8_t* content = &latest[det::STORE_HEADER_SIZE];
+  EXPECT_EQ(content[0] & 0x04, 0);
+  size_t log_offset = 2 + det::SETTINGS_BLOB_SIZE + det::IGNORE_BLOB_SIZE;
+  for (size_t i = log_offset; i < det::STORE_CONTENT_SIZE; i++) {
+    ASSERT_EQ(content[i], 0) << "at " << i;
+  }
 }
 
 TEST(SealedStore, SavesAlternateBetweenTheTwoFiles) {
@@ -371,7 +402,6 @@ TEST(SealedStore, ASaveCostsOneWriteAndLoadingLaterCostsNothing) {
   det::IgnoreList list;
   run.store.load(settings);
   run.store.loadIgnoreList(list);
-  loadLog(run.store);
   EXPECT_EQ(files.reads, reads_before);
 }
 
@@ -389,10 +419,9 @@ TEST(SealedStore, TakesOverTheFilesOfEarlierFirmware) {
     ASSERT_TRUE(content.has_list);
     EXPECT_TRUE(sameSettings(content.settings, old_settings));
     EXPECT_TRUE(sameIgnoreList(content.list, old_list));
-    EXPECT_EQ(content.log, old_log);
     EXPECT_FALSE(run.store.damagedDataFound());
   }
-  // taken over into the new file at once, and the old files are gone
+  // taken over into the new file at once (all but the old log), and the old files are gone
   EXPECT_EQ(files.files.count(SealedStore::OLD_SETTINGS_PATH), 0u);
   EXPECT_EQ(files.files.count(SealedStore::OLD_IGNORE_PATH), 0u);
   EXPECT_EQ(files.files.count(SealedStore::OLD_LOG_PATH), 0u);
@@ -400,7 +429,6 @@ TEST(SealedStore, TakesOverTheFilesOfEarlierFirmware) {
 
   Content again = readAfterRestart(files);
   EXPECT_TRUE(sameSettings(again.settings, old_settings));
-  EXPECT_EQ(again.log, old_log);
 }
 
 TEST(SealedStore, OldFilesOfTheWrongSizeAreLeftOut) {
@@ -411,7 +439,6 @@ TEST(SealedStore, OldFilesOfTheWrongSizeAreLeftOut) {
   Content content = readAll(run.store);
   EXPECT_FALSE(content.has_settings);
   EXPECT_FALSE(content.has_list);
-  EXPECT_EQ(content.log, makeLog(3, 'K'));
 }
 
 TEST(SealedStore, PowerCutWhileTakingOverOldFilesLosesNothing) {
@@ -435,7 +462,6 @@ TEST(SealedStore, PowerCutWhileTakingOverOldFilesLosesNothing) {
     ASSERT_TRUE(content.has_settings) << "cut after " << partial_len << " bytes";
     EXPECT_TRUE(sameSettings(content.settings, old_settings));
     EXPECT_TRUE(sameIgnoreList(content.list, old_list));
-    EXPECT_EQ(content.log, old_log);
     EXPECT_FALSE(after.store.damagedDataFound());
   }
 }
@@ -495,9 +521,8 @@ TEST(SealedStore, RandomDamageIsNeverAcceptedAsOtherContent) {
   Content new_content;
   {
     Boot run(files);
-    Bytes log = makeLog(12, 'R');
     ASSERT_TRUE(run.store.save(makeSettings(100, true)));
-    ASSERT_TRUE(run.store.saveLog(log.data(), log.size()));
+    ASSERT_TRUE(run.store.saveIgnoreList(makeIgnoreList(2, 'Q')));
     old_content = readAll(run.store);
     ASSERT_TRUE(run.store.saveIgnoreList(makeIgnoreList(4, 'R')));
     new_content = readAll(run.store);
@@ -589,14 +614,6 @@ TEST(SealedStore, StorageThatAltersDataIsCaughtByReadingBack) {
   EXPECT_FALSE(after.store.damagedDataFound());
 }
 
-TEST(SealedStore, RefusesALogLargerThanItsPlace) {
-  FakeFiles files;
-  Boot run(files);
-  Bytes too_long(det::LOG_BLOB_MAX_SIZE + 1, 0x55);
-  EXPECT_FALSE(run.store.saveLog(too_long.data(), too_long.size()));
-  EXPECT_TRUE(loadLog(run.store).empty());
-}
-
 TEST(SealedStore, WithoutEnoughWorkMemoryItDoesNothingRatherThanCrash) {
   FakeFiles files;
   uint8_t small[16];
@@ -642,7 +659,7 @@ TEST_P(PowerCut, DuringASaveLeavesTheStateBeforeOrAfter) {
       Boot run(files);
       for (int i = 0; i < test_case.saves_before; i++) {
         ASSERT_TRUE(run.store.save(makeSettings((uint16_t)(100 + i), true)));
-        ASSERT_TRUE(run.store.saveLog(log.data(), log.size()));
+        ASSERT_TRUE(run.store.saveIgnoreList(makeIgnoreList(1 + i % 3, 'P')));
       }
       before = readAll(run.store);
 
@@ -692,7 +709,10 @@ TEST_P(PowerCut, DuringASaveLeavesTheStateBeforeOrAfter) {
     }
     Content final_content = readAfterRestart(files);
     EXPECT_EQ(final_content.settings.update_secs, 1234) << where;
-    EXPECT_EQ(final_content.log, after.log) << where;
+    // the list as it was after the second cut (overwriting in place it may be the new one already)
+    EXPECT_TRUE(sameIgnoreList(final_content.list, after.list) ||
+                (test_case.in_place && sameIgnoreList(final_content.list, makeIgnoreList(5, 'Q'))))
+        << where;
     cases++;
   }
   EXPECT_GT(cases, 200);

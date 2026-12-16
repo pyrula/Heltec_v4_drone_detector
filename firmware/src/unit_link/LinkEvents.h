@@ -4,11 +4,11 @@
 #include <stdint.h>
 
 #include "../cmd_channel/CommandChannel.h"
-#include "../guard/GuardEvents.h"
+#include "../detector/EventLog.h"
 #include "LinkSession.h"
 
-// The guard's log events on their way from the detector unit to the Heltec, which keeps the log
-// ("guard log", guard::GuardLog).
+// The log events of the detector and the guard on their way from the detector unit to the Heltec,
+// which keeps the logs ("det log", "guard log", evlog::FileLog).
 //
 // The unit keeps every event until the Heltec has said it has it. What was sent in a session
 // that ended before the answer came goes again in the next one; the Heltec takes each event
@@ -19,21 +19,24 @@
 
 namespace unitlink {
 
-const uint8_t MSG_GUARD_EVENT = RELIABLE_FLAG | 0x60;    // unit -> host: run (4), number (4), age in ms (4),
-                                                         // kind (1), text
-const uint8_t MSG_GUARD_EVENT_HAVE = RELIABLE_FLAG | 0x61;   // host -> unit: run (4), all up to this number (4)
-const size_t GUARD_EVENT_HEADER_SIZE = 13;
+const uint8_t MSG_LOG_EVENT = RELIABLE_FLAG | 0x60;    // unit -> host: run (4), number (4), age in ms (4),
+                                                       // log (1, evlog::LogId), kind (1), text
+const uint8_t MSG_LOG_EVENT_HAVE = RELIABLE_FLAG | 0x61;   // host -> unit: run (4), all up to this number (4)
+const size_t LOG_EVENT_HEADER_SIZE = 14;
 const int EVENT_RELAY_CAPACITY = 32;
 
-// The unit's end: the guard there logs into this.
-class EventRelay : public guard::EventLog {
+// The unit's end: the modules there log into its ports.
+class EventRelay {
 public:
   // 'run': a number of this start of the unit (random), so that the Heltec does not take the
   // events of a restarted unit for ones it has.
   explicit EventRelay(uint32_t run);
 
+  // What a module logs into: one for each log (evlog::LogId).
+  evlog::EventSink& port(uint8_t log) { return _ports[log < evlog::LOG_COUNT ? log : 0]; }
+
   void tick(uint32_t now_millis) { _now = now_millis; }
-  void record(uint8_t kind, const char* text, uint32_t age_millis) override;
+  void record(uint8_t log, uint8_t kind, const char* text, uint32_t age_millis);
 
   void pump(UnitSession& session);    // sends what has not gone in this session
   bool handle(const Frame& frame);    // the Heltec's answer; true when it was one
@@ -43,14 +46,32 @@ public:
   uint32_t dropped() const { return _dropped; }
 
 private:
+  class Port : public evlog::EventSink {
+  public:
+    Port() : _relay(nullptr), _log(0) { }
+    void attach(EventRelay* relay, uint8_t log) {
+      _relay = relay;
+      _log = log;
+    }
+    void record(uint8_t kind, const char* text, uint32_t age_millis) override {
+      _relay->record(_log, kind, text, age_millis);
+    }
+
+  private:
+    EventRelay* _relay;
+    uint8_t _log;
+  };
+
   struct Event {
     uint32_t number;
     uint32_t at_millis;
+    uint8_t log;
     uint8_t kind;
     bool sent;
-    char text[cmdch::MAX_MESSAGE_LEN + 1];
+    char text[evlog::EVENT_TEXT_MAX + 1];
   };
 
+  Port _ports[evlog::LOG_COUNT];
   Event _events[EVENT_RELAY_CAPACITY];
   int _first;
   int _count;
@@ -60,17 +81,18 @@ private:
   uint32_t _dropped;
 };
 
-// The Heltec's end: takes each event into the log once, and answers.
+// The Heltec's end: takes each event into its log once, and answers.
 class EventIntake {
 public:
-  explicit EventIntake(guard::EventLog& log);
+  EventIntake();
+  void attach(uint8_t log, evlog::EventSink& sink);   // the log kept here for evlog::LogId 'log'
 
   bool handle(const Frame& frame);     // true when it was an event
   void pump(HostSession& session);     // sends the answer that is due
   void sessionChanged() { _answer_due = false; }
 
 private:
-  guard::EventLog& _log;
+  evlog::EventSink* _logs[evlog::LOG_COUNT];
   bool _known;            // an event of '_run' was taken
   uint32_t _run;
   uint32_t _number;       // the last one taken

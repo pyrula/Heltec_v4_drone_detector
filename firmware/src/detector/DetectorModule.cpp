@@ -166,29 +166,20 @@ DetectorModule::DetectorModule(ScanBackend& backend, SettingsStore& store, Track
     : _backend(backend), _store(store), _tracker(tracker), _position(position), _clock(clock), _running(false),
       _wifi_active(false), _ble_active(false), _now(0), _started_at(0), _first_loop_done(false),
       _autostart_pending(false), _autostart_at(0), _rate_sample_at(0), _wifi_rate(0), _ble_rate(0),
-      _rid_decoded(0), _rid_rejected(0), _saved_log_revision(0), _log_change_pending(false), _log_changed_at(0),
-      _log_saved_before(false), _log_saved_at(0), _log_save_failed(false), _alerts_sent(0), _stats(NULL),
+      _rid_decoded(0), _rid_rejected(0), _alerts_sent(0), _stats(NULL),
       _stats_save_millis(STATS_SAVE_MILLIS), _totals_changed(false), _totals_saved_at(0),
       _totals_save_failed(false), _counted_at(0), _counted_millis(0), _rid_decoded_counted(0),
-      _rid_rejected_counted(0), _budget(&_own_budget), _wanted(false), _paused(false), _resumed(false),
+      _rid_rejected_counted(0), _events(NULL), _budget(&_own_budget), _wanted(false), _paused(false), _resumed(false),
       _start_delay(AUTOSTART_DELAY_MILLIS) {
   memset(_totals, 0, sizeof(_totals));
   _since.begin(0, 0);
   memset(_ignored.entries, 0, sizeof(_ignored.entries));
   memset(&_frame, 0, sizeof(_frame));
-  memset(_log_blob, 0, sizeof(_log_blob));
 }
 
 void DetectorModule::begin() {
   _store.load(_settings);   // defaults stay when nothing valid is stored
   _store.loadIgnoreList(_ignored);
-
-  // Detections from before the restart. Damaged data is ignored: an empty log then.
-  size_t log_len = _store.loadLog(_log_blob, sizeof(_log_blob));
-  if (log_len > 0) {
-    _tracker.importLog(_log_blob, log_len);
-  }
-  _saved_log_revision = _tracker.logRevision();
   _autostart_pending = _settings.autostart;
   _wanted = _settings.autostart;
   loadTotals();
@@ -200,11 +191,7 @@ void DetectorModule::pause() {
   }
   _autostart_pending = false;
   if (_running) {
-    stop();   // also ends the open entries of the log
-  }
-  uint32_t revision = _tracker.logRevision();
-  if (revision != _saved_log_revision) {
-    saveLog(revision);   // without the usual delays: the other board reads the file next
+    stop("the work moved to the other board");
   }
   if (_totals_changed) {
     saveTotals();   // (stop() has written them when it ran: this is for a reset while off)
@@ -214,7 +201,7 @@ void DetectorModule::pause() {
 
 void DetectorModule::resume(bool work) {
   if (_running) {
-    stop();   // (not paused before: start afresh all the same)
+    stop("detection restarted");   // (not paused before: start afresh all the same)
   }
   _paused = false;
 
@@ -227,9 +214,6 @@ void DetectorModule::resume(bool work) {
   _ignored.count = 0;
   memset(_ignored.entries, 0, sizeof(_ignored.entries));
   _tracker.clear();
-  _tracker.clearLog();
-  _log_change_pending = false;
-  _log_save_failed = false;
   begin();
 
   _wanted = work;
@@ -250,7 +234,7 @@ bool DetectorModule::describeState(char* text, size_t size) const {
 void DetectorModule::help(cmdch::Reply& reply) {
   reply.line("det - detection state; det on|off");
   reply.line("det list [n] - drones heard now");
-  reply.line("det log [all|clear] - past detections");
+  reply.line("det log [n|day|clear] - past detections, kept in flash");
   reply.line("det stats [reset] - counters since the last reset");
   reply.line("det autostart on|off; det update <s>|off");
   reply.line("det possible on|off - WiFi that looks like a drone");
@@ -277,8 +261,9 @@ bool DetectorModule::start() {
   return _running;
 }
 
-void DetectorModule::stop() {
+void DetectorModule::stop(const char* reason) {
   if (_running) {
+    logStopped(reason, false);
     addToTotals();
     saveTotals();   // the other board, or the next start, goes on from here
   }
@@ -394,9 +379,6 @@ void DetectorModule::showStatus(cmdch::Reply& reply) {
   if (_totals_save_failed) {
     reply.line("counters NOT saved: storage error");
   }
-  if (_log_save_failed) {
-    reply.line("log NOT saved: storage error");
-  }
   if (_store.damagedDataFound()) {
     reply.line(STORAGE_DAMAGED_NOTE);
   }
@@ -441,30 +423,6 @@ void DetectorModule::showList(const char* argument, cmdch::Reply& reply) {
   }
   for (int number = 1; number <= count; number++) {
     describeListLine(*_tracker.visible(number), number, own, _now, reply);
-  }
-}
-
-void DetectorModule::showLog(const char* argument, cmdch::Reply& reply) {
-  if (strcmp(argument, "clear") == 0) {
-    _tracker.clearLog();   // goes to flash with the next save; drones heard now stay on 'det list'
-    reply.line("Log cleared");
-    return;
-  }
-  int total = _tracker.logCount();
-  if (total == 0) {
-    reply.line("No detections yet");
-    return;
-  }
-  uint32_t now_epoch = _clock.epochSeconds();
-  int shown = strcmp(argument, "all") == 0 ? total : LOG_LINES_DEFAULT;
-  if (shown > total) {
-    shown = total;
-  }
-  for (int rank = 0; rank < shown; rank++) {
-    describeLogLine(*_tracker.logEntry(rank), _now, now_epoch, reply);
-  }
-  if (shown < total) {
-    reply.printf("+%d older, use 'det log all'", total - shown);
   }
 }
 
@@ -518,6 +476,7 @@ void DetectorModule::setUpdate(const char* value, cmdch::Reply& reply) {
 void DetectorModule::setPossible(bool enable, cmdch::Reply& reply) {
   _settings.possible_enabled = enable;
   if (!enable) {
+    logStopped("possible drones off", true);
     _tracker.dropNetworks();   // no "lost" alerts for what we stop looking at ourselves
   }
   reply.printf("Possible-drone alerts %s%s", onOff(enable), saveNote());
@@ -580,7 +539,11 @@ void DetectorModule::ignoreCommand(const char* argument, cmdch::Reply& reply) {
 
   char label[2 * rid::ID_SIZE + 1];
   trackLabel(*track, label, sizeof(label));
-  _tracker.release(_tracker.at((int)(track - &_tracker.at(0))));   // gone from the list, without a "lost" alert
+  Track& ignored = _tracker.at((int)(track - &_tracker.at(0)));
+  if (ignored.logged) {
+    logLost(ignored);   // its end, as far as the log goes
+  }
+  _tracker.release(ignored);   // gone from the list, without a "lost" alert
   reply.printf("Ignoring %s from now on%s", label,
                _store.saveIgnoreList(_ignored) ? "" : " (NOT saved: storage error)");
 }
@@ -607,6 +570,27 @@ Track* DetectorModule::feed(const Frame& frame, Tracker& tracker, uint32_t& deco
   const uint8_t trackable = rid::HAS_BASIC_ID | rid::HAS_LOCATION | rid::HAS_SYSTEM | rid::HAS_OPERATOR_ID;
   if ((report.present & trackable) == 0) {
     return NULL;   // only free text or authentication data: nothing to track
+  }
+  if (&tracker == &_tracker) {
+    // A possible drone that now identifies itself ends as such (the tracker reports it afresh
+    // as a drone): that is its end in the log.
+    for (int i = 0; i < tracker.capacity(); i++) {
+      Track& track = tracker.at(i);
+      if (track.state == TRACK_FREE || track.kind != TRACK_NETWORK || !track.logged) {
+        continue;
+      }
+      for (int a = 0; a < track.address_count; a++) {
+        if (memcmp(track.addresses[a], frame.address, 6) == 0) {
+          char label[2 * rid::ID_SIZE + 1];
+          char text[96];
+          trackLabel(track, label, sizeof(label));
+          snprintf(text, sizeof(text), "POSSIBLE DRONE %s is a drone with Remote ID", label);
+          logEvent(evlog::EVENT_OVER, text, 0);
+          track.logged = false;
+          break;
+        }
+      }
+    }
   }
   return tracker.update(frame, report, _now, _position.ownPosition());
 }
@@ -645,11 +629,19 @@ void DetectorModule::driveAlerts(cmdch::CommandChannel& channel) {
 
     if (track.state == TRACK_NEW) {
       if (_tracker.hasGoneSilent(track, _now)) {
+        if (track.logged) {
+          logLost(track);   // its beginning is in the log (the limit on alerts held it back): its end too
+        }
         _tracker.release(track);   // gone before we could say anything useful about it
-      } else if (_tracker.readyToAnnounce(track, _now) && allowAlert()) {
-        cmdch::Reply alert(channel.sink(), channel.maxMessageLen(), true);
-        describeNew(track, own, alert);
-        _tracker.markAnnounced(track, _now, _clock.epochSeconds());
+      } else if (_tracker.readyToAnnounce(track, _now)) {
+        if (allowAlert()) {
+          cmdch::Reply alert(channel.sink(), channel.maxMessageLen(), true);
+          describeNew(track, own, alert);
+          logBegin(track, own);
+          _tracker.markAnnounced(track, _now);
+        } else {
+          logBegin(track, own);   // the limit on alerts holds it back; the log has it all the same
+        }
       }
     } else if (track.state == TRACK_ANNOUNCED) {
       if (_tracker.hasGoneSilent(track, _now)) {
@@ -665,37 +657,107 @@ void DetectorModule::driveAlerts(cmdch::CommandChannel& channel) {
     if (track.state == TRACK_LOST && allowAlert()) {
       cmdch::Reply alert(channel.sink(), channel.maxMessageLen(), true);
       describeLost(track, alert);
+      logLost(track);
       _tracker.releaseLost(track, _now);
     }
   }
 }
 
-// Writes the log to flash when it has changed, with the delays explained in the header.
-void DetectorModule::saveLogWhenDue() {
-  uint32_t revision = _tracker.logRevision();
-  if (revision == _saved_log_revision) {
-    _log_change_pending = false;
-    return;
+/* -------------------------------------- the log -------------------------------------- */
+
+namespace {
+
+// Gathers what a Reply would send, all of it in one text, for the log.
+class TextCapture : public cmdch::Sink {
+public:
+  TextCapture() : _len(0) { _text[0] = 0; }
+  void deliver(const char* text, bool) override {
+    size_t len = strlen(text);
+    if (_len > 0 && _len < sizeof(_text) - 1) {
+      _text[_len++] = '\n';
+    }
+    size_t room = sizeof(_text) - 1 - _len;
+    if (len > room) {
+      len = room;
+    }
+    memcpy(&_text[_len], text, len);
+    _len += len;
+    _text[_len] = 0;
   }
-  if (!_log_change_pending) {
-    _log_change_pending = true;
-    _log_changed_at = _now;
+  const char* text() const { return _text; }
+
+private:
+  char _text[evlog::EVENT_TEXT_MAX + 1];
+  size_t _len;
+};
+
+}  // namespace
+
+void DetectorModule::logEvent(uint8_t kind, const char* text, uint32_t age_millis) {
+  if (_events != NULL) {
+    _events->record(kind, text, age_millis);
   }
-  bool settled = _now - _log_changed_at >= LOG_SAVE_DELAY_MILLIS;
-  bool spaced = !_log_saved_before || _now - _log_saved_at >= LOG_SAVE_INTERVAL_MILLIS;
-  if (!settled || !spaced) {
-    return;
-  }
-  saveLog(revision);
 }
 
-void DetectorModule::saveLog(uint32_t revision) {
-  size_t len = _tracker.exportLog(_log_blob, _now, _clock.epochSeconds());
-  _log_save_failed = !_store.saveLog(_log_blob, len);
-  _saved_log_revision = revision;   // also after a failure: the next change tries again
-  _log_change_pending = false;
-  _log_saved_before = true;
-  _log_saved_at = _now;
+// The first alert about a drone, once; dated to its first frame.
+void DetectorModule::logBegin(Track& track, const Position& own) {
+  if (track.logged) {
+    return;
+  }
+  track.logged = true;
+  if (_events == NULL) {
+    return;
+  }
+  TextCapture capture;
+  {
+    cmdch::Reply text(capture, cmdch::MAX_MESSAGE_LEN);
+    describeNew(track, own, text);
+  }
+  logEvent(evlog::EVENT_BEGINS, capture.text(), _now - track.first_seen);
+}
+
+// The note that it is gone; dated to its last frame.
+void DetectorModule::logLost(const Track& track) {
+  if (_events == NULL) {
+    return;
+  }
+  TextCapture capture;
+  {
+    cmdch::Reply text(capture, cmdch::MAX_MESSAGE_LEN);
+    describeLost(track, text);
+  }
+  logEvent(evlog::EVENT_OVER, capture.text(), _now - track.last_seen);
+}
+
+// Detection stops (or stops for possible drones): what is still heard is not followed further.
+// What went silent already is gone, and logged so.
+void DetectorModule::logStopped(const char* reason, bool networks_only) {
+  if (_events == NULL) {
+    return;
+  }
+  Position own = _position.ownPosition();
+  for (int i = 0; i < _tracker.capacity(); i++) {
+    Track& track = _tracker.at(i);
+    if (track.state == TRACK_FREE || (networks_only && track.kind != TRACK_NETWORK)) {
+      continue;
+    }
+    if (track.state == TRACK_LOST) {
+      logLost(track);
+      continue;
+    }
+    if (track.state == TRACK_NEW && !_tracker.readyToAnnounce(track, _now) && !track.logged) {
+      continue;   // heard for a moment, not yet a detection
+    }
+    logBegin(track, own);
+    TextCapture capture;
+    {
+      cmdch::Reply text(capture, cmdch::MAX_MESSAGE_LEN);
+      describeUpdate(track, own, text);
+    }
+    char line[evlog::EVENT_TEXT_MAX + 1];
+    snprintf(line, sizeof(line), "%s (not followed further: %s)", capture.text(), reason);
+    logEvent(evlog::EVENT_INTERRUPTED, line, 0);
+  }
 }
 
 /* ------------------------------ counters kept in flash ------------------------------ */
@@ -888,15 +950,10 @@ static bool sampleDroneTracked(const Tracker& tracker, bool expect_operator) {
 struct SelfTestTables {
   static const int CAPACITY = 2;
   Track* tracks;
-  LogEntry* log;
 
-  SelfTestTables()
-      : tracks((Track*)malloc(sizeof(Track) * CAPACITY)), log((LogEntry*)malloc(sizeof(LogEntry) * CAPACITY)) { }
-  ~SelfTestTables() {
-    free(tracks);
-    free(log);
-  }
-  bool allocated() const { return tracks != NULL && log != NULL; }
+  SelfTestTables() : tracks((Track*)malloc(sizeof(Track) * CAPACITY)) { }
+  ~SelfTestTables() { free(tracks); }
+  bool allocated() const { return tracks != NULL; }
 
 private:
   SelfTestTables(const SelfTestTables&);
@@ -914,7 +971,7 @@ void DetectorModule::selfTest(cmdch::Reply& reply) {
     reply.line("selftest FAILED: out of memory");
     return;
   }
-  Tracker tracker(tables.tracks, SelfTestTables::CAPACITY, tables.log, SelfTestTables::CAPACITY);
+  Tracker tracker(tables.tracks, SelfTestTables::CAPACITY);
   uint32_t decoded = 0;
   uint32_t rejected = 0;
 
@@ -1008,6 +1065,9 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
     bool started = start();
     describeStart(state, sizeof(state));
     reply.printf(started ? "Detect ON: %s" : "Detect NOT started: %s", state);
+    if (started) {
+      logEvent(evlog::EVENT_NOTE, "Detect ON", 0);
+    }
     return true;
   }
 
@@ -1015,7 +1075,8 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
     _wanted = false;
     _autostart_pending = false;
     if (_running) {
-      stop();
+      stop("det off");
+      logEvent(evlog::EVENT_NOTE, "Detect OFF", 0);
       reply.line("Detect OFF");
     } else {
       reply.line("Detect is already OFF");
@@ -1025,10 +1086,6 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
 
   if (strcmp(sub, "list") == 0) {
     showList(value, reply);
-    return true;
-  }
-  if (strcmp(sub, "log") == 0) {
-    showLog(value, reply);
     return true;
   }
   if (strcmp(sub, "ch") == 0) {
@@ -1074,7 +1131,7 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
   }
 
   reply.line("Usage: det [on|off|list|log|ch|stats|selftest] | det autostart|wifi|ble|possible on|off | "
-             "det update <s>|off | det ignore [n|clear] | det log [all|clear]");
+             "det update <s>|off | det ignore [n|clear] | det log [n|day]");
   return true;
 }
 
@@ -1109,8 +1166,6 @@ void DetectorModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
       }
     }
   }
-
-  saveLogWhenDue();   // also when detection is off: switching it off ends the open entries
 
   // A count that began while the clock was not set gets its start once the clock is set.
   if (_since.epoch == 0) {

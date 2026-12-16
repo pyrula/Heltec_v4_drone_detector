@@ -158,25 +158,6 @@ public:
     return true;
   }
 
-  Bytes stored_log;   // empty: nothing stored
-  int log_saves = 0;
-
-  size_t loadLog(uint8_t* dest, size_t max_len) override {
-    size_t len = stored_log.size() < max_len ? stored_log.size() : max_len;
-    if (len > 0) {
-      memcpy(dest, stored_log.data(), len);
-    }
-    return len;
-  }
-  bool saveLog(const uint8_t* src, size_t len) override {
-    if (!can_save) {
-      return false;
-    }
-    stored_log.assign(src, src + len);
-    log_saves++;
-    return true;
-  }
-
   bool damaged = false;   // a stored file failed its checksum
 
   bool damagedDataFound() const override { return damaged; }
@@ -200,6 +181,29 @@ public:
 };
 
 const uint32_t SOME_MORNING = 1796290000;   // a moment in December 2026
+
+// What the detector handed to its log ("det log", kept by the Heltec).
+class RecordingLog : public evlog::EventSink {
+public:
+  struct Entry {
+    uint8_t kind;
+    std::string text;
+    uint32_t age_millis;
+  };
+  std::vector<Entry> entries;
+  void record(uint8_t kind, const char* text, uint32_t age_millis) override {
+    entries.push_back({ kind, text, age_millis });
+  }
+  std::vector<Entry> ofKind(uint8_t kind) const {
+    std::vector<Entry> found;
+    for (const Entry& entry : entries) {
+      if (entry.kind == kind) {
+        found.push_back(entry);
+      }
+    }
+    return found;
+  }
+};
 
 /* ------------------------------ frames of made-up drones ------------------------------ */
 
@@ -298,17 +302,17 @@ struct Rig {
   FakePosition position;
   FakeClock clock;
   std::vector<det::Track> tracks;
-  std::vector<det::LogEntry> log;
   det::Tracker tracker;
   DetectorModule detector;
   CommandChannel channel;
+  RecordingLog events;
   uint32_t now;
   uint32_t clock_millis = 0;   // the part of a second the clock has run since its last tick
 
   explicit Rig(FakeStore& shared_store, uint32_t boot_time = 1000)
-      : store(shared_store), tracks(det::TRACK_CAPACITY), log(det::LOG_CAPACITY),
-        tracker(tracks.data(), det::TRACK_CAPACITY, log.data(), det::LOG_CAPACITY),
+      : store(shared_store), tracks(det::TRACK_CAPACITY), tracker(tracks.data(), det::TRACK_CAPACITY),
         detector(backend, shared_store, tracker, position, clock), channel(sink, 154), now(boot_time) {
+    detector.attachEventLog(events);
     detector.begin();
     channel.addModule(&detector);
     channel.loop(now);
@@ -663,7 +667,7 @@ TEST(Detector, CommandParsingIsForgiving) {
   EXPECT_EQ(rig.run("det autostart maybe"), "Usage: det autostart on|off");
   EXPECT_EQ(rig.run("det frobnicate"),
             "Usage: det [on|off|list|log|ch|stats|selftest] | det autostart|wifi|ble|possible on|off | "
-            "det update <s>|off | det ignore [n|clear] | det log [all|clear]");
+            "det update <s>|off | det ignore [n|clear] | det log [n|day]");
   EXPECT_EQ(rig.run("detect"), "Unknown command 'detect'. Send 'help'.");
 }
 
@@ -674,7 +678,7 @@ TEST(Detector, HelpListsTheCommands) {
   std::string help = rig.run("help");
   EXPECT_NE(help.find("det - detection state; det on|off"), std::string::npos);
   EXPECT_NE(help.find("det list [n] - drones heard now"), std::string::npos);
-  EXPECT_NE(help.find("det log [all|clear] - past detections"), std::string::npos);
+  EXPECT_NE(help.find("det log [n|day|clear] - past detections"), std::string::npos);
   EXPECT_NE(help.find("det autostart on|off; det update <s>|off"), std::string::npos);
 }
 
@@ -843,8 +847,9 @@ TEST(DetectorTracking, AnnouncedWithoutIdentifierThenRecognised) {
   rig.advance(100);
   EXPECT_EQ(rig.sink.alerts().size(), 1u);   // same drone: no second "new drone" alert
   EXPECT_EQ(rig.run("det list"), "1. TEST1234567890ABCDEF height 85 m, rssi -61, 0s ago");
-  EXPECT_EQ(rig.tracker.logCount(), 1);
-  EXPECT_NE(rig.run("det log").find("TEST1234567890ABCDEF, still here"), std::string::npos);
+  std::vector<RecordingLog::Entry> begins = rig.events.ofKind(evlog::EVENT_BEGINS);
+  ASSERT_EQ(begins.size(), 1u);   // one drone, logged once: as it was announced
+  EXPECT_EQ(begins[0].text.rfind("DRONE noID-FFDD41", 0), 0u);
 }
 
 TEST(DetectorTracking, TwoDronesAreKeptApart) {
@@ -929,7 +934,15 @@ TEST(DetectorAlerts, DroneThatGoesSilentIsReportedLost) {
 
   rig.hearBeaconFor(2000);                          // it comes back: a new detection
   EXPECT_EQ(rig.sink.alerts().size(), 3u);
-  EXPECT_EQ(rig.tracker.logCount(), 2);
+  // in the log: its beginning, its end (the text of the alert, dated to its last frame), the new beginning
+  ASSERT_EQ(rig.events.entries.size(), 4u);
+  EXPECT_EQ(rig.events.entries[0].text, "Detect ON");
+  EXPECT_EQ(rig.events.entries[1].kind, evlog::EVENT_BEGINS);
+  EXPECT_EQ(rig.events.entries[1].text, rig.sink.alerts()[0]);
+  EXPECT_EQ(rig.events.entries[2].kind, evlog::EVENT_OVER);
+  EXPECT_EQ(rig.events.entries[2].text, "DRONE TEST1234567890ABCDEF lost after 29s, closest 300 m");
+  EXPECT_GE(rig.events.entries[2].age_millis, det::LOST_AFTER_MILLIS);
+  EXPECT_EQ(rig.events.entries[3].kind, evlog::EVENT_BEGINS);
 }
 
 TEST(DetectorAlerts, NoMoreThanSixAlertsPerMinute) {
@@ -997,7 +1010,12 @@ TEST(DetectorTracking, SwitchingOffForgetsDronesWithoutLostAlerts) {
   rig.wait(det::LOST_AFTER_MILLIS + 5000);
   EXPECT_EQ(rig.sink.alerts().size(), 1u);
   EXPECT_EQ(rig.run("det list"), "No drones: detection is OFF");
-  EXPECT_NE(rig.run("det log").find("TEST1234567890ABCDEF for 4s"), std::string::npos);   // the log remembers
+  // the log has it as not followed further, and that detection was switched off
+  std::vector<RecordingLog::Entry> stopped = rig.events.ofKind(evlog::EVENT_INTERRUPTED);
+  ASSERT_EQ(stopped.size(), 1u);
+  EXPECT_EQ(stopped[0].text.rfind("DRONE TEST1234567890ABCDEF: ", 0), 0u) << stopped[0].text;
+  EXPECT_NE(stopped[0].text.find("(not followed further: det off)"), std::string::npos) << stopped[0].text;
+  EXPECT_EQ(rig.events.entries.back().text, "Detect OFF");
 }
 
 TEST(DetectorTracking, FramesAreNotFetchedWhileDetectionIsOff) {
@@ -1052,49 +1070,6 @@ TEST(DetectorCommands, ListAndDetails) {
   EXPECT_EQ(rig.run("det list x"), "No drone number x (see 'det list')");
 }
 
-TEST(DetectorCommands, LogShowsPastDetectionsNewestFirst) {
-  FakeStore store;
-  Rig rig(store);
-  rig.position.set(OWN_LAT_E7, OWN_LON_E7);
-  rig.run("det update off");
-  EXPECT_EQ(rig.run("det log"), "No detections yet");
-  rig.run("det on");
-
-  for (int i = 0; i < 7; i++) {                     // seven drones, one after another
-    rig.hearBeaconFor(4000, "TEST-LOG-" + std::to_string(i), (uint8_t)i);
-    rig.wait(det::LOST_AFTER_MILLIS + 6000, 2000);  // gone, and the minute for alerts is over too
-  }
-  rig.hearBeaconFor(2000, "TEST-LOG-NOW", 0x20);    // an eighth one is here right now
-
-  std::string log = rig.run("det log");
-  EXPECT_EQ(log.rfind("1s ago TEST-LOG-NOW, still here, closest 300 m\n", 0), 0u);
-  EXPECT_NE(log.find("TEST-LOG-6 for 3s, closest 300 m"), std::string::npos);
-  EXPECT_EQ(log.find("TEST-LOG-2"), std::string::npos);            // five lines by default
-  EXPECT_NE(log.find("+3 older, use 'det log all'"), std::string::npos);
-
-  std::string all = rig.run("det log all");
-  EXPECT_NE(all.find("TEST-LOG-0 for 3s"), std::string::npos);
-  EXPECT_LT(all.find("TEST-LOG-5"), all.find("TEST-LOG-4"));       // newest first
-  EXPECT_EQ(rig.tracker.logCount(), 8);
-}
-
-TEST(DetectorCommands, LogKeepsTheLatestTwentyDetections) {
-  FakeStore store;
-  Rig rig(store);
-  rig.run("det update off");
-  rig.run("det on");
-
-  for (int i = 0; i < det::LOG_CAPACITY + 5; i++) {
-    rig.hearBeaconFor(1000, "TEST-MANY-" + std::to_string(i), (uint8_t)i);
-    rig.wait(det::LOST_AFTER_MILLIS + 12000, 3000);
-  }
-  EXPECT_EQ(rig.tracker.logCount(), det::LOG_CAPACITY);
-  std::string all = rig.run("det log all");
-  EXPECT_EQ(all.find("TEST-MANY-4 "), std::string::npos);          // the oldest five fell out
-  EXPECT_NE(all.find("TEST-MANY-5 "), std::string::npos);
-  EXPECT_NE(all.find("TEST-MANY-24 "), std::string::npos);
-}
-
 TEST(DetectorCommands, SelfTestRunsTheWholePathAndLeavesNoTrace) {
   FakeStore store;
   Rig rig(store);
@@ -1112,7 +1087,6 @@ TEST(DetectorCommands, SelfTestRunsTheWholePathAndLeavesNoTrace) {
   EXPECT_EQ(rig.detector.decodedFrames(), 0u);
   EXPECT_EQ(rig.detector.rejectedFrames(), 0u);
   EXPECT_EQ(rig.tracker.visibleCount(), 0);
-  EXPECT_EQ(rig.tracker.logCount(), 0);
   EXPECT_TRUE(rig.sink.alerts().empty());           // the sample alert is part of the answer, not an alert
 
   // with real data present, the self-test must not disturb it
@@ -1373,9 +1347,8 @@ TEST(PossibleDrones, OrdinaryNetworksLeaveNoTrace) {
 
   EXPECT_TRUE(rig.sink.alerts().empty());
   EXPECT_EQ(rig.tracker.visibleCount(), 0);
-  EXPECT_EQ(rig.tracker.logCount(), 0);
   EXPECT_EQ(rig.run("det list"), "No drones heard now");
-  EXPECT_EQ(rig.run("det log"), "No detections yet");
+  EXPECT_EQ(rig.events.entries.size(), 1u);   // "Detect ON", nothing else
   EXPECT_EQ(rig.detector.rejectedFrames(), 0u);
 }
 
@@ -1460,7 +1433,9 @@ TEST(PossibleDrones, NetworkThatGoesSilentIsReportedLost) {
   ASSERT_EQ(rig.sink.alerts().size(), 2u);
   EXPECT_EQ(rig.sink.alerts()[1], "POSSIBLE DRONE \"TELLO-5A3F21\" lost after 49s, strongest rssi -50");
   EXPECT_EQ(rig.tracker.visibleCount(), 0);
-  EXPECT_EQ(rig.run("det log"), "2m 20s ago possible \"TELLO-5A3F21\" for 49s");
+  std::vector<RecordingLog::Entry> overs = rig.events.ofKind(evlog::EVENT_OVER);
+  ASSERT_EQ(overs.size(), 1u);
+  EXPECT_EQ(overs[0].text, "POSSIBLE DRONE \"TELLO-5A3F21\" lost after 49s, strongest rssi -50");
 }
 
 TEST(PossibleDrones, ListDetailsAndLogMarkThemClearly) {
@@ -1483,9 +1458,11 @@ TEST(PossibleDrones, ListDetailsAndLogMarkThemClearly) {
   EXPECT_EQ(rig.run("det list 3"), "possible drone: hidden WiFi (maker Parrot)\n"
                                    "A0:14:3D:01:02:03 ch 1, rssi -70, strongest -70\n"
                                    "tracked 0s, last 5s ago");
-  EXPECT_EQ(rig.run("det log"), "5s ago possible hidden A0:14:3D:01:02:03, still here\n"
-                                "5s ago possible \"TELLO-5A3F21\", still here\n"
-                                "5s ago TEST1234567890ABCDEF, still here");
+  std::vector<RecordingLog::Entry> begins = rig.events.ofKind(evlog::EVENT_BEGINS);
+  ASSERT_EQ(begins.size(), 3u);
+  EXPECT_EQ(begins[0].text.rfind("DRONE TEST1234567890ABCDEF", 0), 0u);
+  EXPECT_EQ(begins[1].text.rfind("POSSIBLE DRONE: WiFi \"TELLO-5A3F21\"", 0), 0u) << begins[1].text;
+  EXPECT_EQ(begins[2].text.rfind("POSSIBLE DRONE: hidden WiFi A0:14:3D:01:02:03", 0), 0u) << begins[2].text;
   EXPECT_NE(rig.run("det").find("now: 1 drone, 2 possible | alerts: 3"), std::string::npos);
 }
 
@@ -1640,8 +1617,12 @@ TEST(PossibleDrones, PossibleDroneThatIdentifiesItselfBecomesADrone) {
 
   rig.hearNetworkFor(5000, networkFrame("TELLO-5A3F21"));     // its network no longer counts separately
   EXPECT_EQ(rig.tracker.visibleCount(), 1);
-  EXPECT_EQ(rig.run("det log"), "5s ago TEST1234567890ABCDEF, still here\n"
-                                "9s ago possible \"TELLO-5A3F21\" for 4s");
+  // in the log: the possible drone, its end as such, the drone
+  ASSERT_EQ(rig.events.entries.size(), 4u);
+  EXPECT_EQ(rig.events.entries[1].text.rfind("POSSIBLE DRONE: WiFi \"TELLO-5A3F21\"", 0), 0u);
+  EXPECT_EQ(rig.events.entries[2].kind, evlog::EVENT_OVER);
+  EXPECT_EQ(rig.events.entries[2].text, "POSSIBLE DRONE \"TELLO-5A3F21\" is a drone with Remote ID");
+  EXPECT_EQ(rig.events.entries[3].text.rfind("DRONE TEST1234567890ABCDEF (RID WiFi)", 0), 0u);
 }
 
 TEST(PossibleDrones, BackSoonAfterLostIsTrackedButReportedOnlyAfterAQuietMinute) {
@@ -1894,257 +1875,6 @@ TEST(IgnoreList, RoundTripAndDamagedData) {
 
 /* ---------------------------------- the log in flash ---------------------------------- */
 
-TEST(SavedLog, DetectionsSurviveARestart) {
-  FakeStore store;
-  {
-    Rig rig(store);
-    rig.clock.epoch = SOME_MORNING;
-    rig.position.set(OWN_LAT_E7, OWN_LON_E7);
-    rig.run("det update off");
-    rig.run("det on");
-    rig.hearBeaconFor(30000);                                 // a drone for half a minute ...
-    rig.wait(det::LOST_AFTER_MILLIS + 1000);
-    rig.hearNetworkFor(20000, networkFrame("TELLO-5A3F21"));  // ... and later a possible one
-    rig.wait(det::LOST_AFTER_MILLIS + det::LOG_SAVE_INTERVAL_MILLIS);
-    ASSERT_EQ(rig.run("det log"), "2m 19s ago possible \"TELLO-5A3F21\" for 19s\n"
-                                  "4m 20s ago TEST1234567890ABCDEF for 29s, closest 300 m");
-    EXPECT_GE(store.log_saves, 2);
-  }
-  int saves_before_restart = store.log_saves;
-
-  Rig rig(store);                         // power cut and restart; one hour passes before anybody looks
-  rig.clock.epoch = SOME_MORNING + 3600;
-  // first heard 122 s and 1 s after the first start
-  EXPECT_EQ(rig.run("det log"), "57m 58s ago possible \"TELLO-5A3F21\" for 19s\n"
-                                "59m 59s ago TEST1234567890ABCDEF for 29s, closest 300 m");
-  EXPECT_EQ(rig.tracker.visibleCount(), 0);
-  EXPECT_TRUE(rig.sink.alerts().empty());
-  rig.wait(2 * det::LOG_SAVE_INTERVAL_MILLIS);
-  EXPECT_EQ(store.log_saves, saves_before_restart);   // reading it back is not a change
-}
-
-TEST(SavedLog, WithoutASetClockTheAgeIsNotInvented) {
-  FakeStore store;
-  {
-    Rig rig(store);                       // the clock was never set
-    rig.run("det update off");
-    rig.run("det on");
-    rig.hearNetworkFor(20000, networkFrame("TELLO-5A3F21"));
-    rig.wait(det::LOST_AFTER_MILLIS + det::LOG_SAVE_INTERVAL_MILLIS);
-  }
-  {
-    Rig rig(store);
-    rig.clock.epoch = SOME_MORNING;       // set now, but it was not when the entry was made
-    EXPECT_EQ(rig.run("det log"), "before restart: possible \"TELLO-5A3F21\" for 19s");
-  }
-
-  FakeStore second_store;
-  {
-    Rig rig(second_store);
-    rig.clock.epoch = SOME_MORNING;       // set when the entry was made ...
-    rig.run("det update off");
-    rig.run("det on");
-    rig.hearNetworkFor(20000, networkFrame("TELLO-5A3F21"));
-    rig.wait(det::LOST_AFTER_MILLIS + det::LOG_SAVE_INTERVAL_MILLIS);
-  }
-  Rig rig(second_store);                  // ... but not yet after the restart
-  EXPECT_EQ(rig.run("det log"), "before restart: possible \"TELLO-5A3F21\" for 19s");
-  rig.clock.epoch = SOME_MORNING + 7200;  // the app connects and sets it
-  EXPECT_EQ(rig.run("det log"), "1h 59m ago possible \"TELLO-5A3F21\" for 19s");
-}
-
-TEST(SavedLog, ClockSetAfterTheDetectionStillDatesIt) {
-  FakeStore store;
-  {
-    Rig rig(store);
-    rig.run("det update off");
-    rig.run("det on");
-    rig.hearNetworkFor(20000, networkFrame("TELLO-5A3F21"));  // heard while the clock was not set
-    rig.clock.epoch = SOME_MORNING;                           // then the GPS gets a fix
-    rig.wait(det::LOST_AFTER_MILLIS + det::LOG_SAVE_INTERVAL_MILLIS);
-  }
-  Rig rig(store);
-  rig.clock.epoch = SOME_MORNING + 3600;
-  EXPECT_EQ(rig.run("det log"), "1h 00m ago possible \"TELLO-5A3F21\" for 19s");
-}
-
-TEST(SavedLog, DroneStillThereAtThePowerCutIsKeptWithWhatWasKnown) {
-  FakeStore store;
-  {
-    Rig rig(store);
-    rig.clock.epoch = SOME_MORNING;
-    rig.run("det update 60");
-    rig.run("det on");
-    rig.hearBeaconFor(200000);            // announced, three updates; then the power fails
-    EXPECT_NE(rig.run("det log").find("still here"), std::string::npos);
-  }
-  Rig rig(store);
-  rig.clock.epoch = SOME_MORNING + 600;
-  // as of the last write, which followed the third update
-  EXPECT_EQ(rig.run("det log"), "9m 59s ago TEST1234567890ABCDEF for 3m 02s");
-}
-
-TEST(SavedLog, IsWrittenOnlyWhenItChangesAndNotTooOften) {
-  FakeStore store;
-  Rig rig(store);
-  rig.run("det update off");
-  rig.run("det on");
-
-  rig.wait(300000);
-  EXPECT_EQ(store.log_saves, 0);          // nothing detected, nothing written
-
-  rig.backend.receiveNetwork(networkFrame("TELLO-5A3F21"));
-  rig.advance(100);
-  EXPECT_EQ(store.log_saves, 0);          // a moment is left for events that come together
-  rig.hearNetworkFor(det::LOG_SAVE_DELAY_MILLIS + 1000, networkFrame("TELLO-5A3F21"));
-  EXPECT_EQ(store.log_saves, 1);
-
-  // a busy time: eight more networks come and go within half a minute
-  for (int i = 0; i < 8; i++) {
-    Address address = { { 0x60, 0x60, 0x1F, 0x00, 0x01, (uint8_t)i } };
-    rig.backend.receiveNetwork(networkFrame("TELLO-00000" + std::to_string(i), address));
-    rig.advance(2000);
-  }
-  EXPECT_EQ(store.log_saves, 1);          // still inside the interval
-  rig.wait(det::LOG_SAVE_INTERVAL_MILLIS);
-  EXPECT_EQ(store.log_saves, 2);          // one write for all of them
-
-  rig.wait(det::LOST_AFTER_MILLIS + 2 * det::LOG_SAVE_INTERVAL_MILLIS);   // all of them gone and written
-  rig.hearBeaconFor(60000);               // a drone appears and stays
-  int saves_after_it_appeared = store.log_saves;
-  rig.hearBeaconFor(120000);              // frames alone change nothing worth keeping
-  EXPECT_EQ(store.log_saves, saves_after_it_appeared);
-}
-
-TEST(SavedLog, SwitchingDetectionOffSavesTheEndOfOpenEntries) {
-  FakeStore store;
-  {
-    Rig rig(store);
-    rig.clock.epoch = SOME_MORNING;
-    rig.run("det update off");
-    rig.run("det on");
-    rig.hearNetworkFor(40000, networkFrame("TELLO-5A3F21"));
-    rig.run("det off");
-    rig.wait(det::LOG_SAVE_INTERVAL_MILLIS);   // detection is off, the log is still written
-  }
-  Rig rig(store);
-  rig.clock.epoch = SOME_MORNING + 600;
-  EXPECT_EQ(rig.run("det log"), "9m 59s ago possible \"TELLO-5A3F21\" for 39s");
-}
-
-TEST(SavedLog, CanBeCleared) {
-  FakeStore store;
-  {
-    Rig rig(store);
-    rig.run("det update off");
-    rig.run("det on");
-    rig.hearNetworkFor(20000, networkFrame("TELLO-5A3F21"));
-    rig.wait(det::LOST_AFTER_MILLIS + det::LOG_SAVE_INTERVAL_MILLIS);
-    EXPECT_EQ(rig.run("det log clear"), "Log cleared");
-    EXPECT_EQ(rig.run("det log"), "No detections yet");
-    rig.wait(det::LOG_SAVE_INTERVAL_MILLIS);
-  }
-  Rig rig(store);
-  EXPECT_EQ(rig.run("det log"), "No detections yet");
-}
-
-TEST(SavedLog, NewDetectionsFollowTheRestoredOnes) {
-  FakeStore store;
-  {
-    Rig rig(store);
-    rig.clock.epoch = SOME_MORNING;
-    rig.run("det update off");
-    rig.run("det on");
-    rig.hearNetworkFor(20000, networkFrame("TELLO-5A3F21"));
-    rig.wait(det::LOST_AFTER_MILLIS + det::LOG_SAVE_INTERVAL_MILLIS);
-  }
-  Rig rig(store);
-  rig.clock.epoch = SOME_MORNING + 3600;
-  rig.run("det update off");
-  rig.run("det on");
-  rig.backend.receive(det::TRANSPORT_WIFI, wifiBeacon());
-  rig.advance(100);
-  EXPECT_EQ(rig.run("det log"), "0s ago TEST1234567890ABCDEF, still here\n"
-                                "59m 59s ago possible \"TELLO-5A3F21\" for 19s");
-
-  // twenty new detections push the old one out, as before
-  for (int i = 0; i < det::LOG_CAPACITY; i++) {
-    rig.backend.receive(det::TRANSPORT_WIFI, wifiBeacon("TEST-LOG-" + std::to_string(i)), (uint8_t)(0x20 + i));
-    rig.wait(det::LOST_AFTER_MILLIS + 11000);
-  }
-  EXPECT_EQ(rig.run("det log all").find("TELLO-5A3F21"), std::string::npos);
-}
-
-TEST(SavedLog, DamagedDataGivesAnEmptyLog) {
-  FakeStore store;
-  {
-    Rig rig(store);
-    rig.clock.epoch = SOME_MORNING;
-    rig.run("det update off");
-    rig.run("det on");
-    rig.hearNetworkFor(20000, networkFrame("TELLO-5A3F21"));
-    rig.wait(det::LOST_AFTER_MILLIS + det::LOG_SAVE_INTERVAL_MILLIS);
-  }
-  ASSERT_EQ(store.stored_log.size(), det::LOG_BLOB_HEADER_SIZE + det::LOG_BLOB_ENTRY_SIZE);
-  const Bytes good = store.stored_log;
-
-  auto logAfterRestart = [&store](const Bytes& data) {
-    store.stored_log = data;
-    Rig rig(store);
-    return rig.run("det log");
-  };
-  EXPECT_NE(logAfterRestart(good), "No detections yet");
-
-  Bytes cut(good.begin(), good.end() - 1);
-  EXPECT_EQ(logAfterRestart(cut), "No detections yet");
-  Bytes wrong_magic = good;
-  wrong_magic[0] = 'X';
-  EXPECT_EQ(logAfterRestart(wrong_magic), "No detections yet");
-  Bytes too_many = good;
-  too_many[3] = det::LOG_CAPACITY + 1;
-  EXPECT_EQ(logAfterRestart(too_many), "No detections yet");
-  Bytes bad_label = good;
-  bad_label[det::LOG_BLOB_HEADER_SIZE + 16 + 2] = 0x07;
-  EXPECT_EQ(logAfterRestart(bad_label), "No detections yet");
-  Bytes endless_label = good;
-  for (size_t i = det::LOG_BLOB_HEADER_SIZE + 16; i < endless_label.size(); i++) {
-    endless_label[i] = 'x';
-  }
-  EXPECT_EQ(logAfterRestart(endless_label), "No detections yet");
-
-  uint32_t state = 4242;                  // random bytes never crash and never show nonsense
-  for (int round = 0; round < 2000; round++) {
-    Bytes noise = good;
-    for (int k = 0; k < 4; k++) {
-      state = state * 1664525u + 1013904223u;
-      noise[(state >> 8) % noise.size()] = (uint8_t)(state >> 24);
-    }
-    store.stored_log = noise;
-    Rig rig(store);
-    std::string shown = rig.run("det log");
-    for (char c : shown) {
-      ASSERT_TRUE(c == '\n' || (c >= 0x20 && c < 0x7F)) << "round " << round;
-    }
-  }
-}
-
-TEST(SavedLog, StorageFailureIsVisible) {
-  FakeStore store;
-  Rig rig(store);
-  rig.run("det update off");
-  rig.run("det on");
-  store.can_save = false;
-  rig.hearNetworkFor(10000, networkFrame("TELLO-5A3F21"));
-  EXPECT_NE(rig.run("det").find("\nlog NOT saved: storage error"), std::string::npos);
-
-  store.can_save = true;                  // the next change is written again
-  rig.wait(det::LOST_AFTER_MILLIS + det::LOG_SAVE_INTERVAL_MILLIS);
-  EXPECT_EQ(rig.run("det").find("log NOT saved"), std::string::npos);
-  EXPECT_EQ(store.log_saves, 1);
-}
-
-/* -------------------------------------- settings -------------------------------------- */
-
 TEST(DetectorSettings, RoundTrip) {
   const uint16_t intervals[] = { 0, 10, 60, 3600 };
   for (int bits = 0; bits < 16; bits++) {
@@ -2332,28 +2062,28 @@ TEST(DetectorHandover, APausedDetectorNeitherListensNorStartsByItselfNorTakesCom
   EXPECT_EQ(rig.sink.alerts()[0], "Detect started: wifi scanning, ble scanning");   // (no "after reboot")
 }
 
-TEST(DetectorHandover, PausingStopsTheRadioAndWritesTheLogAtOnce) {
+TEST(DetectorHandover, PausingStopsTheRadioAndLogsWhatIsStillHeard) {
   FakeStore store;
   Rig rig(store);
   rig.run("det on");
   rig.hearBeaconFor(4000);
-  ASSERT_EQ(rig.tracker.logCount(), 1);
-  int log_saves = store.log_saves;
+  ASSERT_EQ(rig.events.ofKind(evlog::EVENT_BEGINS).size(), 1u);
   EXPECT_TRUE(rig.detector.wantsToWork());
 
   rig.detector.pause();
   EXPECT_FALSE(rig.backend.wifi_on);
   EXPECT_FALSE(rig.backend.ble_on);
-  EXPECT_EQ(store.log_saves, log_saves + 1);   // the entry was closed and written, without the usual delays
+  std::vector<RecordingLog::Entry> stopped = rig.events.ofKind(evlog::EVENT_INTERRUPTED);
+  ASSERT_EQ(stopped.size(), 1u);
+  EXPECT_NE(stopped[0].text.find("(not followed further: the work moved to the other board)"), std::string::npos);
+  size_t logged = rig.events.entries.size();
   rig.advance(120000);
-  EXPECT_EQ(store.log_saves, log_saves + 1);   // and nothing is written while paused
+  EXPECT_EQ(rig.events.entries.size(), logged);   // nothing while paused
 
   rig.detector.resume(false);   // the other board had it switched off
   rig.advance(60000);
   EXPECT_FALSE(rig.detector.isRunning());
   EXPECT_FALSE(rig.detector.wantsToWork());
-  EXPECT_EQ(rig.tracker.logCount(), 1);   // read back from the store
-  EXPECT_NE(rig.run("det log").find("TEST1234567890ABCDEF for "), std::string::npos);
 }
 
 TEST(DetectorHandover, ResumingTakesWhatIsStoredNowAndAutostartIsOnlyAboutARestart) {
@@ -2364,7 +2094,6 @@ TEST(DetectorHandover, ResumingTakesWhatIsStoredNowAndAutostartIsOnlyAboutAResta
 
   store.stored.update_secs = 300;   // the other board changed the settings meanwhile
   store.stored.autostart = true;
-  store.stored_log.clear();
   rig.detector.resume(false);
   EXPECT_EQ(rig.detector.settings().update_secs, 300);
   EXPECT_TRUE(rig.detector.settings().autostart);
@@ -2388,4 +2117,77 @@ TEST(DetectorHandover, AFailedStartAfterTakingOverIsToldAndTheWishStays) {
   EXPECT_TRUE(rig.detector.wantsToWork());   // another board may be able to
   rig.run("det off");
   EXPECT_FALSE(rig.detector.wantsToWork());
+}
+
+
+/* ------------------------------------------ det log ------------------------------------------ */
+
+TEST(DetectorLog, ADroneHeldBackByTheAlertLimitIsLoggedAllTheSame) {
+  FakeStore store;
+  Rig rig(store);
+  cmdch::AlertBudget spent;
+  for (int i = 0; i < cmdch::ALERTS_PER_MINUTE; i++) {
+    spent.allow(rig.now);
+  }
+  rig.detector.shareAlertBudget(spent);
+  rig.run("det on");
+  rig.hearBeaconFor(3000);
+  EXPECT_TRUE(rig.sink.alerts().empty());   // no alert yet
+  std::vector<RecordingLog::Entry> begins = rig.events.ofKind(evlog::EVENT_BEGINS);
+  ASSERT_EQ(begins.size(), 1u);
+  EXPECT_EQ(begins[0].text.rfind("DRONE TEST1234567890ABCDEF", 0), 0u);
+  EXPECT_LT(begins[0].age_millis, 1000u);   // dated to its first frame (a full beacon is a detection at once)
+  rig.wait(det::ALERT_WINDOW_MILLIS);
+  rig.hearBeaconFor(2000);
+  EXPECT_EQ(rig.sink.alerts().size(), 1u);   // the alert comes once the limit lets it
+  EXPECT_EQ(rig.events.ofKind(evlog::EVENT_BEGINS).size(), 1u);   // and the log has it once
+}
+
+TEST(DetectorLog, AnEntryHasTheWholeAlertAndAnUpdateIsNotLogged) {
+  FakeStore store;
+  Rig rig(store);
+  rig.position.set(OWN_LAT_E7, OWN_LON_E7);
+  rig.run("det update 10");
+  rig.run("det on");
+  rig.hearBeaconFor(30000);
+  ASSERT_GE(rig.sink.alerts().size(), 2u);   // the first alert and updates
+  std::vector<RecordingLog::Entry> begins = rig.events.ofKind(evlog::EVENT_BEGINS);
+  ASSERT_EQ(begins.size(), 1u);
+  EXPECT_EQ(begins[0].text, rig.sink.alerts()[0]);   // all three lines
+  EXPECT_NE(begins[0].text.find("\n"), std::string::npos);
+  EXPECT_EQ(rig.events.entries.size(), 2u);   // "Detect ON" and the beginning, no updates
+}
+
+TEST(DetectorLog, PossibleDronesSwitchedOffAndIgnoredOnesAreLoggedAsEnded) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+  rig.hearNetworkFor(3000, networkFrame("TELLO-5A3F21"));
+  rig.backend.receive(det::TRANSPORT_WIFI, wifiBeacon());
+  rig.advance(100);
+  rig.wait(3000);
+  ASSERT_EQ(rig.events.ofKind(evlog::EVENT_BEGINS).size(), 2u);
+
+  rig.run("det possible off");   // the drone with Remote ID is not touched
+  std::vector<RecordingLog::Entry> stopped = rig.events.ofKind(evlog::EVENT_INTERRUPTED);
+  ASSERT_EQ(stopped.size(), 1u);
+  EXPECT_EQ(stopped[0].text.rfind("POSSIBLE DRONE \"TELLO-5A3F21\"", 0), 0u) << stopped[0].text;
+  EXPECT_NE(stopped[0].text.find("(not followed further: possible drones off)"), std::string::npos);
+
+  rig.run("det possible on");
+  rig.hearNetworkFor(3000, networkFrame("TELLO-777777", PHONE_HOTSPOT));
+  ASSERT_EQ(rig.events.ofKind(evlog::EVENT_BEGINS).size(), 3u);
+  size_t overs = rig.events.ofKind(evlog::EVENT_OVER).size();
+  std::string answer = rig.run("det ignore 1");
+  ASSERT_EQ(answer.rfind("Ignoring", 0), 0u) << answer << "\n" << rig.run("det list");
+  EXPECT_EQ(rig.events.ofKind(evlog::EVENT_OVER).size(), overs + 1);   // its end, as far as the log goes
+}
+
+TEST(DetectorLog, TheSelfTestLogsNothing) {
+  FakeStore store;
+  Rig rig(store);
+  rig.run("det on");
+  size_t logged = rig.events.entries.size();
+  rig.run("det selftest");
+  EXPECT_EQ(rig.events.entries.size(), logged);
 }

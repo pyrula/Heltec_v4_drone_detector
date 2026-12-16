@@ -87,7 +87,7 @@ start).
 | `ping`, `status` | check of the channel; versions of the module and of MeshCore, what is switched on (LoRa, `det`, `guard`), the last restart and the run before it, battery, radio, counters, saves, memory |
 | `testalert [s]` | a trial alert after the given time |
 | `det`, `det on\|off` | state of drone detection; switching it on and off |
-| `det list [n]`, `det log [all\|clear]` | drones heard now; earlier detections |
+| `det list [n]`, `det log [n\|day\|clear]` | drones heard now; the log of detections, kept in flash |
 | `det stats [reset]`, `guard stats [reset]` | the counters, kept across restarts until reset; setting them to zero |
 | `det autostart on\|off`, `det update <s>\|off` | start after a restart; interval of updates about a drone |
 | `det possible on\|off`, `det ignore [n\|clear]` | networks that look like a drone; the ignore list |
@@ -116,7 +116,7 @@ the detection. An ESP32-C5 board wired to it takes the detection over:
 - the same `det` and `guard` run on the unit, so commands, answers and alerts stay the same;
 - the unit listens in the **5 GHz band** and to Bluetooth, the Heltec's radio listens in the
   2.4 GHz band for it: every band is heard more of the time than with one radio;
-- settings, watched networks and the detection log stay on the Heltec;
+- settings, watched networks, the logs and the counters stay on the Heltec;
 - the Heltec finds the unit by itself, **writes its program into it** (the firmware carries it;
   no USB cable to the unit is needed), restarts it when it hangs, switches it off while
   detection is off, and goes on detecting alone when the unit is gone;

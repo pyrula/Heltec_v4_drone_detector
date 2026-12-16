@@ -5305,7 +5305,7 @@ struct LoggedEvent {
   uint32_t age_millis;
 };
 
-class RecordingLog : public guard::EventLog {
+class RecordingLog : public evlog::EventSink {
 public:
   std::vector<LoggedEvent> events;
   void record(uint8_t kind, const char* text, uint32_t age_millis) override {
@@ -5497,14 +5497,14 @@ TEST(GuardLogEvents, TheBeginningAndTheEndOfAnAttackAreLogged) {
   rig.advance(1000);
   rig.radio.hear(HOME, 14);
   rig.advance(1000);
-  std::vector<LoggedEvent> begins = rig.log.ofKind(guard::EVENT_BEGINS);
+  std::vector<LoggedEvent> begins = rig.log.ofKind(evlog::EVENT_BEGINS);
   ASSERT_EQ(begins.size(), 1u);
   EXPECT_EQ(begins[0].text, rig.sink.alerts()[0]);   // what the user was told
   EXPECT_LT(begins[0].age_millis, 1000u);
-  EXPECT_TRUE(rig.log.ofKind(guard::EVENT_OVER).empty());
+  EXPECT_TRUE(rig.log.ofKind(evlog::EVENT_OVER).empty());
 
   rig.advance(guard::ATTACK_MERGE_MILLIS + 1000);   // quiet: over, and no further burst came
-  std::vector<LoggedEvent> overs = rig.log.ofKind(guard::EVENT_OVER);
+  std::vector<LoggedEvent> overs = rig.log.ofKind(evlog::EVENT_OVER);
   ASSERT_EQ(overs.size(), 1u);
   EXPECT_EQ(overs[0].text.find("WIFI ATTACK over: deauth flood on 02:47:55:41:52:44"), 0u) << overs[0].text;
   // dated to its last frame, not to the summary
@@ -5521,10 +5521,10 @@ TEST(GuardLogEvents, AnAttackGoingOnWhenTheGuardIsSwitchedOffIsLoggedAsNotFollow
   rig.advance(1000);
   rig.run("guard off");
   ASSERT_EQ(rig.log.events.size(), 4u);
-  EXPECT_EQ(rig.log.events[0].kind, guard::EVENT_NOTE);
+  EXPECT_EQ(rig.log.events[0].kind, evlog::EVENT_NOTE);
   EXPECT_EQ(rig.log.events[0].text, "Guard ON");
-  EXPECT_EQ(rig.log.events[1].kind, guard::EVENT_BEGINS);
-  EXPECT_EQ(rig.log.events[2].kind, guard::EVENT_INTERRUPTED);
+  EXPECT_EQ(rig.log.events[1].kind, evlog::EVENT_BEGINS);
+  EXPECT_EQ(rig.log.events[2].kind, evlog::EVENT_INTERRUPTED);
   EXPECT_EQ(rig.log.events[2].text.find("WIFI ATTACK not followed further (guard off): deauth flood on 02:47:55:41:52:44"),
             0u)
       << rig.log.events[2].text;
@@ -5538,12 +5538,12 @@ TEST(GuardLogEvents, AnAttackOverButNotSummedUpYetIsLoggedAsOverWhenTheWorkMoves
   rig.advance(1000);
   rig.radio.hear(HOME, 14);
   rig.advance(guard::ATTACK_OVER_MILLIS + 5000);   // over; the summary waits for further bursts
-  ASSERT_TRUE(rig.log.ofKind(guard::EVENT_OVER).empty());
+  ASSERT_TRUE(rig.log.ofKind(evlog::EVENT_OVER).empty());
   rig.guard_module.pause();
-  std::vector<LoggedEvent> overs = rig.log.ofKind(guard::EVENT_OVER);
+  std::vector<LoggedEvent> overs = rig.log.ofKind(evlog::EVENT_OVER);
   ASSERT_EQ(overs.size(), 1u);
   EXPECT_EQ(overs[0].text.find("WIFI ATTACK over: deauth flood"), 0u);
-  EXPECT_TRUE(rig.log.ofKind(guard::EVENT_INTERRUPTED).empty());
+  EXPECT_TRUE(rig.log.ofKind(evlog::EVENT_INTERRUPTED).empty());
 }
 
 TEST(GuardLogEvents, AnAttackHeldBackByTheAlertLimitIsLoggedFromItsFirstFrame) {
@@ -5558,7 +5558,7 @@ TEST(GuardLogEvents, AnAttackHeldBackByTheAlertLimitIsLoggedFromItsFirstFrame) {
   rig.advance(1000);
   rig.radio.hear(HOME, 14);
   rig.advance(guard::ATTACK_OVER_MILLIS + 1000);   // over before an alert could go out
-  std::vector<LoggedEvent> begins = rig.log.ofKind(guard::EVENT_BEGINS);
+  std::vector<LoggedEvent> begins = rig.log.ofKind(evlog::EVENT_BEGINS);
   ASSERT_EQ(begins.size(), 1u);
   EXPECT_GE(begins[0].age_millis, guard::ATTACK_OVER_MILLIS);
 }
@@ -5570,12 +5570,12 @@ TEST(GuardLogEvents, AToolNearbyIsLoggedButNotCountedAsAnAttack) {
   rig.advance(1000);
   rig.radio.hearPwnagotchi(rig.now, numbered(3), "pwny");
   rig.advance(1000);
-  std::vector<LoggedEvent> begins = rig.log.ofKind(guard::EVENT_BEGINS);
+  std::vector<LoggedEvent> begins = rig.log.ofKind(evlog::EVENT_BEGINS);
   ASSERT_EQ(begins.size(), 1u);
   EXPECT_EQ(begins[0].text.find("WIFI TOOL: "), 0u) << begins[0].text;
   EXPECT_EQ(rig.guard_module.total(guard::GUARD_TOTAL_ATTACKS), 0u);
   rig.run("guard off");
-  std::vector<LoggedEvent> stopped = rig.log.ofKind(guard::EVENT_INTERRUPTED);
+  std::vector<LoggedEvent> stopped = rig.log.ofKind(evlog::EVENT_INTERRUPTED);
   ASSERT_EQ(stopped.size(), 1u);
   EXPECT_EQ(stopped[0].text.find("WIFI TOOL not followed further (guard off): "), 0u) << stopped[0].text;
 }
@@ -5591,7 +5591,7 @@ TEST(GuardLogEvents, ARestartOfAWatchedNetworkIsLogged) {
     rig.radio.hearSighting(rig.now, REPEATER, "Home", guard::SECURITY_WPA2, REPEATER_CLOCK, 11, -70);
     rig.advance(500);
   }
-  std::vector<LoggedEvent> restarts = log.ofKind(guard::EVENT_RESTART);
+  std::vector<LoggedEvent> restarts = log.ofKind(evlog::EVENT_RESTART);
   ASSERT_EQ(restarts.size(), 1u);
   EXPECT_EQ(restarts[0].text, "WIFI: watched network \"Home\" restarted (its transmitter 02:47:55:41:52:44 ch 6 started anew)");
   EXPECT_GE(restarts[0].age_millis, guard::RESTART_GATHER_MILLIS);

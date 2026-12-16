@@ -864,7 +864,7 @@ void GuardModule::stop(const char* reason) {
       if (_restarts[i].pending) {
         char text[cmdch::MAX_MESSAGE_LEN];
         restartText(i, text, sizeof(text));
-        logEvent(EVENT_RESTART, text, _now - _restarts[i].first_at);
+        logEvent(evlog::EVENT_RESTART, text, _now - _restarts[i].first_at);
       }
     }
     addWatchingTime();
@@ -1103,7 +1103,7 @@ void GuardModule::logBegin(AttackLife& attack, AttackKind kind) {
   }
   char text[cmdch::MAX_MESSAGE_LEN];
   describe(attack, kind, TEXT_BEGINS, _now, text, sizeof(text));
-  logEvent(EVENT_BEGINS, text, _now - attack.first_frame_at);
+  logEvent(evlog::EVENT_BEGINS, text, _now - attack.first_frame_at);
 }
 
 // An attack the guard stops following: one that was over has its summary logged, one that
@@ -1117,7 +1117,7 @@ void GuardModule::logStopped(AttackLife& attack, AttackKind kind, const char* re
   if (attack.state == INCIDENT_OVER) {
     describe(attack, kind, TEXT_OVER, _now, text, sizeof(text));
     appendBursts(attack, text, sizeof(text));
-    logEvent(EVENT_OVER, text, _now - attack.last_frame_at);
+    logEvent(evlog::EVENT_OVER, text, _now - attack.last_frame_at);
     return;
   }
   char going_on[cmdch::MAX_MESSAGE_LEN];
@@ -1125,7 +1125,7 @@ void GuardModule::logStopped(AttackLife& attack, AttackKind kind, const char* re
   const char* body = strstr(going_on, ": ");
   snprintf(text, sizeof(text), "%s not followed further (%s): %s", kind == TOOL_NEARBY ? "WIFI TOOL" : "WIFI ATTACK",
            reason, body != NULL ? body + 2 : going_on);
-  logEvent(EVENT_INTERRUPTED, text, 0);
+  logEvent(evlog::EVENT_INTERRUPTED, text, 0);
 }
 
 void GuardModule::showList(cmdch::Reply& reply) {
@@ -1209,7 +1209,7 @@ bool GuardModule::handleCommand(const char* command, const char* args, cmdch::Re
       reply.line("Guard is already ON");
     } else if (start()) {
       reply.line("Guard ON: watching WiFi for attacks");
-      logEvent(EVENT_NOTE, "Guard ON", 0);
+      logEvent(evlog::EVENT_NOTE, "Guard ON", 0);
     } else {
       reply.printf("Guard NOT started: wifi unavailable (%s)", _backend.wifiError());
     }
@@ -1218,7 +1218,7 @@ bool GuardModule::handleCommand(const char* command, const char* args, cmdch::Re
     _autostart_pending = false;
     if (_running) {
       stop("guard off");
-      logEvent(EVENT_NOTE, "Guard OFF", 0);
+      logEvent(evlog::EVENT_NOTE, "Guard OFF", 0);
       reply.line("Guard OFF");
     } else {
       reply.line("Guard is already OFF");
@@ -1846,7 +1846,7 @@ void GuardModule::tellRestarts(cmdch::CommandChannel& channel) {
     restartText(i, text, sizeof(text));
     cmdch::Reply message(channel.sink(), channel.maxMessageLen(), false);   // news, not an attack
     message.line(text);
-    logEvent(EVENT_RESTART, text, _now - note.first_at);
+    logEvent(evlog::EVENT_RESTART, text, _now - note.first_at);
     note.pending = false;
     note.told = true;
     note.told_at = _now;
@@ -1931,7 +1931,7 @@ void GuardModule::absorbTools(const ToolReport& report) {
       char text[cmdch::MAX_MESSAGE_LEN];
       describe(_fakes, ATTACK_FAKE_NETWORKS, TEXT_OVER, _now, text, sizeof(text));
       det::appendText(text, sizeof(text), strlen(text), " (followed further as a network flood)");
-      logEvent(EVENT_OVER, text, 0);
+      logEvent(evlog::EVENT_OVER, text, 0);
     }
     memset(&_fakes, 0, sizeof(_fakes));
     return;
@@ -2044,7 +2044,7 @@ void GuardModule::drive(AttackLife& attack, AttackKind kind, cmdch::CommandChann
     }
     channel.alert("%s", text);
     logBegin(attack, kind);   // (logged already, unless it went over in a way not seen above)
-    logEvent(EVENT_OVER, text, silent_for);
+    logEvent(evlog::EVENT_OVER, text, silent_for);
     attack.state = INCIDENT_FREE;
   }
 }
