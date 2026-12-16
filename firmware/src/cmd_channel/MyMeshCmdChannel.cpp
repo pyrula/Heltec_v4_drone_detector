@@ -195,7 +195,7 @@ void MyMesh::deliverCmdChannelText(const char* text, bool notify_ui) {
     frame[i++] = CC_RESP_CODE_CHANNEL_MSG_RECV;
   }
   frame[i++] = (uint8_t)channel_idx;
-  frame[i++] = 0xFF;   // path_len: not a flood packet
+  frame[i++] = 0;      // path_len: made here, no hops (MeshCore's 0xFF for direct packets reads as "63 hops")
   frame[i++] = TXT_TYPE_PLAIN;
   uint32_t timestamp = getRTCClock()->getCurrentTime();
   memcpy(&frame[i], &timestamp, 4);

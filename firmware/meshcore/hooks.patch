@@ -67,10 +67,10 @@ index 06c56a7..5701e92 100644
  }
  
 diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
-index 2ca0c97..34f6c42 100644
+index 2ca0c97..4258e11 100644
 --- a/examples/companion_radio/MyMesh.cpp
 +++ b/examples/companion_radio/MyMesh.cpp
-@@ -1,4 +1,7 @@
+@@ -1,10 +1,16 @@
  #include "MyMesh.h"
 +#ifdef WITH_CMD_CHANNEL
 +extern const size_t MYMESH_SIZE_AS_BUILT = sizeof(MyMesh);   // the module checks it was compiled for the same layout
@@ -78,7 +78,60 @@ index 2ca0c97..34f6c42 100644
  
  #include <Arduino.h> // needed for PlatformIO
  #ifdef ENABLE_WIFI_INTERFACE
-@@ -990,6 +993,9 @@ void MyMesh::begin() {
+ #include <WiFi.h>
+ #endif
+ #include <Mesh.h>
++#if defined(ESP32) && defined(OFFLINE_QUEUE_IN_EXTERNAL_RAM)
++#include <esp_heap_caps.h>
++#endif
+ 
+ #define CMD_APP_START                 1
+ #define CMD_SEND_TXT_MSG              2
+@@ -223,7 +229,10 @@ bool MyMesh::Frame::isChannelMsg() const {
+ }
+ 
+ void MyMesh::addToOfflineQueue(const uint8_t frame[], int len) {
+-  if (offline_queue_len >= OFFLINE_QUEUE_SIZE) {
++  if (offline_queue_capacity == 0) {
++    return;   // begin() has not run, or there was no memory at all
++  }
++  if (offline_queue_len >= offline_queue_capacity) {
+     MESH_DEBUG_PRINTLN("WARN: offline_queue is full!");
+     int pos = 0;
+     while (pos < offline_queue_len) {
+@@ -891,6 +900,8 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
+   _cli_rescue = false;
+   cli_command[0] = 0;
+   offline_queue_len = 0;
++  offline_queue = NULL;
++  offline_queue_capacity = 0;
+   app_target_ver = 0;
+   clearPendingReqs();
+   next_ack_idx = 0;
+@@ -932,6 +943,22 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
+ void MyMesh::begin() {
+   BaseChatMesh::begin();
+ 
++  // The queue of messages the app has not fetched yet: OFFLINE_QUEUE_SIZE frames of ~177 bytes.
++#if defined(ESP32) && defined(BOARD_HAS_PSRAM) && defined(OFFLINE_QUEUE_IN_EXTERNAL_RAM)
++  offline_queue = (Frame*)heap_caps_malloc(sizeof(Frame) * OFFLINE_QUEUE_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++#endif
++  offline_queue_capacity = OFFLINE_QUEUE_SIZE;
++  if (offline_queue == NULL) {
++    offline_queue = (Frame*)malloc(sizeof(Frame) * OFFLINE_QUEUE_SIZE);
++  }
++  if (offline_queue == NULL) {   // not even that: a small queue rather than none
++    offline_queue_capacity = 16;
++    offline_queue = (Frame*)malloc(sizeof(Frame) * offline_queue_capacity);
++  }
++  if (offline_queue == NULL) {
++    offline_queue_capacity = 0;
++  }
++
+   if (!_store->loadMainIdentity(self_id)) {
+     self_id = radio_new_identity(); // create new random identity
+     int count = 0;
+@@ -990,6 +1017,9 @@ void MyMesh::begin() {
    bootstrapRTCfromContacts();
    addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure public channel
    _store->loadChannels(this);
@@ -88,7 +141,7 @@ index 2ca0c97..34f6c42 100644
  
    radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
    radio_driver.setTxPower(_prefs.tx_power_dbm);
-@@ -1042,6 +1048,9 @@ void MyMesh::startInterface(BaseSerialInterface &serial) {
+@@ -1042,6 +1072,9 @@ void MyMesh::startInterface(BaseSerialInterface &serial) {
  }
  
  void MyMesh::handleCmdFrame(size_t len) {
@@ -98,7 +151,7 @@ index 2ca0c97..34f6c42 100644
    if (cmd_frame[0] == CMD_DEVICE_QUERY && len >= 2) { // sent when app establishes connection
      app_target_ver = cmd_frame[1];                    // which version of protocol does app understand
  
-@@ -1177,6 +1186,10 @@ void MyMesh::handleCmdFrame(size_t len) {
+@@ -1177,6 +1210,10 @@ void MyMesh::handleCmdFrame(size_t len) {
  
      if (txt_type != TXT_TYPE_PLAIN) {
        writeErrFrame(ERR_CODE_UNSUPPORTED_CMD);
@@ -109,7 +162,7 @@ index 2ca0c97..34f6c42 100644
      } else {
        ChannelDetails channel;
        bool success = getChannel(channel_idx, channel);
-@@ -2604,6 +2617,9 @@ void MyMesh::loop() {
+@@ -2604,6 +2641,9 @@ void MyMesh::loop() {
      checkCLIRescueCmd();
  #endif
    }
@@ -120,7 +173,7 @@ index 2ca0c97..34f6c42 100644
    // is there are pending dirty contacts write needed?
    if (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) {
 diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
-index 28694b8..8da42cd 100644
+index 28694b8..431d429 100644
 --- a/examples/companion_radio/MyMesh.h
 +++ b/examples/companion_radio/MyMesh.h
 @@ -191,6 +191,20 @@ public:
@@ -144,6 +197,18 @@ index 28694b8..8da42cd 100644
  private:
    void writeOKFrame();
    void writeErrFrame(uint8_t err_code);
+@@ -251,7 +265,10 @@ private:
+     bool isChannelMsg() const;
+   };
+   int offline_queue_len;
+-  Frame offline_queue[OFFLINE_QUEUE_SIZE];
++  // Allocated by begin(): in external RAM when the board has it, so that the internal RAM
++  // stays free for the radios (cmd_channel: OFFLINE_QUEUE_IN_EXTERNAL_RAM).
++  Frame* offline_queue;
++  int offline_queue_capacity;
+ 
+   struct AckTableEntry {
+     unsigned long msg_sent;
 diff --git a/variants/heltec_v4/target.h b/variants/heltec_v4/target.h
 index 9e3defb..481b806 100644
 --- a/variants/heltec_v4/target.h

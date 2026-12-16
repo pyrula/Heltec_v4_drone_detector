@@ -59,6 +59,7 @@ public:
   void setFrameQueue(bool on) override;
   void setGuardListening(bool on) override;
   bool takeDisconnects(guard::DisconnectReport& dest) override;
+  bool findNetworkName(const uint8_t* address, guard::NetworkName& dest) override;
   bool takeNetworks(guard::NetworkReport& dest, uint32_t now_millis) override;
   bool takeTools(guard::ToolReport& dest, uint32_t now_millis) override;
   void setWatchList(const guard::WatchList& list) override;
@@ -169,6 +170,7 @@ private:
     guard::NetworkCollector networks;
     guard::ToolCollector tools;
     guard::WatchCollector watch;
+    guard::NetworkNames names;
   };
   GuardCounting* _guard;          // NULL: no memory for it, the guard cannot listen
   volatile bool _guard_listening;   // only ever true with _guard in place

@@ -40,6 +40,7 @@ struct Beacon {
   uint8_t network[6];             // the address of its access point
   char name[NETWORK_NAME_SIZE];   // printable ASCII, any other byte as '?'; "" when hidden or unreadable
   uint64_t clock;                 // the transmitter's clock at the moment of sending, microseconds
+  uint8_t channel;                // the channel the network says it is on; 0 = not said
 };
 
 // Reads a beacon or an answer to a search (802.11 management frame from its frame control
@@ -211,6 +212,45 @@ private:
 
   NameGiver _name_givers[NAME_GIVERS];
   uint8_t _next_giver_id;
+};
+
+// The name and the channel of each network heard, for the alerts that speak of a network:
+// disconnect frames carry only its address. Kept where the announcements arrive (note() runs
+// in the radio task, find() in the main loop: the owner must not let them run at the same
+// time). A fixed table of rows of four places, the row following from the address. When a
+// row is full, a network heard only once makes room before one heard repeatedly (a flood of
+// ever-new addresses does not push the real surroundings out), then the one unheard longest.
+struct NetworkName {
+  uint8_t address[6];
+  uint8_t channel;                // the network's own channel; 0 = not known
+  char name[NETWORK_NAME_SIZE];   // "" = hidden or not known
+};
+
+class NetworkNames {
+public:
+  static const int CAPACITY = 128;
+
+  NetworkNames() { clear(); }
+  void clear();
+
+  // A network announced itself. 'heard_on': where, for a network that does not say its channel.
+  // A hidden name does not wipe out one it gave before.
+  void note(const Beacon& beacon, uint8_t heard_on);
+  // What another radio found out about a network (see unitlink::RemoteRadio).
+  void put(const NetworkName& known);
+  bool find(const uint8_t* address, NetworkName& dest) const;
+
+private:
+  struct Place {
+    NetworkName known;
+    uint32_t used;     // when it was last heard, in notes counted
+    uint8_t times;     // times heard, stops at 255; 0 = the place is free
+  };
+  static const int ROW = 4;
+  Place* placeFor(const uint8_t* address);   // its own place, or the one it gets
+
+  Place _places[CAPACITY];
+  uint32_t _counter;
 };
 
 }  // namespace guard

@@ -38,6 +38,12 @@ uint32_t RecentCount::total(uint32_t now) {
 // Every alert text must fit one message of the command channel (154 bytes after the sender's name).
 static const size_t ONE_MESSAGE_LEN = 150;
 
+// A channel worth saying in an alert: 1..13 in the 2.4 GHz band, 32..177 in the 5 GHz band
+// (heard by a detector unit). 0 and anything else: not known.
+static bool channelKnown(uint8_t channel) {
+  return (channel >= 1 && channel <= NETWORK_CHANNEL_COUNT) || (channel >= 32 && channel <= 177);
+}
+
 static void formatAddress(const uint8_t* address, char* dest, size_t dest_size) {
   snprintf(dest, dest_size, "%02X:%02X:%02X:%02X:%02X:%02X", address[0], address[1], address[2], address[3],
            address[4], address[5]);
@@ -51,15 +57,29 @@ static const char* floodName(const Incident& incident, bool many_networks) {
   return incident.deauth * 2 >= incident.frames ? "deauth flood" : "disassociation flood";
 }
 
-// "AA:BB:CC:DD:EE:FF ch 6", or "many networks"
-static void formatTarget(const Incident& incident, bool many_networks, char* dest, size_t dest_size) {
+// A network's name in an alert is shortened to this many characters (".." added).
+static const size_t NAME_IN_ALERT = 24;
+
+// '"Home WiFi" AA:BB:CC:DD:EE:FF ch 6', or "many networks". The channel is the one the
+// network announces, else the one its frames were heard loudest on. 'with_name': the name
+// too, when it is known.
+static void formatTarget(const Incident& incident, bool many_networks, bool with_name, char* dest,
+                         size_t dest_size) {
   if (many_networks) {
     snprintf(dest, dest_size, "many networks");
     return;
   }
   char address[18];
   formatAddress(incident.network, address, sizeof(address));
-  snprintf(dest, dest_size, "%s ch %u", address, (unsigned)incident.channel);
+  unsigned channel = incident.network_channel != 0 ? incident.network_channel : incident.channel;
+  if (!with_name || incident.name[0] == 0) {
+    snprintf(dest, dest_size, "%s ch %u", address, channel);
+    return;
+  }
+  size_t name_len = strlen(incident.name);
+  bool shortened = name_len > NAME_IN_ALERT;
+  snprintf(dest, dest_size, "\"%.*s%s\" %s ch %u", (int)(shortened ? NAME_IN_ALERT : name_len), incident.name,
+           shortened ? ".." : "", address, channel);
 }
 
 // What tells an attack tool from a network's own housekeeping, as far as the frames show it:
@@ -104,6 +124,16 @@ static void formatClues(const Incident& incident, bool many_networks, bool with_
   }
 }
 
+// "1h 15m" becomes "1h 15m in 92 bursts" when it came in bursts with pauses (ATTACK_MERGE_MILLIS).
+// Part of the duration: it stays when the clues have to go.
+static void formatBursts(const AttackLife& attack, char* duration, size_t size) {
+  if (attack.bursts == 0) {
+    return;
+  }
+  size_t len = strlen(duration);
+  snprintf(duration + len, size - len, " in %u bursts", (unsigned)attack.bursts + 1);
+}
+
 // " (+31 repeats)", or nothing
 static void formatRepeats(const Incident& incident, char* dest, size_t dest_size) {
   dest[0] = 0;
@@ -113,8 +143,7 @@ static void formatRepeats(const Incident& incident, char* dest, size_t dest_size
 }
 
 void describeAttack(const Incident& incident, bool many_networks, uint32_t now, char* dest, size_t dest_size) {
-  char target[32];
-  formatTarget(incident, many_networks, target, sizeof(target));
+  char target[72];
 
   // "14 frames in 8 s": what was heard since the first frame, at most the counting window
   Incident copy = incident;
@@ -129,26 +158,33 @@ void describeAttack(const Incident& incident, bool many_networks, uint32_t now, 
   }
   bool mostly_to_everyone = !many_networks && incident.to_everyone * 2 >= incident.frames;
   char clues[88];
-  for (int attempt = 0; attempt < 2; attempt++) {
+  // the message stays in one piece: what does not fit goes, the tool first, then the clues,
+  // then the network's name
+  for (int attempt = 0; attempt < 4; attempt++) {
+    formatTarget(incident, many_networks, attempt < 3, target, sizeof(target));
     formatClues(incident, many_networks, attempt == 0, clues, sizeof(clues));
+    if (attempt >= 2) {
+      clues[0] = 0;
+    }
     int len = snprintf(dest, dest_size, "WIFI ATTACK: %s on %s, %u frames in %u s%s%s, rssi %d",
                        floodName(incident, many_networks), target, (unsigned)recent, (unsigned)seconds,
                        mostly_to_everyone ? " (to all devices)" : "", clues, (int)incident.strongest_rssi);
     if (len <= (int)ONE_MESSAGE_LEN) {
-      break;   // (else once more without the tool: the message stays in one piece)
+      break;
     }
   }
 }
 
 void describeAttackGoingOn(const Incident& incident, bool many_networks, uint32_t now, char* dest, size_t dest_size) {
-  char target[32];
-  char going_for[16];
-  formatTarget(incident, many_networks, target, sizeof(target));
+  char target[72];
+  char going_for[32];
   det::formatDuration((now - incident.first_frame_at) / 1000, going_for, sizeof(going_for));
+  formatBursts(incident, going_for, sizeof(going_for));
   char clues[88];
   char repeats[24];
   formatRepeats(incident, repeats, sizeof(repeats));
-  for (int attempt = 0; attempt < 3; attempt++) {
+  for (int attempt = 0; attempt < 4; attempt++) {
+    formatTarget(incident, many_networks, attempt < 3, target, sizeof(target));
     if (attempt < 2) {
       formatClues(incident, many_networks, attempt == 0, clues, sizeof(clues));
     }
@@ -166,14 +202,15 @@ void describeAttackGoingOn(const Incident& incident, bool many_networks, uint32_
 }
 
 void describeAttackOver(const Incident& incident, bool many_networks, char* dest, size_t dest_size) {
-  char target[32];
-  char lasted[16];
-  formatTarget(incident, many_networks, target, sizeof(target));
+  char target[72];
+  char lasted[32];
   det::formatDuration((incident.last_frame_at - incident.first_frame_at) / 1000, lasted, sizeof(lasted));
+  formatBursts(incident, lasted, sizeof(lasted));
   char clues[88];
   char repeats[24];
   formatRepeats(incident, repeats, sizeof(repeats));
-  for (int attempt = 0; attempt < 3; attempt++) {
+  for (int attempt = 0; attempt < 4; attempt++) {
+    formatTarget(incident, many_networks, attempt < 3, target, sizeof(target));
     if (attempt < 2) {
       formatClues(incident, many_networks, attempt == 0, clues, sizeof(clues));
     }
@@ -216,7 +253,7 @@ static void formatFloodChannel(const NetworkFlood& flood, char* dest, size_t des
 
 // ", ch 6" for networks of one transmitter (where it was heard loudest), else as above.
 static void formatFloodWhere(const NetworkFlood& flood, char* dest, size_t dest_size) {
-  if (flood.one_transmitter && flood.clock_channel >= 1 && flood.clock_channel <= NETWORK_CHANNEL_COUNT) {
+  if (flood.one_transmitter && channelKnown(flood.clock_channel)) {
     snprintf(dest, dest_size, ", ch %u", (unsigned)flood.clock_channel);
   } else {
     formatFloodChannel(flood, dest, dest_size);
@@ -328,7 +365,7 @@ void describeFloodOver(const NetworkFlood& flood, char* dest, size_t dest_size) 
 // "karma" is the name this attack goes by.
 static void formatNamesChannel(const ManyNames& names, char* dest, size_t dest_size) {
   dest[0] = 0;
-  if (names.channel >= 1 && names.channel <= NETWORK_CHANNEL_COUNT) {
+  if (channelKnown(names.channel)) {
     snprintf(dest, dest_size, ", ch %u", (unsigned)names.channel);
   }
 }
@@ -385,7 +422,7 @@ static void formatFakesSource(const FakeNetworks& fakes, char* dest, size_t dest
 
 static void formatFakesChannel(const FakeNetworks& fakes, char* dest, size_t dest_size) {
   dest[0] = 0;
-  if (fakes.channel >= 1 && fakes.channel <= NETWORK_CHANNEL_COUNT) {
+  if (channelKnown(fakes.channel)) {
     snprintf(dest, dest_size, ", ch %u", (unsigned)fakes.channel);
   }
 }
@@ -426,7 +463,7 @@ void describeFakesOver(const FakeNetworks& fakes, char* dest, size_t dest_size) 
 
 static void formatTwinChannel(const EvilTwin& twin, char* dest, size_t dest_size) {
   dest[0] = 0;
-  if (twin.channel >= 1 && twin.channel <= NETWORK_CHANNEL_COUNT) {
+  if (channelKnown(twin.channel)) {
     snprintf(dest, dest_size, " ch %u", (unsigned)twin.channel);
   }
 }
@@ -489,7 +526,7 @@ void describeTwinOver(const EvilTwin& twin, char* dest, size_t dest_size) {
 
 static void formatToolChannel(const ToolNearby& tool, char* dest, size_t dest_size) {
   dest[0] = 0;
-  if (tool.channel >= 1 && tool.channel <= NETWORK_CHANNEL_COUNT) {
+  if (channelKnown(tool.channel)) {
     snprintf(dest, dest_size, ", ch %u", (unsigned)tool.channel);
   }
 }
@@ -621,6 +658,31 @@ static bool isAttack(const AttackLife& attack) {
   return attack.state == INCIDENT_ATTACK_NEW || attack.state == INCIDENT_ATTACK;
 }
 
+// Frames again for an attack that had gone quiet and whose summary has not gone out yet:
+// it goes on, counted as one more burst.
+static void comesBack(AttackLife& attack) {
+  if (attack.state != INCIDENT_OVER) {
+    return;
+  }
+  attack.state = attack.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
+  if (attack.bursts < 0xFFFF) {
+    attack.bursts++;
+  }
+}
+
+// ', 12 bursts' at the end of a text that has room for it.
+static void appendBursts(const AttackLife& attack, char* dest, size_t dest_size) {
+  if (attack.bursts == 0) {
+    return;
+  }
+  char extra[24];
+  int extra_len = snprintf(extra, sizeof(extra), ", %u bursts", (unsigned)attack.bursts + 1);
+  size_t len = strlen(dest);
+  if (len + (size_t)extra_len <= ONE_MESSAGE_LEN && len + (size_t)extra_len < dest_size) {
+    memcpy(dest + len, extra, (size_t)extra_len + 1);
+  }
+}
+
 /* ----------------------------------- GuardModule ----------------------------------- */
 
 static const char STORAGE_DAMAGED_NOTE[] = "storage: a damaged file was ignored";
@@ -634,6 +696,7 @@ GuardModule::GuardModule(det::ScanBackend& backend, GuardStore& store)
       _paused(false), _resumed(false), _start_delay(GUARD_AUTOSTART_DELAY_MILLIS) {
   memset(&_watched, 0, sizeof(_watched));
   memset(_twins, 0, sizeof(_twins));
+  memset(_restarts, 0, sizeof(_restarts));
   memset(&_scan, 0, sizeof(_scan));
   memset(_incidents, 0, sizeof(_incidents));
   memset(&_many, 0, sizeof(_many));
@@ -778,6 +841,7 @@ void GuardModule::stop() {
   memset(&_fakes, 0, sizeof(_fakes));
   memset(_tools, 0, sizeof(_tools));
   memset(_twins, 0, sizeof(_twins));
+  memset(_restarts, 0, sizeof(_restarts));
   _scanning = false;   // a scan that was running gives no list
   _scan_valid = false;
   _learn_index = -1;
@@ -991,6 +1055,30 @@ bool GuardModule::allowAlert() {
   return true;
 }
 
+// The name and the channel the network announces, as soon as the radio side knows them
+// (with a detector unit, the board whose radio heard the network tells them a moment later).
+void GuardModule::askNetworkName(Incident& incident) {
+  if (incident.name[0] != 0 && incident.network_channel != 0) {
+    return;
+  }
+  if (incident.name_asked && _now - incident.name_asked_at < NAME_ASK_MILLIS) {
+    return;
+  }
+  incident.name_asked = true;
+  incident.name_asked_at = _now;
+  NetworkName known;
+  if (!_backend.findNetworkName(incident.network, known)) {
+    return;
+  }
+  if (known.name[0] != 0) {
+    memcpy(incident.name, known.name, sizeof(incident.name));
+    incident.name[sizeof(incident.name) - 1] = 0;
+  }
+  if (known.channel != 0) {
+    incident.network_channel = known.channel;
+  }
+}
+
 Incident* GuardModule::findIncident(const uint8_t* network) {
   for (int i = 0; i < INCIDENT_CAPACITY; i++) {
     if (_incidents[i].state != INCIDENT_FREE && memcmp(_incidents[i].network, network, 6) == 0) {
@@ -1069,9 +1157,7 @@ void GuardModule::count(Incident& incident, const DisconnectBucket& heard) {
   }
   incident.recent_frames.add(_now, heard.frames);
   incident.recent_to_everyone.add(_now, heard.to_everyone);
-  if (incident.state == INCIDENT_OVER) {   // it is back before we said it was over
-    incident.state = incident.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
-  }
+  comesBack(incident);   // it is back before we said it was over
 }
 
 void GuardModule::absorb(const DisconnectReport& report) {
@@ -1096,6 +1182,7 @@ void GuardModule::absorb(const DisconnectReport& report) {
       if (bucket.strongest_rssi >= incident->strongest_rssi) {
         incident->channel = bucket.channel;   // the loudest reception tells the real channel
       }
+      askNetworkName(*incident);
       count(*incident, bucket);
       if (incident->state == INCIDENT_WATCHED &&
           (incident->recent_frames.total(_now) >= FLOOD_FRAMES ||
@@ -1153,9 +1240,7 @@ void GuardModule::absorbNames(const NetworkReport& report) {
   }
   if (report.names_heard > 0 && report.names_recent >= MANY_NAMES_STILL_THERE) {
     _names.last_frame_at = _now;
-    if (_names.state == INCIDENT_OVER) {   // it is back before we said it was over
-      _names.state = _names.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
-    }
+    comesBack(_names);   // it is back before we said it was over
   }
 }
 
@@ -1202,9 +1287,7 @@ void GuardModule::absorbOneClock(const NetworkReport& report) {
   }
   if (report.one_clock_heard > 0 && report.one_clock_recent >= ONE_CLOCK_STILL_THERE) {
     _flood.last_frame_at = _now;
-    if (_flood.state == INCIDENT_OVER) {   // it is back before we said it was over
-      _flood.state = _flood.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
-    }
+    comesBack(_flood);   // it is back before we said it was over
   }
 }
 
@@ -1266,9 +1349,7 @@ void GuardModule::absorbNetworks(const NetworkReport& report) {
   // An attack: it goes on while enough of it is heard.
   if (_flood.recent_new.total(_now) + _flood.recent_crowd.total(_now) >= FLOOD_STILL_THERE) {
     _flood.last_frame_at = _now;
-    if (_flood.state == INCIDENT_OVER) {   // it is back before we said it was over
-      _flood.state = _flood.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
-    }
+    comesBack(_flood);   // it is back before we said it was over
   }
 }
 
@@ -1496,10 +1577,54 @@ void GuardModule::absorbWatch(const WatchReport& report) {
         twin.strongest_rssi = finding.rssi;
         twin.channel = finding.channel;
       }
-      if (twin.state == INCIDENT_OVER) {   // it is back before we said it was over
-        twin.state = twin.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
+      comesBack(twin);   // it is back before we said it was over
+    }
+
+    const WatchFinding& restarted = report.restarted[i];
+    if (restarted.heard > 0) {
+      RestartNote& note = _restarts[i];
+      if (!note.pending && (!note.told || _now - note.told_at >= RESTART_QUIET_MILLIS)) {
+        memset(&note, 0, sizeof(note));
+        note.pending = true;
+        note.first_at = _now;
+        note.rssi = -128;
+      }
+      if (note.pending) {
+        note.transmitters = (uint16_t)(note.transmitters + restarted.heard);
+        if (restarted.rssi >= note.rssi) {
+          note.rssi = restarted.rssi;
+          memcpy(note.address, restarted.address, 6);
+          note.channel = restarted.channel;
+        }
       }
     }
+  }
+}
+
+// 'WIFI: watched network "Home" restarted (its transmitter AA:BB:CC:DD:EE:FF ch 6 started anew)'
+void GuardModule::tellRestarts(cmdch::CommandChannel& channel) {
+  for (uint8_t i = 0; i < _watched.count && i < WATCH_CAPACITY; i++) {
+    RestartNote& note = _restarts[i];
+    if (!note.pending || _now - note.first_at < RESTART_GATHER_MILLIS) {
+      continue;
+    }
+    char address[18];
+    char where[12] = "";
+    formatAddress(note.address, address, sizeof(address));
+    if (channelKnown(note.channel)) {
+      snprintf(where, sizeof(where), " ch %u", (unsigned)note.channel);
+    }
+    cmdch::Reply message(channel.sink(), channel.maxMessageLen(), false);   // news, not an attack
+    if (note.transmitters <= 1) {
+      message.printf("WIFI: watched network \"%s\" restarted (its transmitter %s%s started anew)",
+                     _watched.networks[i].name, address, where);
+    } else {
+      message.printf("WIFI: watched network \"%s\" restarted (%u transmitters started anew, %s%s among them)",
+                     _watched.networks[i].name, (unsigned)note.transmitters, address, where);
+    }
+    note.pending = false;
+    note.told = true;
+    note.told_at = _now;
   }
 }
 
@@ -1542,9 +1667,7 @@ void GuardModule::noteToolNearby(uint8_t tool, bool own_network, const uint8_t* 
     entry->strongest_rssi = rssi;
     entry->channel = channel;
   }
-  if (entry->state == INCIDENT_OVER) {   // it is back before we said it was gone
-    entry->state = entry->announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
-  }
+  comesBack(*entry);   // it is back before we said it was gone
 }
 
 // The traces of known attack tools.
@@ -1622,9 +1745,7 @@ void GuardModule::absorbTools(const ToolReport& report) {
     }
     if (_fakes.state == INCIDENT_WATCHED && _now - _fakes.first_frame_at >= FAKE_NETWORKS_WAIT_MILLIS) {
       _fakes.state = INCIDENT_ATTACK_NEW;
-    } else if (_fakes.state == INCIDENT_OVER) {   // they are back before we said it was over
-      _fakes.state = _fakes.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
-    }
+    } else comesBack(_fakes);   // they are back before we said it was over
     return;
   }
   // An attack goes on while two of them are still heard.
@@ -1632,9 +1753,7 @@ void GuardModule::absorbTools(const ToolReport& report) {
                      (report.listed_now >= FAKE_NETWORKS_STILL_THERE && report.listed_heard > 0);
   if (still_there && (isAttack(_fakes) || _fakes.state == INCIDENT_OVER)) {
     _fakes.last_frame_at = _now;
-    if (_fakes.state == INCIDENT_OVER) {
-      _fakes.state = _fakes.announced ? INCIDENT_ATTACK : INCIDENT_ATTACK_NEW;
-    }
+    comesBack(_fakes);
   }
 }
 
@@ -1644,6 +1763,10 @@ void GuardModule::drive(AttackLife& attack, AttackKind kind, cmdch::CommandChann
   uint32_t silent_for = _now - attack.last_frame_at;
   uint32_t over_after = kind == TOOL_NEARBY ? TOOL_GONE_MILLIS : ATTACK_OVER_MILLIS;
   uint32_t remind_after = kind == TOOL_NEARBY ? TOOL_REMINDER_MILLIS : REMINDER_MILLIS;
+  // the summary of disconnect frames waits for bursts that may follow; an attack that was
+  // never announced (the alert limit held it back) gets its summary at once, its only message
+  bool bursts_merge = (kind == ATTACK_ON_NETWORK || kind == ATTACK_ON_MANY_NETWORKS) && attack.announced;
+  uint32_t summary_after = bursts_merge ? ATTACK_MERGE_MILLIS : over_after;
 
   switch (attack.state) {
     case INCIDENT_WATCHED:
@@ -1669,6 +1792,9 @@ void GuardModule::drive(AttackLife& attack, AttackKind kind, cmdch::CommandChann
         attack.state = INCIDENT_OVER;
       } else if (_now - attack.last_alert_at >= remind_after && allowAlert()) {
         describe(attack, kind, TEXT_GOES_ON, _now, text, sizeof(text));
+        if (!bursts_merge) {
+          appendBursts(attack, text, sizeof(text));
+        }
         channel.alert("%s", text);
         attack.last_alert_at = _now;
       }
@@ -1678,8 +1804,11 @@ void GuardModule::drive(AttackLife& attack, AttackKind kind, cmdch::CommandChann
       break;
   }
 
-  if (attack.state == INCIDENT_OVER && allowAlert()) {
+  if (attack.state == INCIDENT_OVER && silent_for >= summary_after && allowAlert()) {
     describe(attack, kind, TEXT_OVER, _now, text, sizeof(text));
+    if (!bursts_merge) {
+      appendBursts(attack, text, sizeof(text));
+    }
     channel.alert("%s", text);
     attack.state = INCIDENT_FREE;
   }
@@ -1745,6 +1874,7 @@ void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
   for (int i = 0; i < WATCH_CAPACITY * TWIN_SIGN_COUNT; i++) {
     drive(_twins[i], ATTACK_EVIL_TWIN, channel);
   }
+  tellRestarts(channel);
   for (int i = 0; i < TOOL_CAPACITY; i++) {
     drive(_tools[i], TOOL_NEARBY, channel);
   }

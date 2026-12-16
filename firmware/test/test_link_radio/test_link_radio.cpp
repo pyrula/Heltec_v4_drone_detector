@@ -361,6 +361,32 @@ TEST(LinkRadioWire, AnyBytesAreReadWithoutHarm) {
   }
 }
 
+TEST(LinkRadioWire, NamesOfNetworksComeBackAsTheyWentAndDamageIsRefused) {
+  guard::NetworkName names[unitlink::NAMES_PER_MESSAGE];
+  memset(names, 0, sizeof(names));
+  for (int i = 0; i < unitlink::NAMES_PER_MESSAGE; i++) {
+    names[i].address[5] = (uint8_t)i;
+    names[i].channel = (uint8_t)(i + 1);
+    memset(names[i].name, 'a' + i, guard::NETWORK_NAME_SIZE - 1);   // the longest names there are
+  }
+  names[3].name[0] = 0;   // a hidden one
+  uint8_t buffer[unitlink::MAX_PAYLOAD];
+  size_t len = unitlink::encodeNetworkNames(names, unitlink::NAMES_PER_MESSAGE, buffer, sizeof(buffer));
+  ASSERT_GT(len, 0u);   // a full message fits one frame
+  guard::NetworkName back[unitlink::NAMES_PER_MESSAGE];
+  ASSERT_EQ(unitlink::decodeNetworkNames(buffer, len, back, unitlink::NAMES_PER_MESSAGE), unitlink::NAMES_PER_MESSAGE);
+  for (int i = 0; i < unitlink::NAMES_PER_MESSAGE; i++) {
+    EXPECT_EQ(memcmp(back[i].address, names[i].address, 6), 0);
+    EXPECT_EQ(back[i].channel, names[i].channel);
+    EXPECT_STREQ(back[i].name, names[i].name);
+  }
+  EXPECT_EQ(unitlink::decodeNetworkNames(buffer, len - 1, back, unitlink::NAMES_PER_MESSAGE), -1);   // cut short
+  EXPECT_EQ(unitlink::decodeNetworkNames(buffer, len, back, 2), -1);   // more than there is room for
+  buffer[0] = 0xFF;
+  EXPECT_EQ(unitlink::decodeNetworkNames(buffer, len, back, unitlink::NAMES_PER_MESSAGE), -1);
+  EXPECT_EQ(unitlink::encodeNetworkNames(names, unitlink::NAMES_PER_MESSAGE + 1, buffer, sizeof(buffer)), 0u);
+}
+
 TEST(LinkRadioWire, ANetworkOfAScanComesBackAsItWent) {
   guard::ScanNetwork network = scanNetwork("Home", -48, 6, guard::SECURITY_WPA2, { 1, 2, 3 });
   uint8_t message[unitlink::SCAN_NETWORK_MAX];

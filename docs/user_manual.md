@@ -257,10 +257,14 @@ means the first 30 s, in which the guard gets to know the surroundings.
 Every alert says what happens, to which network or from which address, on which channel and how
 strong the signal is. An attack that goes on is mentioned again every 5 minutes
 (`WIFI ATTACK goes on: …`); 30 s after it stopped a summary comes (`WIFI ATTACK over: …`).
+Disconnect frames often come in bursts with pauses, for example from a router that keeps sending
+one device off: bursts within 10 minutes of each other count as one attack, and its summary comes
+after 10 minutes of quiet, with their number (`lasted 1h 15m in 92 bursts`). Where the network
+was heard announcing itself, the alert gives its name in quotes and the channel it is on.
 
 | Alert begins with | What is happening | What you can do |
 |---|---|---|
-| `WIFI ATTACK: deauth flood on <address> ch 6, 14 frames in 2 s, …` | Somebody sends frames that throw devices off the network with that address. The usual first step of capturing a WiFi password, or plain disruption | If it is your network: expect dropped connections. Routers and devices with "protected management frames" (part of WPA3, optional in WPA2) ignore such frames |
+| `WIFI ATTACK: deauth flood on "<network>" <address> ch 6, 14 frames in 2 s, …` | Somebody sends frames that throw devices off the network with that address. The usual first step of capturing a WiFi password, or plain disruption | If it is your network: expect dropped connections. Routers and devices with "protected management frames" (part of WPA3, optional in WPA2) ignore such frames |
 | `WIFI ATTACK: network flood, 28 new networks in 3 s, …` or `… 12 networks from one transmitter, …` | One device announces dozens of networks that do not exist | A nuisance; do not connect to networks you do not know |
 | `WIFI ATTACK: fake networks, like ESP32 Marauder (…), 8 networks, …` | A few fake networks with the fingerprint of a known tool | as above |
 | `WIFI ATTACK: karma, <address> gives 5 network names, …` | One transmitter answers to every network name that phones nearby ask for, so that they connect to it by themselves | Switch off automatic joining of open networks you used once; do not log in anywhere over a network that "appeared by itself" |
@@ -502,6 +506,7 @@ Counters start from zero.
 | First `DRONE noID-…`, then the same drone with its identifier | The first Bluetooth message carried no identifier yet; the two become one object |
 | Several alerts at once after connecting the phone | They waited in the queue while the phone was away |
 | `evil twin` alerts about your own network | The network changed (repeater, new router, security setting), or a detector unit was added and now hears its 5 GHz transmitters: `guard learn <n>` |
+| `WIFI: watched network "…" restarted (…)` | Not an alert: the router of a watched network was switched on again (a restart, an update by the provider at night). Nothing to do |
 | `Detector unit does not answer: …` | The unit is not found after the start: check its wires and its power. If it was removed for good: `unit forget` |
 | `Detector unit lost: …`, again and again | The unit restarts or hangs: `unit` shows why it last restarted. A weak supply shows as `brownout` |
 | `Detector unit is waking up: send the command again.` | Three commands came while the unit, switched off with detection off, was starting: send the last one again |

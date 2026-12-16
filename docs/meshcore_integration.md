@@ -11,7 +11,7 @@ and nothing from this project is copied into it apart from the two things descri
 | Item | Where in this project | What it does |
 |---|---|---|
 | Pinned MeshCore version | `firmware\meshcore\VERSION` | repository address, release tag (`companion-v1.19.0`) and its commit |
-| Patch | `firmware\meshcore\hooks.patch` | 49 lines in `examples/companion_radio/MyMesh.cpp`, `MyMesh.h`, `DataStore.cpp` and `variants/heltec_v4/target.h`: four places where the companion calls the module, the places where it opens its contacts and channels files, and the type of the radio object |
+| Patch | `firmware\meshcore\hooks.patch` | 78 lines in `examples/companion_radio/MyMesh.cpp`, `MyMesh.h`, `DataStore.cpp` and `variants/heltec_v4/target.h`: four places where the companion calls the module, the places where it opens its contacts and channels files, the queue of unread messages in external RAM, and the type of the radio object |
 | PlatformIO environments | `firmware\meshcore\variants\heltec_v4_detector\platformio.ini` | build definitions; it goes into `variants\` in MeshCore, because MeshCore reads every `variants\*\platformio.ini` by itself |
 | Module code | `firmware\src\` | **stays where it is**; the environments file points at it with a relative path (`module_dir`) |
 
@@ -123,6 +123,15 @@ Should the patch not fit a new version of MeshCore, they can be applied by hand:
 only file of the module that reaches inside MeshCore (a second one, `SystemModule.cpp`, reads data
 from it for the `status` command; `detector\DetectorSetup.cpp` takes the module's position and
 clock).
+
+The queue of messages the app has not fetched yet (`offline_queue`, about 177 bytes a message) is
+an array inside the `MyMesh` object in MeshCore, so it sits in the internal RAM of the chip: 45 kB
+for its 256 places on the Heltec V4, the RAM the radios and the module need most. The patch makes
+it a pointer, `offline_queue_capacity` its length, and `MyMesh::begin()` allocates it: from the
+external RAM (PSRAM) when the board has it and the build defines `OFFLINE_QUEUE_IN_EXTERNAL_RAM`,
+else from the internal heap, and when even that fails 16 places. The project's build sets
+`OFFLINE_QUEUE_IN_EXTERNAL_RAM` and 512 places (`OFFLINE_QUEUE_SIZE`, 90 kB of the 2 MB PSRAM).
+The rules of the queue are MeshCore's: when it is full, the oldest channel message makes room.
 
 In `DataStore.cpp` the contacts file (`/contacts3`) and the channels file (`/channels2`) are kept in
 two copies that are written in turn, so that a restart in the middle of a save loses nothing

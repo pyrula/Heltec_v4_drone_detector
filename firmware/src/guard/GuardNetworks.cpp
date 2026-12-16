@@ -12,6 +12,8 @@ static const uint8_t FRAME_TYPE_MASK = 0x0C;       // 0 = management
 static const uint8_t SUBTYPE_BEACON = 8;
 static const uint8_t SUBTYPE_ANSWER = 5;           // "probe response": the answer to a device searching for networks
 static const uint8_t ELEMENT_NETWORK_NAME = 0;
+static const uint8_t ELEMENT_CHANNEL = 3;          // "DS parameter set": the channel, in the 2.4 GHz band
+static const uint8_t ELEMENT_HT_OPERATION = 61;    // its first byte: the primary channel, in either band
 
 static const int8_t NO_SIGNAL = -128;
 static const int ROW_PLACES = 4;
@@ -27,20 +29,24 @@ bool readBeacon(const uint8_t* frame, size_t len, Beacon& dest) {
   memcpy(dest.network, &frame[OFFSET_NETWORK], 6);
   dest.name[0] = 0;
   dest.clock = 0;
+  dest.channel = 0;
   for (int i = 7; i >= 0; i--) {
     dest.clock = (dest.clock << 8) | frame[OFFSET_CLOCK + (size_t)i];
   }
 
-  // The elements follow: type, length, content. The name is normally the first one.
+  // The elements follow: type, length, content. The name is normally the first one, the
+  // channel follows soon after.
   size_t at = MANAGEMENT_HEADER_SIZE + BEACON_FIXED_SIZE;
-  while (at + 2 <= len) {
+  bool name_read = false;
+  while (at + 2 <= len && !(name_read && dest.channel != 0)) {
     uint8_t type = frame[at];
     size_t element_len = frame[at + 1];
     at += 2;
     if (at + element_len > len) {
       break;   // cut short: whatever it was, it cannot be read
     }
-    if (type == ELEMENT_NETWORK_NAME) {
+    if (type == ELEMENT_NETWORK_NAME && !name_read) {
+      name_read = true;
       if (element_len < NETWORK_NAME_SIZE) {   // longer than a name can be: not shown
         bool all_zero = true;                  // a hidden name is sent empty or as zero bytes
         for (size_t i = 0; i < element_len; i++) {
@@ -50,7 +56,9 @@ bool readBeacon(const uint8_t* frame, size_t len, Beacon& dest) {
         }
         dest.name[all_zero ? 0 : element_len] = 0;
       }
-      break;
+    } else if ((type == ELEMENT_CHANNEL || type == ELEMENT_HT_OPERATION) && element_len >= 1 &&
+               dest.channel == 0) {
+      dest.channel = frame[at];
     }
     at += element_len;
   }
@@ -523,6 +531,86 @@ void NetworkCollector::take(NetworkReport& dest, uint32_t now_millis) {
   for (int i = 0; i < NAME_GIVERS; i++) {
     _name_givers[i].heard = 0;
   }
+}
+
+/* ------------------------------- names of the networks ------------------------------- */
+
+void NetworkNames::clear() {
+  memset(_places, 0, sizeof(_places));
+  _counter = 0;
+}
+
+static int rowOfName(const uint8_t* address, int rows) {
+  uint32_t hash = 2166136261u;   // FNV-1a over the address
+  for (int i = 0; i < 6; i++) {
+    hash = (hash ^ address[i]) * 16777619u;
+  }
+  return (int)(hash % (uint32_t)rows);
+}
+
+NetworkNames::Place* NetworkNames::placeFor(const uint8_t* address) {
+  Place* row = &_places[rowOfName(address, CAPACITY / ROW) * ROW];
+  Place* choice = NULL;
+  for (int i = 0; i < ROW; i++) {
+    Place& place = row[i];
+    if (place.times != 0 && memcmp(place.known.address, address, 6) == 0) {
+      return &place;
+    }
+  }
+  for (int i = 0; i < ROW; i++) {   // a free place, else one heard once, else the one unheard longest
+    Place& place = row[i];
+    if (place.times == 0) {
+      choice = &place;
+      break;
+    }
+    if (choice == NULL || (place.times == 1) > (choice->times == 1) ||
+        ((place.times == 1) == (choice->times == 1) && _counter - place.used > _counter - choice->used)) {
+      choice = &place;
+    }
+  }
+  memset(choice, 0, sizeof(*choice));
+  memcpy(choice->known.address, address, 6);
+  return choice;
+}
+
+void NetworkNames::note(const Beacon& beacon, uint8_t heard_on) {
+  Place* place = placeFor(beacon.network);
+  if (beacon.name[0] != 0) {
+    memcpy(place->known.name, beacon.name, NETWORK_NAME_SIZE);
+    place->known.name[NETWORK_NAME_SIZE - 1] = 0;
+  }
+  uint8_t channel = beacon.channel != 0 ? beacon.channel : heard_on;
+  if (channel != 0) {
+    place->known.channel = channel;
+  }
+  place->used = ++_counter;
+  if (place->times < 255) {
+    place->times++;
+  }
+}
+
+void NetworkNames::put(const NetworkName& known) {
+  Place* place = placeFor(known.address);
+  if (known.name[0] != 0) {
+    memcpy(place->known.name, known.name, NETWORK_NAME_SIZE);
+    place->known.name[NETWORK_NAME_SIZE - 1] = 0;
+  }
+  if (known.channel != 0) {
+    place->known.channel = known.channel;
+  }
+  place->used = ++_counter;
+  place->times = 2;   // told about because it mattered: not the first to make room
+}
+
+bool NetworkNames::find(const uint8_t* address, NetworkName& dest) const {
+  const Place* row = &_places[rowOfName(address, CAPACITY / ROW) * ROW];
+  for (int i = 0; i < ROW; i++) {
+    if (row[i].times != 0 && memcmp(row[i].known.address, address, 6) == 0) {
+      dest = row[i].known;
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace guard
