@@ -186,7 +186,7 @@ private:
 //
 //   <word> log            the newest entries, and how many there are
 //   <word> log <n>        the newest n (at most LOG_SHOW_MAX); "all": as many as that
-//   <word> log <day>      the entries of a day: 2026-12-16, 12-16, today, yesterday (UTC)
+//   <word> log <day>      the entries of a day: 2026-12-16, 12-16, today, yesterday (in the zone of "time zone")
 //   <word> log clear      removes all of it
 class LogCommands : public cmdch::Module {
 public:

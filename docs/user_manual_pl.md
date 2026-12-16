@@ -101,6 +101,26 @@ po restarcie są wyłączone: ciągły nasłuch kosztuje prąd.
 Ustaw pozycję płytki w aplikacji (albo pozwól ją znaleźć GPS-owi): alerty o dronach podają wtedy
 odległość i kierunek.
 
+### Strefa czasowa
+
+Zegar płytki prowadzi czas UTC (tak ustawia go aplikacja i GPS); dzienniki i liczniki pokazują
+czasy w strefie ustawionej tutaj. Domyślnie jest to UTC.
+
+| Komenda | Skutek |
+|---|---|
+| `time zone` | strefa i bieżący czas lokalny |
+| `time zone eu +1` | UTC+1 z czasem letnim jak w UE (UTC+2 od ostatniej niedzieli marca do ostatniej niedzieli października): Polska i większość Europy Środkowej |
+| `time zone +2`, `time zone -3:30` | stałe przesunięcie |
+| `time zone utc` | powrót do UTC |
+
+```
+> time zone eu +1
+node: Time zone set to UTC+1 with EU summer time: now 2026-12-16 19:43 (UTC+1)
+```
+
+Strefa jest zapisywana i przetrwa restart. Zmienia się tylko sposób wyświetlania: dzienniki
+przechowują UTC, więc także starsze wpisy pokażą się w nowej strefie.
+
 ## 3. Wykrywanie dronów
 
 ### Włączanie
@@ -127,8 +147,8 @@ node: detect ON, autostart on, running 2h 10m
 - `running`: od `det on` albo od ostatniego startu.
 - `counting since … UTC, detecting …`: liczniki poniżej trwają mimo restartów, zaników zasilania
   i przechodzenia pracy na jednostkę detektora; zeruje je tylko `det stats reset`. `detecting` to
-  czas, przez który od tamtej chwili wykrywanie było włączone. Czasy są w UTC, tak jak prowadzi je
-  zegar płytki (polski czas zimowy to UTC+1). Liczenie rozpoczęte przy nieustawionym zegarze
+  czas, przez który od tamtej chwili wykrywanie było włączone. Czas jest pokazany w strefie
+  ustawionej komendą `time zone` (rozdział 2), z jej przesunięciem. Liczenie rozpoczęte przy nieustawionym zegarze
   pokazuje `counting for … (clock not set)` i dostaje datę, gdy zegar zostanie ustawiony (z
   telefonu albo GPS); rozpoczęte we wcześniejszej pracy bez zegara pokazuje
   `counting since before …`.
@@ -233,7 +253,7 @@ node: det log: 4 entries, 1 of 512 kB (0%), times UTC
 |---|---|
 | `det log` | 5 najnowszych wpisów i liczba starszych |
 | `det log <n>`, `det log all` | n najnowszych wpisów, najwyżej 50; `all`: 50 |
-| `det log <dzień>` | wpisy z jednego dnia: `2026-12-16`, `12-16`, `today`, `yesterday` (UTC; trzy ostatnie wymagają ustawionego zegara) |
+| `det log <dzień>` | wpisy z jednego dnia: `2026-12-16`, `12-16`, `today`, `yesterday` (dni w strefie `time zone`; trzy ostatnie wymagają ustawionego zegara) |
 | `det log clear` | usuwa cały dziennik |
 
 - `(not followed further: det off)` – dron był jeszcze słyszany, gdy wykrywanie zostało wyłączone
@@ -242,7 +262,7 @@ node: det log: 4 entries, 1 of 512 kB (0%), times UTC
   wpis to jego alert jako drona.
 - Dziennik działa jak dziennik strażnika (rozdział 4): własne 512 kB, około 3000 alertów o dronach;
   alert przy zapełnieniu w 95%; potem, gdy brakuje miejsca, usuwana jest najstarsza ósma część.
-  Czasy są w UTC. Z jednostką detektora dziennik prowadzi Heltec.
+  Czasy są w strefie `time zone`. Z jednostką detektora dziennik prowadzi Heltec.
 
 ### Sprawdzenie, że działa
 
@@ -355,7 +375,7 @@ node: guard log: 37 entries, 5 of 512 kB (0%), times UTC
 |---|---|
 | `guard log` | 5 najnowszych wpisów i liczba starszych |
 | `guard log <n>` | n najnowszych wpisów, najwyżej 50 |
-| `guard log <dzień>` | wpisy z jednego dnia: `2026-12-16`, `12-16`, `today`, `yesterday` (UTC; trzy ostatnie wymagają ustawionego zegara) |
+| `guard log <dzień>` | wpisy z jednego dnia: `2026-12-16`, `12-16`, `today`, `yesterday` (dni w strefie `time zone`; trzy ostatnie wymagają ustawionego zegara) |
 | `guard log clear` | usuwa cały dziennik |
 
 - `not followed further (guard off): …` – atak jeszcze trwał, gdy strażnik został wyłączony (albo
@@ -613,6 +633,7 @@ Wpisywane na kanale `NodeCmd`.
 | `ping` | odpowiada `pong` |
 | `status` | raport z rozdziału 7 |
 | `testalert [sekundy]` | próbny alert po tym czasie (domyślnie 10 s) |
+| `time zone`, `time zone eu +1`, `time zone +h`, `time zone utc` | strefa pokazywanych czasów; czas letni UE; stałe przesunięcie; UTC (domyślnie) |
 | **Wykrywanie dronów** | |
 | `det` | stan i liczniki |
 | `det on`, `det off` | start, stop |

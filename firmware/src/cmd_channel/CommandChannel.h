@@ -21,7 +21,7 @@ namespace cmdch {
 const size_t MAX_COMMAND_LEN = 160;   // longest command line accepted from the app
 const size_t MAX_MESSAGE_LEN = 160;   // upper bound of one outgoing message
 const int MAX_PENDING_COMMANDS = 4;   // commands waiting for the next loop()
-const int MAX_MODULES = 8;
+const int MAX_MODULES = 10;
 
 // Where outgoing messages go. Implemented by the firmware glue (and by tests).
 class Sink {

@@ -108,6 +108,7 @@ void MyMesh::setupCmdChannel() {
   bluetoothStackStarts();
 #endif
 #ifdef WITH_DETECTOR
+  command_channel.addModule(setupTimeZoneModule());   // first: the stored zone is in use before anything shows a time
   cmdch::Module* detector = setupDetectorModule();   // NULL (unsupported platform) is ignored
   cmdch::Module* guard = setupGuardModule();
   // The logs are kept on this board, whichever board the modules work on: their commands

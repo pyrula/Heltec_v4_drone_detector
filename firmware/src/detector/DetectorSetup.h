@@ -21,6 +21,9 @@ class FileLog;
 // setupGuardModule(), add it to the command channel before the link to a detector unit. NULL on
 // platforms without a supported radio, or without memory for it.
 cmdch::Module* setupLogCommands();
+// The time zone of the times shown ("time zone"), stored on this board and passed on to a unit.
+// Call before the other setup functions. NULL on platforms without a supported radio.
+cmdch::Module* setupTimeZoneModule();
 evlog::FileLog* detectorLog();   // for the link to a detector unit; NULL when there is none
 evlog::FileLog* guardLog();
 

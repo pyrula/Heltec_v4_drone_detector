@@ -742,7 +742,7 @@ TEST(GuardLogCommands, TheEntriesOfADay) {
   EXPECT_NE(rig.run("guard log today").find("17th"), std::string::npos);
   EXPECT_NE(rig.run("guard log yesterday").find("16th"), std::string::npos);
   EXPECT_NE(rig.run("guard log 12-17").find("17th"), std::string::npos);
-  EXPECT_EQ(rig.run("guard log 2026-12-01"), "No entries on 2026-12-01 (UTC)");
+  EXPECT_EQ(rig.run("guard log 2026-12-01"), "No entries on 2026-12-01");
   EXPECT_EQ(rig.run("guard log soon").find("Usage: guard log"), 0u);
 }
 

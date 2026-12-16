@@ -23,6 +23,7 @@ detector/SealedRecord.cpp
 detector/SealedStore.cpp
 detector/StatsStore.cpp
 detector/TimeText.cpp
+detector/TimeZone.cpp
 detector/FileLog.cpp
 guard/GuardFrames.cpp
 guard/GuardModule.cpp

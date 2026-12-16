@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "../detector/TimeText.h"
+#include "../detector/TimeZone.h"
 #include "../detector/Tracker.h"   // formatDuration(), appendText()
 
 namespace guard {
@@ -1040,9 +1041,11 @@ void GuardModule::describeCounting(char* dest, size_t dest_size) {
   det::formatDuration(_totals[GUARD_TOTAL_SECONDS], watching, sizeof(watching));
   if (_since.epoch != 0) {
     char when[24];
-    det::formatDateTime(_since.epoch, true, when, sizeof(when));
-    snprintf(dest, dest_size, "counting since %s%s UTC, watching %s, attacks %u",
-             _totals[GUARD_TOTAL_SINCE_ESTIMATED] != 0 ? "before " : "", when, watching,
+    char zone[16];
+    det::formatDateTime(det::localTime(_since.epoch), true, when, sizeof(when));
+    det::formatZoneAt(_since.epoch, zone, sizeof(zone));
+    snprintf(dest, dest_size, "counting since %s%s %s, watching %s, attacks %u",
+             _totals[GUARD_TOTAL_SINCE_ESTIMATED] != 0 ? "before " : "", when, zone, watching,
              (unsigned)_totals[GUARD_TOTAL_ATTACKS]);
   } else if (_since.pending) {
     char counting_for[16];

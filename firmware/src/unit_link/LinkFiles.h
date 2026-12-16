@@ -27,7 +27,7 @@ const uint8_t MSG_FILE_DATA = RELIABLE_FLAG | 0x30;    // either way: file (1), 
 const uint8_t MSG_FILE_REMOVE = RELIABLE_FLAG | 0x31;  // unit -> host: file (1)
 const uint8_t MSG_FILE_RESULT = RELIABLE_FLAG | 0x32;  // host -> unit: file (1), stored (1) or not (0)
 const uint8_t MSG_FILES_DONE = RELIABLE_FLAG | 0x33;   // host -> unit: every file has been sent
-const uint8_t MSG_CONTEXT = 0x40;                      // host -> unit, sent once: flags, position, time
+const uint8_t MSG_CONTEXT = 0x40;                      // host -> unit, sent once: flags, position, time, time zone
 
 const size_t FILE_DATA_HEADER_SIZE = 5;
 const size_t FILE_CHUNK_SIZE = 480;
@@ -170,8 +170,10 @@ private:
   uint32_t _now;
 };
 
-// The context message, built on the Heltec. 'dest' takes CONTEXT_SIZE bytes.
-const size_t CONTEXT_SIZE = 13;
+// The context message, built on the Heltec. 'dest' takes CONTEXT_SIZE bytes. The time zone is the one
+// in use on the Heltec (det::timeZone()); the unit takes it into use (the counters show times in it).
+const size_t CONTEXT_SIZE = 17;
+const size_t CONTEXT_SIZE_WITHOUT_ZONE = 13;   // (version 0.10.0 and earlier)
 void encodeContext(const det::Position& position, uint32_t epoch_seconds, uint8_t dest[CONTEXT_SIZE]);
 
 }  // namespace unitlink

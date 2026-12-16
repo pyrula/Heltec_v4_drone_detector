@@ -6,6 +6,7 @@
 
 #include "RemoteIdSamples.h"
 #include "TimeText.h"
+#include "TimeZone.h"
 
 namespace det {
 
@@ -851,9 +852,11 @@ void DetectorModule::describeCounting(char* dest, size_t dest_size) {
   formatDuration(_totals[TOTAL_SECONDS], detecting, sizeof(detecting));
   if (_since.epoch != 0) {
     char when[24];
-    formatDateTime(_since.epoch, true, when, sizeof(when));
-    snprintf(dest, dest_size, "counting since %s%s UTC, detecting %s",
-             _totals[TOTAL_SINCE_ESTIMATED] != 0 ? "before " : "", when, detecting);
+    char zone[16];
+    formatDateTime(localTime(_since.epoch), true, when, sizeof(when));
+    formatZoneAt(_since.epoch, zone, sizeof(zone));
+    snprintf(dest, dest_size, "counting since %s%s %s, detecting %s",
+             _totals[TOTAL_SINCE_ESTIMATED] != 0 ? "before " : "", when, zone, detecting);
   } else if (_since.pending) {
     char counting_for[16];
     formatDuration((_now - _since.began_millis) / 1000, counting_for, sizeof(counting_for));

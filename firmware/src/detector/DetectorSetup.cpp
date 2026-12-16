@@ -19,6 +19,7 @@
 #include "RadioShare.h"
 #include "SealedStore.h"
 #include "StatsStore.h"
+#include "TimeZone.h"
 
 // Our files live next to the companion's own, in the same file system.
 // What goes into them, and how a save survives a power cut, is in SealedRecord.
@@ -277,6 +278,17 @@ evlog::FileLog* detectorLog() {
   return log;
 }
 
+cmdch::Module* setupTimeZoneModule() {
+  uint8_t* work = (uint8_t*)allocateTable(det::TIME_ZONE_WORK_SIZE);
+  det::TimeZoneStore* store =
+      work != NULL ? createForGood<det::TimeZoneStore>(storedFiles(), work, det::TIME_ZONE_WORK_SIZE) : NULL;
+  det::TimeZoneModule* module = createForGood<det::TimeZoneModule>(store, ownClock());
+  if (module != NULL) {
+    module->begin();   // the stored zone, before anything shows a time
+  }
+  return module;
+}
+
 cmdch::Module* setupLogCommands() {
   evlog::LogCommands* commands = createForGood<evlog::LogCommands>(ownClock());
   if (commands == NULL) {
@@ -374,6 +386,10 @@ cmdch::Module* setupGuardModule() {
 }
 
 cmdch::Module* setupLogCommands() {
+  return NULL;
+}
+
+cmdch::Module* setupTimeZoneModule() {
   return NULL;
 }
 

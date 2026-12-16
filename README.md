@@ -86,6 +86,7 @@ start).
 | `help` | list of commands |
 | `ping`, `status` | check of the channel; versions of the module and of MeshCore, what is switched on (LoRa, `det`, `guard`), the last restart and the run before it, battery, radio, counters, saves, memory |
 | `testalert [s]` | a trial alert after the given time |
+| `time zone [utc\|+h\|eu +h]` | the time zone of the times shown (Poland: `time zone eu +1`) |
 | `det`, `det on\|off` | state of drone detection; switching it on and off |
 | `det list [n]`, `det log [n\|day\|clear]` | drones heard now; the log of detections, kept in flash |
 | `det stats [reset]`, `guard stats [reset]` | the counters, kept across restarts until reset; setting them to zero |
