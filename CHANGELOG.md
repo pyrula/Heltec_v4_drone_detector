@@ -5,6 +5,24 @@ All notable changes to this project are listed here. The format follows
 [Semantic Versioning](https://semver.org/). The rule for raising the version is in
 [README.md](README.md#versions).
 
+## [0.11.0] - 2026-12-16
+
+### Added
+
+- **`time zone`: the times shown in the local zone** (K-13). The board's clock keeps UTC; the logs
+  (`det log`, `guard log`) and the counting lines of `det` and `guard` showed UTC. `time zone eu +1`
+  sets UTC+1 with summer time as in the EU (from 01:00 UTC on the last Sunday of March to 01:00 UTC
+  on the last Sunday of October), `time zone +2` / `-3:30` a fixed offset, `time zone utc` UTC
+  again, `time zone` shows the zone and the local time. Stored in a small record of its own; UTC by
+  default. Only the display changes: the logs keep UTC. `<day>` in the log commands is a day of the
+  zone. The Heltec passes the zone to the detector unit with the position and the time (the
+  context message is 4 bytes longer; a shorter one is still read). Tried on the wired boards:
+  `time zone eu +1`, the counting line of the unit and both logs in UTC+1.
+
+### Changed
+
+- The command channel takes 10 modules instead of 8.
+
 ## [0.10.0] - 2026-12-16
 
 ### Changed

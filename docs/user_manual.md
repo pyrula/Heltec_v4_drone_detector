@@ -99,6 +99,26 @@ board). Without it they are off after a restart: listening all the time costs cu
 Set the position of the board in the app (or let its GPS find it): alerts about drones then give
 the distance and the direction.
 
+### Time zone
+
+The board's clock keeps UTC (the app and the GPS set it so); the logs and the counters show their
+times in the zone set here. By default that is UTC.
+
+| Command | Effect |
+|---|---|
+| `time zone` | the zone and the local time now |
+| `time zone eu +1` | UTC+1 with summer time as in the EU (UTC+2 from the last Sunday of March to the last Sunday of October): Poland and most of Central Europe |
+| `time zone +2`, `time zone -3:30` | a fixed offset |
+| `time zone utc` | back to UTC |
+
+```
+> time zone eu +1
+node: Time zone set to UTC+1 with EU summer time: now 2026-12-16 19:43 (UTC+1)
+```
+
+The zone is stored and survives a restart. Only what is shown changes: the logs keep UTC, so
+older entries are shown in the new zone as well.
+
 ## 3. Drone detection
 
 ### Switching it on
@@ -125,8 +145,8 @@ node: detect ON, autostart on, running 2h 10m
 - `running`: since `det on` or the last start.
 - `counting since … UTC, detecting …`: the counters below go on across restarts, losses of power
   and the work moving to the detector unit; only `det stats reset` sets them to zero. `detecting`
-  is the time detection was on since then. Times are in UTC, as the board's clock keeps them
-  (Polish winter time is UTC+1). A count begun while the clock was not set shows
+  is the time detection was on since then. The time is shown in the zone set with `time zone`
+  (chapter 2), with its offset. A count begun while the clock was not set shows
   `counting for … (clock not set)` and gets its date once the clock is set (from the phone or
   GPS); one from an earlier run without the clock says `counting since before …`.
 - `wifi`, `ble`: how much was received and examined; the number per second is of now. Numbers
@@ -229,7 +249,7 @@ node: det log: 4 entries, 1 of 512 kB (0%), times UTC
 |---|---|
 | `det log` | the newest 5 entries and how many older ones there are |
 | `det log <n>`, `det log all` | the newest n entries, up to 50; `all`: 50 |
-| `det log <day>` | the entries of one day: `2026-12-16`, `12-16`, `today`, `yesterday` (UTC; the last three need the clock set) |
+| `det log <day>` | the entries of one day: `2026-12-16`, `12-16`, `today`, `yesterday` (days of the zone of `time zone`; the last three need the clock set) |
 | `det log clear` | removes all of it |
 
 - `(not followed further: det off)` – the drone was still heard when detection was switched off
@@ -238,7 +258,7 @@ node: det log: 4 entries, 1 of 512 kB (0%), times UTC
   next entry is its alert as a drone.
 - The log works like the guard's log (chapter 4): up to 512 kB of its own, about 3000 drone
   alerts; an alert at 95%; then the oldest eighth is removed whenever room is needed. Times are in
-  UTC. With a detector unit the log is kept by the Heltec.
+  the zone of `time zone`. With a detector unit the log is kept by the Heltec.
 
 ### Checking that it works
 
@@ -351,7 +371,7 @@ node: guard log: 37 entries, 5 of 512 kB (0%), times UTC
 |---|---|
 | `guard log` | the newest 5 entries and how many older ones there are |
 | `guard log <n>` | the newest n entries, up to 50 |
-| `guard log <day>` | the entries of one day: `2026-12-16`, `12-16`, `today`, `yesterday` (UTC; the last three need the clock set) |
+| `guard log <day>` | the entries of one day: `2026-12-16`, `12-16`, `today`, `yesterday` (days of the zone of `time zone`; the last three need the clock set) |
 | `guard log clear` | removes all of it |
 
 - `not followed further (guard off): …` – the attack was still going on when the guard was
@@ -609,6 +629,7 @@ Typed on the `NodeCmd` channel.
 | `ping` | answers `pong` |
 | `status` | the report of chapter 7 |
 | `testalert [seconds]` | a trial alert after that time (default 10 s) |
+| `time zone`, `time zone eu +1`, `time zone +h`, `time zone utc` | the zone of the times shown; EU summer time; a fixed offset; UTC (default) |
 | **Drone detection** | |
 | `det` | state and counters |
 | `det on`, `det off` | start, stop |

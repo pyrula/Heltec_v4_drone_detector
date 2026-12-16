@@ -6,6 +6,7 @@
 
 #include "SealedRecord.h"   // det::crc32()
 #include "TimeText.h"
+#include "TimeZone.h"
 
 namespace evlog {
 
@@ -529,9 +530,11 @@ void LogCommands::showHeader(const Entry& entry, cmdch::Reply& reply) {
     det::appendText(extra, sizeof(extra), used, ", %u write errors", (unsigned)log.writeFailures());
   }
   size_t bytes = log.bytesUsed();
-  reply.printf("%s: %d entries, %u of %u kB (%u%%)%s, times UTC", entry.title, log.count(),
+  char zone[48];
+  det::describeTimeZone(det::timeZone(), zone, sizeof(zone));
+  reply.printf("%s: %d entries, %u of %u kB (%u%%)%s, times %s", entry.title, log.count(),
                (unsigned)((bytes + 1023) / 1024), (unsigned)(LOG_LIMIT / 1024), (unsigned)(bytes * 100 / LOG_LIMIT),
-               extra);
+               extra, zone);
 }
 
 // "12-16 21:30:05 WIFI ATTACK: deauth flood on ..."
@@ -542,7 +545,7 @@ void LogCommands::showLine(FileLog& log, int rank, cmdch::Reply& reply) {
   }
   char when[48];
   if (line.epoch != 0) {
-    det::formatDateTime(line.epoch, false, when, sizeof(when));
+    det::formatDateTime(det::localTime(line.epoch), false, when, sizeof(when));
   } else {
     char up[16];
     det::formatDuration(line.uptime, up, sizeof(up));
@@ -647,8 +650,10 @@ void LogCommands::answer(const Entry& entry, const char* value, cmdch::Reply& re
     return;
   }
 
+  // the day as the user means it: in the time zone set ("time zone")
+  uint32_t now = _clock.epochSeconds();
   int32_t day;
-  if (!det::parseDay(value, _clock.epochSeconds(), day)) {
+  if (!det::parseDay(value, now != 0 ? det::localTime(now) : 0, day)) {
     reply.printf("Usage: %s [n | 2026-12-16 | 12-16 | today | yesterday | clear] (12-16, today and "
                  "yesterday need the clock set)",
                  entry.title);
@@ -658,7 +663,7 @@ void LogCommands::answer(const Entry& entry, const char* value, cmdch::Reply& re
   int shown = 0;
   for (int rank = 0; rank < total; rank++) {
     uint32_t epoch = log.dateOf(rank);
-    if (epoch == 0 || (int32_t)(epoch / 86400) != day) {
+    if (epoch == 0 || (int32_t)(det::localTime(epoch) / 86400) != day) {
       continue;
     }
     if (found == 0) {
@@ -671,7 +676,7 @@ void LogCommands::answer(const Entry& entry, const char* value, cmdch::Reply& re
     }
   }
   if (found == 0) {
-    reply.printf("No entries on %s (UTC)", value);
+    reply.printf("No entries on %s", value);
   } else if (found > shown) {
     reply.printf("+%d older entries that day not shown", found - shown);
   }

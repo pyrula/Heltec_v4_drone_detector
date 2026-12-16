@@ -4,7 +4,8 @@
 #include <stdint.h>
 
 // Dates and times as text, for the counters and the logs. The board's clock counts seconds
-// since 1970 in UTC (the app and the GPS set it so) and knows no time zone: times are UTC.
+// since 1970 in UTC (the app and the GPS set it so); what is shown is moved into the time zone
+// set by the user first (TimeZone.h). These functions format and read whatever they are given.
 // No hardware dependencies.
 
 namespace det {

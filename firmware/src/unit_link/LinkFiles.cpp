@@ -2,6 +2,8 @@
 
 #include <string.h>
 
+#include "../detector/TimeZone.h"
+
 namespace unitlink {
 
 static void putU16(uint8_t* dest, size_t value) {
@@ -417,6 +419,7 @@ void encodeContext(const det::Position& position, uint32_t epoch_seconds, uint8_
   putU32(&dest[1], (uint32_t)position.lat_e7);
   putU32(&dest[5], (uint32_t)position.lon_e7);
   putU32(&dest[9], epoch_seconds);
+  det::encodeTimeZone(det::timeZone(), &dest[13]);
 }
 
 UnitContext::UnitContext() : _time_known(false), _epoch(0), _epoch_at(0), _now(0) {
@@ -435,7 +438,7 @@ bool UnitContext::take(const Frame& frame, uint32_t now_millis) {
   if (frame.type != MSG_CONTEXT) {
     return false;
   }
-  if (frame.len < CONTEXT_SIZE) {
+  if (frame.len < CONTEXT_SIZE_WITHOUT_ZONE) {
     return true;
   }
   uint8_t flags = frame.payload[0];
@@ -446,6 +449,10 @@ bool UnitContext::take(const Frame& frame, uint32_t now_millis) {
   _epoch = getU32(&frame.payload[9]);
   _epoch_at = now_millis;
   _now = now_millis;
+  det::TimeZone zone;
+  if (frame.len >= CONTEXT_SIZE && det::decodeTimeZone(&frame.payload[13], det::TIME_ZONE_BLOB_SIZE, zone)) {
+    det::setTimeZone(zone);   // the times the modules here show are in it
+  }
   return true;
 }
 
