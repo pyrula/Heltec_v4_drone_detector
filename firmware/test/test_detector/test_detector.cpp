@@ -585,7 +585,7 @@ TEST(Detector, StatusShowsCountersAndRates) {
   rig.advance(det::RATE_WINDOW_MILLIS);          // second window: 5 s
 
   EXPECT_EQ(rig.run("det"),
-            "detect ON, autostart off, running 10s\n"
+            "detect ON, autostart off, running 10s\ncounting for 10s (clock not set), detecting 10s\n"
             "wifi: 1500 frames, 900 beacons, 300/s\n"
             "ble: 250 adverts, 50/s\n"
             "rid: 0 decoded, 0 rejected\n"
@@ -662,7 +662,7 @@ TEST(Detector, CommandParsingIsForgiving) {
   EXPECT_EQ(rig.run("det autostart"), "Usage: det autostart on|off");
   EXPECT_EQ(rig.run("det autostart maybe"), "Usage: det autostart on|off");
   EXPECT_EQ(rig.run("det frobnicate"),
-            "Usage: det [on|off|list|log|ch|selftest] | det autostart|wifi|ble|possible on|off | "
+            "Usage: det [on|off|list|log|ch|stats|selftest] | det autostart|wifi|ble|possible on|off | "
             "det update <s>|off | det ignore [n|clear] | det log [all|clear]");
   EXPECT_EQ(rig.run("detect"), "Unknown command 'detect'. Send 'help'.");
 }
@@ -1320,7 +1320,7 @@ TEST(PossibleDrones, NetworkWithADroneNameIsAnnounced) {
 
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
   EXPECT_EQ(rig.sink.alerts()[0], "POSSIBLE DRONE: WiFi \"TELLO-5A3F21\" (DJI Tello) rssi -58");
-  EXPECT_EQ(rig.run("det"), "detect ON, autostart off, running 0s\n"
+  EXPECT_EQ(rig.run("det"), "detect ON, autostart off, running 0s\ncounting for 0s (clock not set), detecting 0s\n"
                             "wifi: 0 frames, 0 beacons, 0/s\n"
                             "ble: 0 adverts, 0/s\n"
                             "rid: 0 decoded, 0 rejected\n"

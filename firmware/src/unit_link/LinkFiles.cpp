@@ -45,12 +45,72 @@ MirrorHost::MirrorHost(det::BlobFiles& files, const MirroredFile* list, int coun
                        size_t scratch_size)
     : _files(files), _list(list), _count(count > MAX_MIRRORED_FILES ? MAX_MIRRORED_FILES : count), _scratch(scratch),
       _scratch_size(scratch_size), _active(false), _done(false), _send_file(0), _send_loaded(false), _send_len(0),
-      _send_at(0), _send_empty_told(false), _in_file(-1), _in_total(0), _in_received(0), _writes_failed(0),
-      _files_stored(0) {
+      _send_at(0), _send_empty_told(false), _in_file(-1), _in_total(0), _in_received(0), _now(0),
+      _held_stored_at(0), _held_clock_started(false), _writes_failed(0), _files_stored(0) {
   memset(_result_pending, 0, sizeof(_result_pending));
+  memset(_held, 0, sizeof(_held));
+}
+
+void MirrorHost::setDeferredMemory(uint8_t* memory, size_t size) {
+  size_t used = 0;
+  for (int i = 0; i < _count; i++) {
+    _held[i].data = NULL;
+    _held[i].len = 0;
+    _held[i].dirty = false;
+    if (!_list[i].deferred || memory == NULL || used + _list[i].capacity > size) {
+      continue;
+    }
+    _held[i].data = &memory[used];
+    used += _list[i].capacity;
+  }
+}
+
+bool MirrorHost::holding() const {
+  for (int i = 0; i < _count; i++) {
+    if (_held[i].dirty) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool MirrorHost::storeHeld() {
+  bool ok = true;
+  for (int i = 0; i < _count; i++) {
+    Held& held = _held[i];
+    if (!held.dirty) {
+      continue;
+    }
+    held.dirty = false;
+    if (_files.write(_list[i].path, held.data, held.len)) {
+      _files_stored++;
+    } else {
+      _writes_failed++;
+      ok = false;
+    }
+  }
+  _held_stored_at = _now;
+  return ok;
+}
+
+void MirrorHost::tick(uint32_t now_millis) {
+  _now = now_millis;
+  if (!_held_clock_started) {
+    _held_clock_started = true;
+    _held_stored_at = now_millis;
+  }
+  if (now_millis - _held_stored_at >= DEFERRED_STORE_MILLIS) {
+    if (holding()) {
+      storeHeld();
+    } else {
+      _held_stored_at = now_millis;
+    }
+  }
 }
 
 void MirrorHost::begin() {
+  storeHeld();   // (stored when the last session ended: the files are read from storage now)
+  _held_clock_started = false;
   _active = true;
   _done = false;
   _send_file = 0;
@@ -63,6 +123,7 @@ void MirrorHost::stop() {
   _active = false;
   _done = false;
   _in_file = -1;
+  storeHeld();   // the modules of this board read them next
 }
 
 void MirrorHost::pump(HostSession& session) {
@@ -122,6 +183,7 @@ void MirrorHost::pump(HostSession& session) {
 bool MirrorHost::handle(const Frame& frame) {
   if (frame.type == MSG_FILE_REMOVE) {
     if (_active && _done && frame.len >= 1 && frame.payload[0] < _count) {
+      _held[frame.payload[0]].dirty = false;
       _files.remove(_list[frame.payload[0]].path);
     }
     return true;
@@ -156,6 +218,15 @@ bool MirrorHost::handle(const Frame& frame) {
   }
   _in_received += piece;
   if (_in_received == _in_total) {   // the whole file is here: now it is stored
+    Held& held = _held[file];
+    if (held.data != NULL) {   // ... or held, to be stored later (see MirroredFile::deferred)
+      memcpy(held.data, _scratch, _in_total);
+      held.len = _in_total;
+      held.dirty = true;
+      _result_pending[file] = 1;
+      _in_file = -1;
+      return true;
+    }
     bool stored = _files.write(_list[file].path, _scratch, _in_total);
     if (stored) {
       _files_stored++;

@@ -15,8 +15,10 @@
 #include "../../src/detector/RadioShare.h"
 #include "../../src/detector/RemoteIdSamples.h"
 #include "../../src/detector/SealedStore.h"
+#include "../../src/detector/StatsStore.h"
 #include "../../src/guard/GuardModule.h"
 #include "../../src/guard/GuardStore.h"
+#include "../../src/unit_link/LinkEvents.h"
 #include "../../src/unit_link/LinkFiles.h"
 #include "../../src/unit_link/LinkFrame.h"
 #include "../../src/unit_link/LinkNodes.h"
@@ -1257,13 +1259,33 @@ public:
 
 const size_t GUARD_RECORD_SIZE = det::SEALED_HEADER_SIZE + guard::GUARD_CONTENT_SIZE;
 
+// The files of unit_link/LinkModules.h.
+const int MIRRORED = 6;
+const size_t UNIT_FILES_MEMORY = 2 * det::STORE_RECORD_SIZE + 2 * GUARD_RECORD_SIZE + 2 * det::STATS_RECORD_SIZE;
+
 struct MirrorList {
-  unitlink::MirroredFile files[4];
+  unitlink::MirroredFile files[MIRRORED];
   MirrorList() {
-    files[0] = { det::SealedStore::SLOT_PATHS[0], det::STORE_RECORD_SIZE };
-    files[1] = { det::SealedStore::SLOT_PATHS[1], det::STORE_RECORD_SIZE };
-    files[2] = { guard::SealedGuardStore::SLOT_PATHS[0], GUARD_RECORD_SIZE };
-    files[3] = { guard::SealedGuardStore::SLOT_PATHS[1], GUARD_RECORD_SIZE };
+    files[0] = { det::SealedStore::SLOT_PATHS[0], det::STORE_RECORD_SIZE, false };
+    files[1] = { det::SealedStore::SLOT_PATHS[1], det::STORE_RECORD_SIZE, false };
+    files[2] = { guard::SealedGuardStore::SLOT_PATHS[0], GUARD_RECORD_SIZE, false };
+    files[3] = { guard::SealedGuardStore::SLOT_PATHS[1], GUARD_RECORD_SIZE, false };
+    files[4] = { det::SealedStatsStore::SLOT_PATHS[0], det::STATS_RECORD_SIZE, true };
+    files[5] = { det::SealedStatsStore::SLOT_PATHS[1], det::STATS_RECORD_SIZE, true };
+  }
+};
+
+// What the guard of a board handed to the log.
+class RecordingLog : public guard::EventLog {
+public:
+  struct Entry {
+    uint8_t kind;
+    std::string text;
+    uint32_t age_millis;
+  };
+  std::vector<Entry> entries;
+  void record(uint8_t kind, const char* text, uint32_t age_millis) override {
+    entries.push_back({ kind, text, age_millis });
   }
 };
 
@@ -1273,8 +1295,11 @@ struct DetectionModules {
   // 'detector_radio', 'guard_radio': what the modules listen with instead of 'radio' (a unit
   // that also has the Heltec's radio: each module is a user of the pair of them).
   DetectionModules(det::BlobFiles& files, det::PositionSource& position, det::TimeSource& clock,
-                   det::ScanBackend* detector_radio = nullptr, det::ScanBackend* guard_radio = nullptr)
-      : guard_work(guard::GUARD_STORE_WORK_SIZE),
+                   det::ScanBackend* detector_radio = nullptr, det::ScanBackend* guard_radio = nullptr,
+                   uint32_t stats_millis = det::STATS_SAVE_MILLIS)
+      : stats_work(det::STATS_STORE_WORK_SIZE),
+        stats_store(files, stats_work.data(), stats_work.size()),
+        guard_work(guard::GUARD_STORE_WORK_SIZE),
         guard_store(files, guard_work.data(), guard_work.size()),
         guard_module(guard_radio != nullptr ? *guard_radio : radio, guard_store),
         detector_work(det::STORE_WORK_SIZE),
@@ -1286,6 +1311,8 @@ struct DetectionModules {
                         clock) {
     switched[0] = &detector_module;   // the order both boards agree on
     switched[1] = &guard_module;
+    detector_module.attachStats(stats_store, stats_millis);
+    guard_module.attachStats(stats_store, clock, stats_millis);
   }
 
   // The sample drone transmits for a while; the modules run in between.
@@ -1298,6 +1325,8 @@ struct DetectionModules {
   }
 
   QuietRadio radio;
+  std::vector<uint8_t> stats_work;
+  det::SealedStatsStore stats_store;
   std::vector<uint8_t> guard_work;
   guard::SealedGuardStore guard_store;
   guard::GuardModule guard_module;
@@ -1316,9 +1345,9 @@ struct UnitBoard {
   // the modules listen with the pair of them.
   UnitBoard(unitlink::Port& port, const MirrorList& list, const unitlink::UnitReport* self_test = nullptr,
             bool two_radios = false)
-      : memory(2 * det::STORE_RECORD_SIZE + 2 * GUARD_RECORD_SIZE),
+      : memory(UNIT_FILES_MEMORY),
         queue(16384),
-        mirror(list.files, 4, memory.data(), memory.size()),
+        mirror(list.files, MIRRORED, memory.data(), memory.size()),
         node(port, queue.data(), queue.size(), "0.6.0"),
         channel(node.sink(), cmdch::MAX_MESSAGE_LEN),
         frame_room(8),
@@ -1328,10 +1357,13 @@ struct UnitBoard {
         detector_user(share, 0x01, true),
         guard_user(share, 0x02, false),
         modules(mirror, context, context, two_radios ? &detector_user : nullptr,
-                two_radios ? &guard_user : nullptr) {
+                two_radios ? &guard_user : nullptr, det::STATS_SAVE_MILLIS_ON_UNIT),
+        events(0x5EED0001) {
     if (two_radios) {
       node.attachRadio(remote);
     }
+    modules.guard_module.attachEventLog(events);
+    node.attachEvents(events);
     channel.addModule(&modules.detector_module);
     channel.addModule(&modules.guard_module);
     node.attach(channel);
@@ -1357,6 +1389,7 @@ struct UnitBoard {
   det::RadioUser detector_user;
   det::RadioUser guard_user;
   DetectionModules modules;
+  unitlink::EventRelay events;
 };
 
 // The Heltec with its files, its position and its clock, and a unit that can be powered,
@@ -1365,10 +1398,14 @@ struct StoreRig : det::PositionSource, det::TimeSource {
   StoreRig()
       : scratch(det::STORE_RECORD_SIZE),
         host_queue(8192),
-        mirror_host(host_files, list.files, 4, scratch.data(), scratch.size()),
+        mirror_host(host_files, list.files, MIRRORED, scratch.data(), scratch.size()),
         host_node(host_end, host_queue.data(), host_queue.size(), "0.6.0", 154, 1, user),
         handed_over(host_node, HANDED_OVER, 2),
-        host_channel(user, 154) {
+        host_channel(user, 154),
+        deferred(2 * det::STATS_RECORD_SIZE),
+        intake(board_log) {
+    mirror_host.setDeferredMemory(deferred.data(), deferred.size());
+    host_node.attachEvents(intake);
     host_node.attachFiles(mirror_host);
     host_node.attachContext(*this, *this);
     host_channel.addModule(&handed_over);
@@ -1453,6 +1490,9 @@ struct StoreRig : det::PositionSource, det::TimeSource {
   unitlink::HostNode host_node;
   unitlink::RemoteCommands handed_over;
   cmdch::CommandChannel host_channel;
+  std::vector<uint8_t> deferred;
+  RecordingLog board_log;
+  unitlink::EventIntake intake;
   std::unique_ptr<UnitBoard> unit;
   det::Position position;
   bool clock_set = false;
@@ -1508,8 +1548,11 @@ TEST(LinkFiles, WhatTheUnitSavesIsStoredOnTheBoard) {
   EXPECT_TRUE(rig.guardSettingsOnTheBoard().autostart);
   EXPECT_EQ(0u, rig.mirror_host.writesFailed());
 
-  // the files on the board are the unit's copy, byte for byte
+  // the files on the board are the unit's copy, byte for byte (the counters are held, see LinkStats)
   for (const unitlink::MirroredFile& file : rig.list.files) {
+    if (file.deferred) {
+      continue;
+    }
     Bytes copy(file.capacity);
     copy.resize(rig.unit->mirror.read(file.path, copy.data(), copy.size()));
     auto on_board = rig.host_files.files.find(file.path);
@@ -1691,11 +1734,16 @@ struct SwitchRig : det::PositionSource, det::TimeSource, unitlink::UnitPower, un
   explicit SwitchRig(const unitlink::UnitPolicy& policy = unitlink::UNIT_FIXED)
       : scratch(det::STORE_RECORD_SIZE),
         host_queue(8192),
-        mirror_host(host_files, list.files, 4, scratch.data(), scratch.size()),
+        mirror_host(host_files, list.files, MIRRORED, scratch.data(), scratch.size()),
         host_node(host_end, host_queue.data(), host_queue.size(), "0.6.0", 154, 1, user),
         board(host_files, *this, *this),
         unit_switch(host_node, HANDED_OVER, 2, policy),
-        host_channel(user, 154) {
+        host_channel(user, 154),
+        deferred(2 * det::STATS_RECORD_SIZE),
+        intake(board_log) {
+    mirror_host.setDeferredMemory(deferred.data(), deferred.size());
+    host_node.attachEvents(intake);
+    board.guard_module.attachEventLog(board_log);
     host_node.attachFiles(mirror_host);
     host_node.attachContext(*this, *this);
     host_node.attachModules(board.switched, 2);
@@ -1838,6 +1886,9 @@ struct SwitchRig : det::PositionSource, det::TimeSource, unitlink::UnitPower, un
   bool unit_two_radios = false;
   unitlink::UnitSwitch unit_switch;
   cmdch::CommandChannel host_channel;
+  std::vector<uint8_t> deferred;
+  RecordingLog board_log;   // the guard's log the Heltec keeps: its own guard and the unit's log here
+  unitlink::EventIntake intake;
   std::unique_ptr<UnitBoard> unit;
   bool enabled = true;         // the level of the unit's enable pin (pulled up while nobody drives it)
   int pulled_low = 0;
@@ -3140,4 +3191,104 @@ TEST(LinkTwoRadios, ABadLineLosesNoFrameOfTheBoardsRadio) {
   }
   EXPECT_NE(std::string::npos, status.find("rid: 6 decoded, 0 rejected"))
       << "every one of the six frames arrived, and arrived once: " << status;
+}
+
+
+/* ------------------------ counters and the guard's log, with a unit ------------------------ */
+
+TEST(LinkStats, TheCountersGoOnAcrossBothBoardsAndTheUnitsAreKeptWhenItIsGone) {
+  SwitchRig rig(unitlink::UNIT_PLUGGABLE);   // (a soldered-in unit is looked for only at the start)
+  rig.boot();
+  rig.type("guard on");
+  rig.run(20000, 50);   // the board watches for 20 s
+  rig.powerUnit();
+  rig.run(3000, 10);
+  ASSERT_TRUE(rig.unit->modules.guard_module.isRunning());
+  // the board wrote its counters when the unit took over: the unit goes on from them
+  Bytes stored_at_handover = rig.host_files.files[det::SealedStatsStore::SLOT_PATHS[0]];
+  ASSERT_FALSE(stored_at_handover.empty());
+
+  rig.run(25000, 50);   // the unit writes its counters every 10 s: the board holds them in memory
+  EXPECT_TRUE(rig.mirror_host.holding());
+  EXPECT_EQ(stored_at_handover, rig.host_files.files[det::SealedStatsStore::SLOT_PATHS[0]]);
+
+  rig.unplugUnit();     // gone: the board stores what it holds, and its own guard goes on from there
+  rig.run(5000, 10);
+  EXPECT_FALSE(rig.mirror_host.holding());
+  ASSERT_TRUE(rig.board.guard_module.isRunning());
+  uint32_t watched = rig.board.guard_module.total(guard::GUARD_TOTAL_SECONDS);
+  EXPECT_GE(watched, 20u + 25u - 10u);   // at most the unit's last 10 s are lost
+  EXPECT_LE(watched, 20u + 3u + 25u + 5u);
+}
+
+TEST(LinkStats, WhileTheUnitWorksTheBoardStoresItsCountersEveryFewMinutes) {
+  SwitchRig rig;
+  rig.boot();
+  rig.powerUnit();
+  rig.run(3000, 10);
+  rig.type("guard on");
+  int writes = rig.host_files.writes;
+  rig.run(unitlink::DEFERRED_STORE_MILLIS - 30000, 100);
+  EXPECT_EQ(writes, rig.host_files.writes);   // held: about 27 copies came, none was written
+  rig.run(40000, 100);
+  EXPECT_GT(rig.host_files.writes, writes);
+}
+
+TEST(LinkEvents, TheUnitsGuardLogsIntoTheLogOfTheBoard) {
+  SwitchRig rig;
+  rig.boot();
+  rig.powerUnit();
+  rig.run(3000);
+  rig.type("guard on", 1000);
+  rig.type("guard off", 1000);
+  ASSERT_EQ(2u, rig.board_log.entries.size());
+  EXPECT_EQ("Guard ON", rig.board_log.entries[0].text);
+  EXPECT_EQ(guard::EVENT_NOTE, rig.board_log.entries[0].kind);
+  EXPECT_EQ("Guard OFF", rig.board_log.entries[1].text);
+  EXPECT_EQ(0, rig.unit->events.waiting());   // the board has them: the unit keeps none
+}
+
+TEST(LinkEvents, AnEventLostWithTheSessionComesInTheNextOneOnceAndDatedRight) {
+  // (in a socket: a soldered-in unit that falls silent is restarted, and what it held is gone)
+  SwitchRig rig(unitlink::UNIT_PLUGGABLE);
+  rig.boot();
+  rig.powerUnit();
+  rig.run(3000);
+  rig.unit_to_host.cut = true;   // nothing comes back from the unit for a while
+  rig.type("guard on", 4000);    // carried out there; the board takes the unit for lost
+  EXPECT_TRUE(rig.board_log.entries.empty());
+  EXPECT_EQ(1, rig.unit->events.waiting());
+  rig.unit_to_host.cut = false;
+  rig.run(6000);
+  int guard_on = 0;
+  for (const RecordingLog::Entry& entry : rig.board_log.entries) {
+    if (entry.text == "Guard ON") {
+      guard_on++;
+      EXPECT_GE(entry.age_millis, 4000u);   // it happened when the command came, not when it arrived
+    }
+  }
+  EXPECT_EQ(1, guard_on);
+  EXPECT_EQ(0, rig.unit->events.waiting());
+}
+
+TEST(LinkEvents, TheBoardTakesAnEventItHasOnlyOnce) {
+  RecordingLog log;
+  unitlink::EventIntake intake(log);
+  Frame frame;
+  memset(&frame, 0, sizeof(frame));
+  frame.type = unitlink::MSG_GUARD_EVENT;
+  const uint8_t header[13] = { 1, 0, 0, 0, 7, 0, 0, 0, 0xE8, 0x03, 0, 0, guard::EVENT_BEGINS };
+  memcpy(frame.payload, header, sizeof(header));
+  memcpy(&frame.payload[13], "WIFI ATTACK: x", 14);
+  frame.len = 27;
+  EXPECT_TRUE(intake.handle(frame));
+  EXPECT_TRUE(intake.handle(frame));   // again: its answer was lost
+  ASSERT_EQ(1u, log.entries.size());
+  EXPECT_EQ("WIFI ATTACK: x", log.entries[0].text);
+  EXPECT_EQ(1000u, log.entries[0].age_millis);
+  frame.payload[0] = 2;   // the same number from a unit that started anew is another event
+  EXPECT_TRUE(intake.handle(frame));
+  EXPECT_EQ(2u, log.entries.size());
+  frame.type = unitlink::MSG_TEXT;
+  EXPECT_FALSE(intake.handle(frame));
 }

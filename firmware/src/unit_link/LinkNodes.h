@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "../cmd_channel/CommandChannel.h"
+#include "LinkEvents.h"
 #include "LinkFiles.h"
 #include "LinkRadio.h"
 #include "LinkSession.h"
@@ -92,6 +93,8 @@ public:
 
   // The modules' stored files, which the unit gets a copy of and writes back to.
   void attachFiles(MirrorHost& files) { _files = &files; }
+  // Where the events of the unit's guard go: the log this board keeps.
+  void attachEvents(EventIntake& events) { _events = &events; }
   // Where this board is and what time it is, passed on every few seconds.
   void attachContext(det::PositionSource& position, det::TimeSource& clock) {
     _position = &position;
@@ -170,6 +173,7 @@ private:
   SessionLine _line;
   RadioServer* _radio;
   cmdch::Sink& _sink;
+  EventIntake* _events;
   uint32_t _alerts;           // of the sessions that have ended
   uint32_t _session_alerts;   // of this one, as the unit last said
   MirrorHost* _files;
@@ -412,6 +416,8 @@ public:
   void attach(cmdch::CommandChannel& channel) { _channel = &channel; }
   // The copy of the modules' files, and where and when the unit is.
   void attachFiles(MirrorUnit& files) { _files = &files; }
+  // The events of the guard here, for the log the Heltec keeps.
+  void attachEvents(EventRelay& events) { _events = &events; }
   void attachContext(UnitContext& context) { _context = &context; }
   // The detection modules, the same ones in the same order as on the Heltec. They are paused
   // here and now, resumed when a session is ready and paused again when it is lost. The
@@ -473,6 +479,7 @@ private:
   RemoteRadio* _radio;
   cmdch::CommandChannel* _channel;
   MirrorUnit* _files;
+  EventRelay* _events;
   UnitContext* _context;
   bool _ready;   // session on, files here: NODE_CONNECTED was told
   cmdch::Module* const* _modules;

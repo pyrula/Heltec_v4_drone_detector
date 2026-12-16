@@ -38,7 +38,12 @@ const uint32_t CONTEXT_MILLIS = 5000;
 struct MirroredFile {
   const char* path;
   size_t capacity;   // the longest it gets
+  // Written by the unit often (the counters, every few seconds): the Heltec keeps what came in
+  // memory and stores it every DEFERRED_STORE_MILLIS and when the session ends (see MirrorHost).
+  bool deferred;
 };
+
+const uint32_t DEFERRED_STORE_MILLIS = 300000;
 
 /* ------------------------------------ the Heltec's side ------------------------------------ */
 
@@ -47,9 +52,17 @@ public:
   // 'scratch' must hold the longest file of the list and stay valid.
   MirrorHost(det::BlobFiles& files, const MirroredFile* list, int count, uint8_t* scratch, size_t scratch_size);
 
+  // Memory for the files marked 'deferred': their capacities together. Without it they are
+  // stored at once, like the others.
+  void setDeferredMemory(uint8_t* memory, size_t size);
+
   void begin();   // a session began: every file is to be sent
-  void stop();    // the session ended
+  void stop();    // the session ended: what is held of the deferred files is stored
   bool done() const { return _done; }   // all files were handed to the stream
+  // Call on every pass while the session is on: stores the deferred files when it is time.
+  void tick(uint32_t now_millis);
+  bool storeHeld();   // stores what is held of the deferred files now; false: a write failed
+  bool holding() const;   // something of the deferred files is not stored yet
 
   // Call on every pass while the session is on: sends as much as the queue takes.
   void pump(HostSession& session);
@@ -79,6 +92,16 @@ private:
   size_t _in_total;
   size_t _in_received;
   uint8_t _result_pending[MAX_MIRRORED_FILES];   // 0: none, 1: stored, 2: not stored
+
+  struct Held {
+    uint8_t* data;   // NULL: the file is stored at once
+    size_t len;
+    bool dirty;      // came from the unit, not stored yet
+  };
+  Held _held[MAX_MIRRORED_FILES];
+  uint32_t _now;
+  uint32_t _held_stored_at;
+  bool _held_clock_started;   // the time of this session is known (tick() came)
 
   uint32_t _writes_failed;
   uint32_t _files_stored;

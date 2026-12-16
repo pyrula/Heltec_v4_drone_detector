@@ -3,6 +3,9 @@
 #include "../cmd_channel/AlertBudget.h"
 #include "../cmd_channel/CommandChannel.h"
 #include "../detector/ScanBackend.h"
+#include "../detector/StatsStore.h"
+#include "../detector/Tracker.h"
+#include "GuardEvents.h"
 #include "GuardFrames.h"
 #include "GuardNetworks.h"
 #include "GuardStore.h"
@@ -20,6 +23,8 @@
 //   guard watch <n>          watch network <n> of the last scan (stored)
 //   guard unwatch <n>        stop watching network <n> of the watched ones
 //   guard learn <n>          take watched network <n> in anew, as it is on the air now
+//   guard stats [reset]      the counters since they were last reset (kept in flash); reset them
+//   guard log ...            the log of attacks: answered by the Heltec (GuardLogModule), not here
 //
 // Recognised so far:
 //  - floods of frames that disconnect devices from a network (deauthentication,
@@ -150,6 +155,20 @@ struct AttackLife {
   uint32_t last_frame_at;
   uint32_t last_alert_at;
   uint16_t bursts;           // times it came back after a pause (ATTACK_MERGE_MILLIS); 0 = it went on without one
+  bool logged;               // its beginning went to the log (EventLog)
+};
+
+// The counters kept across restarts (det::StatsStore), in the order they are stored.
+enum GuardTotal {
+  GUARD_TOTAL_SINCE = 0,          // when counting began, seconds since 1970; 0 = not known
+  GUARD_TOTAL_SECONDS,            // time spent watching
+  GUARD_TOTAL_FRAMES,             // disconnect frames, without repetitions
+  GUARD_TOTAL_TO_EVERYONE,        // ... of them addressed to all devices of a network
+  GUARD_TOTAL_REPEATS,            // repetitions of frames already counted
+  GUARD_TOTAL_ATTACKS,            // attacks recognised (tools nearby not counted)
+  GUARD_TOTAL_ALERTS,
+  GUARD_TOTAL_SINCE_ESTIMATED,    // 1: the start was found out afterwards, from the watching time
+  GUARD_TOTAL_COUNT,
 };
 
 enum AttackKind : uint8_t {
@@ -266,6 +285,17 @@ public:
 
   void begin();   // loads the settings; call once at boot
 
+  // Keeps the counters across restarts in 'store', written this often while watching (and
+  // when watching stops); 'clock' says when counting began. Without it they count from the
+  // start of the board.
+  void attachStats(det::StatsStore& store, det::TimeSource& clock, uint32_t save_millis = det::STATS_SAVE_MILLIS) {
+    _stats = &store;
+    _clock = &clock;
+    _stats_save_millis = save_millis;
+  }
+  // Where the beginnings and ends of attacks go ("guard log").
+  void attachEventLog(EventLog& log) { _events = &log; }
+
   // The work moves to the detector unit and back, see cmdch::Module.
   bool wantsToWork() const override { return _wanted; }
   void pause() override;
@@ -288,12 +318,25 @@ public:
   uint32_t alertsSent() const { return _alerts_sent; }
   uint32_t alertCount() const override { return _alerts_sent; }
   bool describeState(char* text, size_t size) const override;
-  uint32_t framesCounted() const { return _frames_total; }
+  uint32_t framesCounted() const { return _totals[GUARD_TOTAL_FRAMES]; }
   uint32_t networksHeard() const { return _networks_total; }
+  uint32_t total(GuardTotal which) const { return _totals[which]; }
 
 private:
   bool start();
-  void stop();
+  void stop(const char* reason);   // 'reason': for the log, why attacks going on are not followed further
+  void loadTotals();
+  void addWatchingTime();
+  bool saveTotals();
+  void saveTotalsWhenDue();
+  void settleSince();
+  void describeCounting(char* dest, size_t dest_size);
+  void showTotals(cmdch::Reply& reply);
+  void statsCommand(const char* value, cmdch::Reply& reply);
+  void logBegin(AttackLife& attack, AttackKind kind);
+  void logStopped(AttackLife& attack, AttackKind kind, const char* reason);
+  void logEvent(uint8_t kind, const char* text, uint32_t age_millis);
+  void restartText(int index, char* dest, size_t dest_size) const;
   void dropWhatTheRadioCounted();
   void takeFromRadio();
   void showStatus(cmdch::Reply& reply);
@@ -365,10 +408,21 @@ private:
 
   uint32_t _networks_total;
   uint16_t _one_clock_now;   // the most networks with one clock, as of the latest look
-  uint32_t _frames_total;
-  uint32_t _to_everyone_total;
-  uint32_t _repeats_total;
   uint32_t _alerts_sent;
+
+  // the counters kept across restarts
+  det::StatsStore* _stats;
+  det::TimeSource* _clock;
+  uint32_t _stats_save_millis;
+  uint32_t _totals[GUARD_TOTAL_COUNT];
+  det::CountingStart _since;
+  bool _totals_changed;
+  uint32_t _totals_saved_at;
+  bool _totals_save_failed;
+  uint32_t _counted_at;        // watching time up to here is in the totals
+  uint32_t _counted_millis;    // ... and this much of less than a second
+
+  EventLog* _events;
   cmdch::AlertBudget _own_budget;   // used unless a shared one is set
   cmdch::AlertBudget* _budget;
 
