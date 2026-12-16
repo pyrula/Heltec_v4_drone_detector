@@ -4944,6 +4944,17 @@ TEST(GuardTwoRadios, TheNameOfANetworkHeardByTheHeltecComesWithTheAlert) {
   EXPECT_EQ(1, rig.to_unit.count(unitlink::MSG_RADIO_NAMES));   // ... and not again for every report
 }
 
+// A transmitter in the 5 GHz band (heard by the unit) is given with its channel too.
+TEST(GuardTwoRadios, AChannelOfThe5GhzBandIsSaidInAlerts) {
+  PairRig rig;
+  rig.run("guard on");
+  rig.advance(2000);
+  rig.own.hear(OFFICE, 14, false, 12, -70, 149);
+  rig.advance(1500);
+  ASSERT_EQ(rig.sink.alerts().size(), 1u);
+  EXPECT_NE(rig.sink.alerts()[0].find("02:47:55:41:52:45 ch 149, 14 frames"), std::string::npos) << rig.sink.alerts()[0];
+}
+
 TEST(GuardTwoRadios, TheHeltecsRadioTakesThe24GhzBandWhileTheGuardListens) {
   PairRig rig;
   rig.run("guard on");

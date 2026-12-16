@@ -33,6 +33,14 @@ All notable changes to this project are listed here. The format follows
   88 kB, 82 kB at the lowest with the phone connecting and synchronising, where version 0.7.0 fell
   to 39 kB in one night. The queue keeps MeshCore's rules. `hooks.patch` grows from 49 to 78 lines.
 
+### Fixed
+
+- Answers and alerts on the `NodeCmd` channel showed in the app as "63 hops, 4-byte": they carried
+  the path value MeshCore gives packets that did not come by flood. They are made on the device
+  itself and now say 0 hops.
+- Alerts about an evil twin, fake networks, a karma transmitter, a flood from one transmitter and a
+  tool nearby left out the channel when it was in the 5 GHz band (heard by a detector unit).
+
 ## [0.7.3] - 2026-12-14
 
 No change in the firmware.

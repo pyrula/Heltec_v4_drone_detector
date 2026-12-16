@@ -38,6 +38,12 @@ uint32_t RecentCount::total(uint32_t now) {
 // Every alert text must fit one message of the command channel (154 bytes after the sender's name).
 static const size_t ONE_MESSAGE_LEN = 150;
 
+// A channel worth saying in an alert: 1..13 in the 2.4 GHz band, 32..177 in the 5 GHz band
+// (heard by a detector unit). 0 and anything else: not known.
+static bool channelKnown(uint8_t channel) {
+  return (channel >= 1 && channel <= NETWORK_CHANNEL_COUNT) || (channel >= 32 && channel <= 177);
+}
+
 static void formatAddress(const uint8_t* address, char* dest, size_t dest_size) {
   snprintf(dest, dest_size, "%02X:%02X:%02X:%02X:%02X:%02X", address[0], address[1], address[2], address[3],
            address[4], address[5]);
@@ -247,7 +253,7 @@ static void formatFloodChannel(const NetworkFlood& flood, char* dest, size_t des
 
 // ", ch 6" for networks of one transmitter (where it was heard loudest), else as above.
 static void formatFloodWhere(const NetworkFlood& flood, char* dest, size_t dest_size) {
-  if (flood.one_transmitter && flood.clock_channel >= 1 && flood.clock_channel <= NETWORK_CHANNEL_COUNT) {
+  if (flood.one_transmitter && channelKnown(flood.clock_channel)) {
     snprintf(dest, dest_size, ", ch %u", (unsigned)flood.clock_channel);
   } else {
     formatFloodChannel(flood, dest, dest_size);
@@ -359,7 +365,7 @@ void describeFloodOver(const NetworkFlood& flood, char* dest, size_t dest_size) 
 // "karma" is the name this attack goes by.
 static void formatNamesChannel(const ManyNames& names, char* dest, size_t dest_size) {
   dest[0] = 0;
-  if (names.channel >= 1 && names.channel <= NETWORK_CHANNEL_COUNT) {
+  if (channelKnown(names.channel)) {
     snprintf(dest, dest_size, ", ch %u", (unsigned)names.channel);
   }
 }
@@ -416,7 +422,7 @@ static void formatFakesSource(const FakeNetworks& fakes, char* dest, size_t dest
 
 static void formatFakesChannel(const FakeNetworks& fakes, char* dest, size_t dest_size) {
   dest[0] = 0;
-  if (fakes.channel >= 1 && fakes.channel <= NETWORK_CHANNEL_COUNT) {
+  if (channelKnown(fakes.channel)) {
     snprintf(dest, dest_size, ", ch %u", (unsigned)fakes.channel);
   }
 }
@@ -457,7 +463,7 @@ void describeFakesOver(const FakeNetworks& fakes, char* dest, size_t dest_size) 
 
 static void formatTwinChannel(const EvilTwin& twin, char* dest, size_t dest_size) {
   dest[0] = 0;
-  if (twin.channel >= 1 && twin.channel <= NETWORK_CHANNEL_COUNT) {
+  if (channelKnown(twin.channel)) {
     snprintf(dest, dest_size, " ch %u", (unsigned)twin.channel);
   }
 }
@@ -520,7 +526,7 @@ void describeTwinOver(const EvilTwin& twin, char* dest, size_t dest_size) {
 
 static void formatToolChannel(const ToolNearby& tool, char* dest, size_t dest_size) {
   dest[0] = 0;
-  if (tool.channel >= 1 && tool.channel <= NETWORK_CHANNEL_COUNT) {
+  if (channelKnown(tool.channel)) {
     snprintf(dest, dest_size, ", ch %u", (unsigned)tool.channel);
   }
 }
