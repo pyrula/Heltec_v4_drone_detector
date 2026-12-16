@@ -202,16 +202,43 @@ node: 1581F5FJD239N00A multirotor, airborne
       pilot 52.22850,21.01100
       180 m E (93°) of you | pilot 450 m N (355°)
       operator FRA-OP-1234567
-> det log
-node: 1s ago 1581F5FJD239N00A, still here, closest 120 m
-      2m 20s ago possible "TELLO-5A3F21" for 49s
 ```
 
-- `det list` – what is heard now (up to 8 objects); `det list <n>` – everything known about one.
-- `det log` – the latest 5 detections, also those from the time the phone was away;
-  `det log all` – all 20 that are kept; `det log clear` empties it. The log survives a restart
-  and a loss of power. Entries from before a restart show their age when the board's clock is
-  set (from the phone or GPS), otherwise `before restart:`.
+`det list` – what is heard now (up to 8 objects); `det list <n>` – everything known about one.
+
+### The log of detections
+
+Every detection is also written to a log in the board's flash memory, which survives restarts
+and losses of power: the first alert about every drone and possible drone (whole, with its
+position, even when the limit on alerts held the alert back), the note that it is gone, and what
+was still heard when detection stopped. The updates every minute are not logged. The time is
+when it happened: the first frame of the drone, and for the "lost" note its last one.
+
+```
+> det log
+node: det log: 4 entries, 1 of 512 kB (0%), times UTC
+      12-16 18:05:37 Detector started, det autostart on
+      12-16 18:04:24 DRONE TEST-HELTEC-0001 lost after 13s, closest 21.0 km
+      12-16 18:04:10 DRONE TEST-HELTEC-0001 (RID WiFi) rssi -54
+      drone 52.23105,21.01232 height 60 m, 8.0 m/s
+      21.0 km SE (155°) of you | takeoff 21.2 km SE (155°)
+      +1 older: 'det log <n>' (up to 50) or 'det log <day>'
+```
+
+| Command | Effect |
+|---|---|
+| `det log` | the newest 5 entries and how many older ones there are |
+| `det log <n>`, `det log all` | the newest n entries, up to 50; `all`: 50 |
+| `det log <day>` | the entries of one day: `2026-12-16`, `12-16`, `today`, `yesterday` (UTC; the last three need the clock set) |
+| `det log clear` | removes all of it |
+
+- `(not followed further: det off)` – the drone was still heard when detection was switched off
+  (or the work moved to the other board, or possible drones were switched off).
+- `POSSIBLE DRONE "…" is a drone with Remote ID` – a possible drone that identified itself; the
+  next entry is its alert as a drone.
+- The log works like the guard's log (chapter 4): up to 512 kB of its own, about 3000 drone
+  alerts; an alert at 95%; then the oldest eighth is removed whenever room is needed. Times are in
+  UTC. With a detector unit the log is kept by the Heltec.
 
 ### Checking that it works
 
@@ -588,7 +615,7 @@ Typed on the `NodeCmd` channel.
 | `det autostart on\|off` | start after a restart |
 | `det list` | drones heard now |
 | `det list <n>` | everything about drone `n` of the list |
-| `det log`, `det log all`, `det log clear` | the latest 5 detections; all 20; empty the log |
+| `det log`, `det log <n>`, `det log <day>`, `det log clear` | the log of detections: newest 5; newest n (up to 50, `all`: 50); one day; empty it |
 | `det stats`, `det stats reset` | the counters since they were last reset; back to zero |
 | `det update <seconds>\|off` | interval of the updates about a drone (10–3600 s, default 60) |
 | `det possible on\|off` | alerts about WiFi networks that look like a drone |

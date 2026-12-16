@@ -10,7 +10,7 @@
 #include "../../src/detector/DetectorModule.h"
 #include "../../src/detector/StatsStore.h"
 #include "../../src/detector/TimeText.h"
-#include "../../src/guard/GuardLog.h"
+#include "../../src/detector/FileLog.h"
 
 namespace {
 
@@ -198,8 +198,6 @@ public:
   bool save(const det::Settings&) override { return true; }
   bool loadIgnoreList(det::IgnoreList&) override { return false; }
   bool saveIgnoreList(const det::IgnoreList&) override { return true; }
-  size_t loadLog(uint8_t*, size_t) override { return 0; }
-  bool saveLog(const uint8_t*, size_t) override { return true; }
 };
 
 class NoPosition : public det::PositionSource {
@@ -240,15 +238,13 @@ struct DetectorRig {
   StubClock clock;
   MemoryStats& stats;
   std::vector<det::Track> tracks;
-  std::vector<det::LogEntry> log;
   det::Tracker tracker;
   det::DetectorModule detector;
   cmdch::CommandChannel channel;
   uint32_t now;
 
   explicit DetectorRig(MemoryStats& shared_stats, uint32_t epoch = 0)
-      : stats(shared_stats), tracks(det::TRACK_CAPACITY), log(det::LOG_CAPACITY),
-        tracker(tracks.data(), det::TRACK_CAPACITY, log.data(), det::LOG_CAPACITY),
+      : stats(shared_stats), tracks(det::TRACK_CAPACITY), tracker(tracks.data(), det::TRACK_CAPACITY),
         detector(backend, settings, tracker, position, clock), channel(sink, 154), now(1000) {
     clock.epoch = epoch;
     detector.attachStats(stats, TEST_SAVE_MILLIS);
@@ -391,7 +387,7 @@ TEST(DetectorStats, ACountFromBeforeTheClockWasSetIsDatedByTheTimeDetected) {
 namespace {
 
 // Files in memory that can be made to fail.
-class MemoryLogFiles : public guard::LogFiles {
+class MemoryLogFiles : public evlog::LogFiles {
 public:
   std::map<std::string, Bytes> files;
   int appends = 0;
@@ -440,17 +436,17 @@ public:
 struct LogRig {
   MemoryLogFiles& files;
   StubClock clock;
-  std::vector<guard::LogEntryInfo> index;
+  std::vector<evlog::LogEntryInfo> index;
   std::vector<uint8_t> pending;
   std::vector<uint8_t> cache;
-  guard::GuardLog log;
+  evlog::FileLog log;
   uint32_t now;
 
   explicit LogRig(MemoryLogFiles& shared_files, uint16_t run = 0x1234, uint32_t epoch = 0,
-                  int index_capacity = guard::LOG_INDEX_CAPACITY)
-      : files(shared_files), index(index_capacity), pending(guard::LOG_PENDING_SIZE), cache(guard::LOG_CACHE_SIZE),
-        log(files, clock, index.data(), index_capacity, pending.data(), pending.size(), cache.data(), cache.size(),
-            run),
+                  int index_capacity = evlog::LOG_INDEX_CAPACITY)
+      : files(shared_files), index(index_capacity), pending(evlog::LOG_PENDING_SIZE), cache(evlog::LOG_CACHE_SIZE),
+        log(files, evlog::FileLog::GUARD_PATHS, clock, index.data(), index_capacity, pending.data(), pending.size(),
+            cache.data(), cache.size(), run),
         now(1000) {
     clock.epoch = epoch;
     log.begin(now);
@@ -465,7 +461,7 @@ struct LogRig {
   }
 
   std::string text(int rank) {
-    guard::LogLine line;
+    evlog::LogLine line;
     if (!log.readLine(rank, line)) {
       return "<none>";
     }
@@ -484,20 +480,20 @@ std::string numberedText(int n) {
 TEST(GuardLog, EntriesAreGatheredAndWrittenALittleLaterInOneGo) {
   MemoryLogFiles files;
   LogRig rig(files, 0x1234, DECEMBER_EVENING);
-  rig.log.record(guard::EVENT_BEGINS, "WIFI ATTACK: one", 0);
+  rig.log.record(evlog::EVENT_BEGINS, "WIFI ATTACK: one", 0);
   rig.advance(500);
-  rig.log.record(guard::EVENT_OVER, "WIFI ATTACK over: one", 0);
+  rig.log.record(evlog::EVENT_OVER, "WIFI ATTACK over: one", 0);
   rig.advance(500);
   EXPECT_EQ(files.appends, 0);
   EXPECT_EQ(rig.log.count(), 2);
   EXPECT_EQ(rig.text(0), "WIFI ATTACK over: one");   // readable before it is written
-  rig.advance(guard::LOG_WRITE_DELAY_MILLIS);
+  rig.advance(evlog::LOG_WRITE_DELAY_MILLIS);
   EXPECT_EQ(files.appends, 1);
   // the next ones wait for the interval since the last write
-  rig.log.record(guard::EVENT_BEGINS, "WIFI ATTACK: two", 0);
-  rig.advance(guard::LOG_WRITE_DELAY_MILLIS + 1000);
+  rig.log.record(evlog::EVENT_BEGINS, "WIFI ATTACK: two", 0);
+  rig.advance(evlog::LOG_WRITE_DELAY_MILLIS + 1000);
   EXPECT_EQ(files.appends, 1);
-  rig.advance(guard::LOG_WRITE_INTERVAL_MILLIS);
+  rig.advance(evlog::LOG_WRITE_INTERVAL_MILLIS);
   EXPECT_EQ(files.appends, 2);
   EXPECT_EQ(rig.text(0), "WIFI ATTACK: two");
   EXPECT_EQ(rig.text(2), "WIFI ATTACK: one");
@@ -507,21 +503,21 @@ TEST(GuardLog, SurvivesARestartWithDatesAndKinds) {
   MemoryLogFiles files;
   {
     LogRig rig(files, 0x1111, DECEMBER_EVENING);
-    rig.log.record(guard::EVENT_BEGINS, "WIFI ATTACK: one", 5000);   // began 5 s ago
-    rig.log.record(guard::EVENT_NOTE, "Guard OFF", 0);
+    rig.log.record(evlog::EVENT_BEGINS, "WIFI ATTACK: one", 5000);   // began 5 s ago
+    rig.log.record(evlog::EVENT_NOTE, "Guard OFF", 0);
     ASSERT_TRUE(rig.log.flush());
   }
   LogRig rig(files, 0x2222);
   ASSERT_EQ(rig.log.count(), 2);
-  guard::LogLine line;
+  evlog::LogLine line;
   ASSERT_TRUE(rig.log.readLine(1, line));
   EXPECT_STREQ(line.text, "WIFI ATTACK: one");
-  EXPECT_EQ(line.kind, guard::EVENT_BEGINS);
+  EXPECT_EQ(line.kind, evlog::EVENT_BEGINS);
   EXPECT_EQ(line.epoch, DECEMBER_EVENING - 5);
   ASSERT_TRUE(rig.log.readLine(0, line));
-  EXPECT_EQ(line.kind, guard::EVENT_NOTE);
+  EXPECT_EQ(line.kind, evlog::EVENT_NOTE);
   // what comes now goes on with the running numbers, after them
-  rig.log.record(guard::EVENT_NOTE, "Guard ON", 0);
+  rig.log.record(evlog::EVENT_NOTE, "Guard ON", 0);
   rig.log.flush();
   LogRig again(files, 0x3333);
   EXPECT_EQ(again.log.count(), 3);
@@ -533,18 +529,18 @@ TEST(GuardLog, AnEntryWithoutTheClockIsDatedFromItsRun) {
   {
     LogRig rig(files, 0x0A0A);   // the clock is not set
     rig.advance(100000);
-    rig.log.record(guard::EVENT_BEGINS, "WIFI ATTACK: early", 0);
+    rig.log.record(evlog::EVENT_BEGINS, "WIFI ATTACK: early", 0);
     EXPECT_EQ(rig.log.dateOf(0), 0u);
     rig.advance(50000);
     rig.clock.epoch = DECEMBER_EVENING;   // the app sets it 50 s later
     EXPECT_EQ(rig.log.dateOf(0), DECEMBER_EVENING - 50);   // from the clock of this run
-    rig.log.record(guard::EVENT_OVER, "WIFI ATTACK over: early", 0);
+    rig.log.record(evlog::EVENT_OVER, "WIFI ATTACK over: early", 0);
     rig.log.flush();
   }
   LogRig rig(files, 0x0B0B);   // the next run, without the clock again
   EXPECT_EQ(rig.log.dateOf(1), DECEMBER_EVENING - 50);   // from the dated entry of its run
   EXPECT_EQ(rig.log.dateOf(0), DECEMBER_EVENING);
-  rig.log.record(guard::EVENT_NOTE, "Guard ON", 0);
+  rig.log.record(evlog::EVENT_NOTE, "Guard ON", 0);
   EXPECT_EQ(rig.log.dateOf(0), 0u);   // nothing to date it by
 }
 
@@ -555,7 +551,7 @@ TEST(GuardLog, WhenFullTheOldestFileGoesAndTheUserIsToldNear95Percent) {
   bool told = false;
   int told_at = -1;
   while (!told) {
-    rig.log.record(guard::EVENT_BEGINS, numberedText(n++).c_str(), 0);
+    rig.log.record(evlog::EVENT_BEGINS, numberedText(n++).c_str(), 0);
     rig.log.tick(rig.now);
     told = rig.log.takeNearlyFull();
     if (told) {
@@ -563,24 +559,24 @@ TEST(GuardLog, WhenFullTheOldestFileGoesAndTheUserIsToldNear95Percent) {
     }
     ASSERT_LT(n, 20000);
   }
-  EXPECT_GE(rig.log.bytesUsed() * 100, guard::LOG_LIMIT * guard::LOG_FULL_PERCENT);
+  EXPECT_GE(rig.log.bytesUsed() * 100, evlog::LOG_LIMIT * evlog::LOG_FULL_PERCENT);
   EXPECT_FALSE(rig.log.takeNearlyFull());   // once
   EXPECT_EQ(rig.log.entriesDropped(), 0u);
   // on until the oldest file has to go
   while (rig.log.entriesDropped() == 0) {
-    rig.log.record(guard::EVENT_BEGINS, numberedText(n++).c_str(), 0);
+    rig.log.record(evlog::EVENT_BEGINS, numberedText(n++).c_str(), 0);
     rig.log.flush();
     ASSERT_LT(n, 20000);
   }
-  EXPECT_LE(files.total(), guard::LOG_LIMIT);
-  EXPECT_LE(files.files.size(), (size_t)guard::LOG_FILE_COUNT);
+  EXPECT_LE(files.total(), evlog::LOG_LIMIT);
+  EXPECT_LE(files.files.size(), (size_t)evlog::LOG_FILE_COUNT);
   EXPECT_EQ(rig.text(0), numberedText(n - 1));
-  EXPECT_LT(rig.log.bytesUsed() * 100, guard::LOG_LIMIT * guard::LOG_REARM_PERCENT);
+  EXPECT_LT(rig.log.bytesUsed() * 100, evlog::LOG_LIMIT * evlog::LOG_REARM_PERCENT);
   EXPECT_GT(told_at, 3000);   // about 4000 entries of this length fit
   // and it is told again when it fills up anew
   bool told_again = false;
   for (int i = 0; i < 2000 && !told_again; i++) {
-    rig.log.record(guard::EVENT_BEGINS, numberedText(n++).c_str(), 0);
+    rig.log.record(evlog::EVENT_BEGINS, numberedText(n++).c_str(), 0);
     rig.log.flush();
     told_again = rig.log.takeNearlyFull();
   }
@@ -599,7 +595,7 @@ TEST(GuardLog, DamagedBytesAreSkippedAndTheRestIsRead) {
   {
     LogRig rig(files);
     for (int i = 0; i < 10; i++) {
-      rig.log.record(guard::EVENT_BEGINS, numberedText(i).c_str(), 0);
+      rig.log.record(evlog::EVENT_BEGINS, numberedText(i).c_str(), 0);
     }
     rig.log.flush();
   }
@@ -618,15 +614,15 @@ TEST(GuardLog, DamagedBytesAreSkippedAndTheRestIsRead) {
 TEST(GuardLog, AFailedWriteLosesOnlyWhatWasGathered) {
   MemoryLogFiles files;
   LogRig rig(files);
-  rig.log.record(guard::EVENT_BEGINS, "WIFI ATTACK: kept", 0);
+  rig.log.record(evlog::EVENT_BEGINS, "WIFI ATTACK: kept", 0);
   ASSERT_TRUE(rig.log.flush());
   files.can_append = false;
-  rig.log.record(guard::EVENT_BEGINS, "WIFI ATTACK: lost", 0);
+  rig.log.record(evlog::EVENT_BEGINS, "WIFI ATTACK: lost", 0);
   EXPECT_FALSE(rig.log.flush());
   EXPECT_EQ(rig.log.count(), 1);
   EXPECT_EQ(rig.log.writeFailures(), 1u);
   files.can_append = true;
-  rig.log.record(guard::EVENT_BEGINS, "WIFI ATTACK: later", 0);
+  rig.log.record(evlog::EVENT_BEGINS, "WIFI ATTACK: later", 0);
   ASSERT_TRUE(rig.log.flush());
   LogRig after(files);
   EXPECT_EQ(after.log.count(), 2);
@@ -637,7 +633,7 @@ TEST(GuardLog, ManyEntriesAtOnceAreWrittenWithoutWaiting) {
   MemoryLogFiles files;
   LogRig rig(files);
   for (int i = 0; i < 100; i++) {   // more than the memory for them holds
-    rig.log.record(guard::EVENT_BEGINS, numberedText(i).c_str(), 0);
+    rig.log.record(evlog::EVENT_BEGINS, numberedText(i).c_str(), 0);
   }
   EXPECT_GT(files.appends, 0);
   EXPECT_EQ(rig.log.count(), 100);
@@ -649,7 +645,7 @@ TEST(GuardLog, ReadingNewestFirstNeedsFewReadsOfTheFiles) {
   {
     LogRig rig(files);
     for (int i = 0; i < 200; i++) {
-      rig.log.record(guard::EVENT_BEGINS, numberedText(i).c_str(), 0);
+      rig.log.record(evlog::EVENT_BEGINS, numberedText(i).c_str(), 0);
     }
     rig.log.flush();
   }
@@ -664,13 +660,13 @@ TEST(GuardLog, ReadingNewestFirstNeedsFewReadsOfTheFiles) {
 TEST(GuardLog, ClearRemovesEverything) {
   MemoryLogFiles files;
   LogRig rig(files);
-  rig.log.record(guard::EVENT_BEGINS, "WIFI ATTACK: one", 0);
+  rig.log.record(evlog::EVENT_BEGINS, "WIFI ATTACK: one", 0);
   rig.log.flush();
-  rig.log.record(guard::EVENT_OVER, "WIFI ATTACK over: one", 0);
+  rig.log.record(evlog::EVENT_OVER, "WIFI ATTACK over: one", 0);
   EXPECT_TRUE(rig.log.clear());
   EXPECT_EQ(rig.log.count(), 0);
   EXPECT_TRUE(files.files.empty());
-  rig.advance(guard::LOG_WRITE_INTERVAL_MILLIS);
+  rig.advance(evlog::LOG_WRITE_INTERVAL_MILLIS);
   LogRig after(files);
   EXPECT_EQ(after.log.count(), 0);
 }
@@ -688,11 +684,12 @@ namespace {
 
 struct LogCommandRig : LogRig {
   CaptureSink sink;
-  guard::GuardLogModule module;
+  evlog::LogCommands module;
   cmdch::CommandChannel channel;
 
   explicit LogCommandRig(MemoryLogFiles& shared_files, uint32_t epoch = DECEMBER_EVENING)
-      : LogRig(shared_files, 0x4242, epoch), module(log, clock), channel(sink, 154) {
+      : LogRig(shared_files, 0x4242, epoch), module(clock), channel(sink, 154) {
+    module.addLog("guard", "guard log", "Guard log", log);
     channel.addModule(&module);
   }
 
@@ -717,7 +714,7 @@ TEST(GuardLogCommands, ShowsTheNewestFiveAndHowManyThereAre) {
   LogCommandRig rig(files);
   EXPECT_EQ(rig.run("guard log"), "guard log: 0 entries, 0 of 512 kB (0%), times UTC\nNo entries yet");
   for (int i = 0; i < 8; i++) {
-    rig.log.record(guard::EVENT_BEGINS, numberedText(i).c_str(), 0);
+    rig.log.record(evlog::EVENT_BEGINS, numberedText(i).c_str(), 0);
     rig.advance(60000);
   }
   std::string shown = rig.run("guard log");
@@ -736,9 +733,9 @@ TEST(GuardLogCommands, ShowsTheNewestFiveAndHowManyThereAre) {
 TEST(GuardLogCommands, TheEntriesOfADay) {
   MemoryLogFiles files;
   LogCommandRig rig(files);
-  rig.log.record(guard::EVENT_BEGINS, "WIFI ATTACK: on the 16th", 0);
+  rig.log.record(evlog::EVENT_BEGINS, "WIFI ATTACK: on the 16th", 0);
   rig.advance(4 * 3600 * 1000);   // past midnight
-  rig.log.record(guard::EVENT_BEGINS, "WIFI ATTACK: on the 17th", 0);
+  rig.log.record(evlog::EVENT_BEGINS, "WIFI ATTACK: on the 17th", 0);
   std::string shown = rig.run("guard log 2026-12-16");
   EXPECT_NE(shown.find("12-16 21:00:00 WIFI ATTACK: on the 16th"), std::string::npos) << shown;
   EXPECT_EQ(shown.find("17th"), std::string::npos);
@@ -753,7 +750,7 @@ TEST(GuardLogCommands, AnEntryWithoutADateSaysHowLongAfterTheStart) {
   MemoryLogFiles files;
   LogCommandRig rig(files, 0);
   rig.advance(125000);
-  rig.log.record(guard::EVENT_NOTE, "Guard started after reboot", 0);
+  rig.log.record(evlog::EVENT_NOTE, "Guard started after reboot", 0);
   EXPECT_NE(rig.run("guard log").find("[clock not set, up 2m 06s] Guard started after reboot"), std::string::npos)
       << rig.run("guard log");
   EXPECT_EQ(rig.run("guard log today").find("Usage"), 0u);   // which day it is: not known
@@ -762,7 +759,7 @@ TEST(GuardLogCommands, AnEntryWithoutADateSaysHowLongAfterTheStart) {
 TEST(GuardLogCommands, ClearAndTheOtherGuardCommandsAreLeftAlone) {
   MemoryLogFiles files;
   LogCommandRig rig(files);
-  rig.log.record(guard::EVENT_BEGINS, "WIFI ATTACK: one", 0);
+  rig.log.record(evlog::EVENT_BEGINS, "WIFI ATTACK: one", 0);
   EXPECT_EQ(rig.run("guard log clear"), "Guard log cleared: 1 entries removed");
   EXPECT_EQ(rig.log.count(), 0);
   // not this module's: the channel says so, as it would for any unknown command
@@ -774,8 +771,8 @@ TEST(GuardLogCommands, NearlyFullIsAnAlert) {
   MemoryLogFiles files;
   LogCommandRig rig(files);
   int n = 0;
-  while (rig.log.bytesUsed() * 100 < guard::LOG_LIMIT * guard::LOG_FULL_PERCENT) {
-    rig.log.record(guard::EVENT_BEGINS, numberedText(n++).c_str(), 0);
+  while (rig.log.bytesUsed() * 100 < evlog::LOG_LIMIT * evlog::LOG_FULL_PERCENT) {
+    rig.log.record(evlog::EVENT_BEGINS, numberedText(n++).c_str(), 0);
     rig.log.flush();
   }
   rig.channel.loop(rig.now);
@@ -784,4 +781,84 @@ TEST(GuardLogCommands, NearlyFullIsAnAlert) {
   EXPECT_TRUE(alert.is_alert);
   EXPECT_EQ(alert.text.find("Guard log 95% full (486 of 512 kB): the oldest entries will be removed"), 0u)
       << alert.text;
+}
+
+
+TEST(LogCommands, EachCommandWordHasItsOwnLog) {
+  MemoryLogFiles files;
+  StubClock clock;
+  clock.epoch = DECEMBER_EVENING;
+  std::vector<evlog::LogEntryInfo> index_a(64);
+  std::vector<evlog::LogEntryInfo> index_b(64);
+  std::vector<uint8_t> pending_a(evlog::LOG_PENDING_SIZE);
+  std::vector<uint8_t> pending_b(evlog::LOG_PENDING_SIZE);
+  std::vector<uint8_t> cache_a(evlog::LOG_CACHE_SIZE);
+  std::vector<uint8_t> cache_b(evlog::LOG_CACHE_SIZE);
+  evlog::FileLog detector_log(files, evlog::FileLog::DETECTOR_PATHS, clock, index_a.data(), 64, pending_a.data(),
+                              pending_a.size(), cache_a.data(), cache_a.size(), 1);
+  evlog::FileLog guard_log(files, evlog::FileLog::GUARD_PATHS, clock, index_b.data(), 64, pending_b.data(),
+                           pending_b.size(), cache_b.data(), cache_b.size(), 1);
+  detector_log.begin(1000);
+  guard_log.begin(1000);
+  evlog::LogCommands commands(clock);
+  ASSERT_TRUE(commands.addLog("det", "det log", "Detect log", detector_log));
+  ASSERT_TRUE(commands.addLog("guard", "guard log", "Guard log", guard_log));
+  CaptureSink sink;
+  cmdch::CommandChannel channel(sink, 154);
+  channel.addModule(&commands);
+  auto run = [&](const std::string& command) {
+    size_t before = sink.messages.size();
+    channel.submit(command.c_str(), command.size());
+    channel.loop(2000);
+    std::string answer;
+    for (size_t i = before; i < sink.messages.size(); i++) {
+      answer += (answer.empty() ? "" : "\n") + sink.messages[i].text;
+    }
+    return answer;
+  };
+
+  detector_log.record(evlog::EVENT_BEGINS, "DRONE TEST-ONE (RID BLE) rssi -60\ndrone 52.22970,21.01220", 0);
+  guard_log.record(evlog::EVENT_NOTE, "Guard ON", 0);
+  std::string det = run("det log");
+  EXPECT_EQ(det.rfind("det log: 1 entries", 0), 0u) << det;
+  EXPECT_NE(det.find("12-16 21:00:00 DRONE TEST-ONE (RID BLE) rssi -60\ndrone 52.22970,21.01220"), std::string::npos)
+      << det;
+  EXPECT_EQ(det.find("Guard ON"), std::string::npos);
+  EXPECT_NE(run("guard log").find("Guard ON"), std::string::npos);
+  for (int i = 0; i < 60; i++) {
+    detector_log.record(evlog::EVENT_NOTE, "Detect ON", 0);
+  }
+  std::string all = run("det log all");   // as many as one answer takes
+  EXPECT_NE(all.find("+11 older: 'det log <n>' (up to 50) or 'det log <day>'"), std::string::npos) << all;
+  EXPECT_EQ(run("det log clear"), "Detect log cleared: 61 entries removed");
+  EXPECT_EQ(guard_log.count(), 1);
+  // the modules' own commands are not taken
+  EXPECT_EQ(run("det on").find("Unknown command"), 0u);
+  EXPECT_FALSE(commands.addLog("x", "x log", "X log", guard_log));   // two at the most
+  // the files are apart
+  detector_log.record(evlog::EVENT_NOTE, "Detect OFF", 0);
+  detector_log.flush();
+  guard_log.flush();
+  EXPECT_EQ(files.files.count("/glog0"), 1u);
+  EXPECT_EQ(files.files.count("/dlog0"), 1u);
+}
+
+TEST(LogCommands, AnEntryOfSeveralLinesIsSplitBetweenItsLines) {
+  MemoryLogFiles files;
+  LogCommandRig rig(files);
+  std::string alert = "DRONE TEST-HELTEC-0001 (RID WiFi) rssi -54\n"
+                      "drone 52.23105,21.01232 height 60 m, 8.0 m/s\n"
+                      "21.0 km SE (155\xC2\xB0) of you | takeoff 21.2 km SE (155\xC2\xB0)";
+  rig.log.record(evlog::EVENT_BEGINS, alert.c_str(), 0);
+  rig.run("guard log");
+  for (const CaptureSink::Message& message : rig.sink.messages) {
+    EXPECT_LE(message.text.size(), 154u);
+    EXPECT_NE(message.text.front(), '\xB0') << message.text;   // no character cut in two
+  }
+  std::string all;
+  for (const CaptureSink::Message& message : rig.sink.messages) {
+    all += message.text + "\n";
+  }
+  EXPECT_NE(all.find("12-16 21:00:00 DRONE TEST-HELTEC-0001 (RID WiFi) rssi -54\n"), std::string::npos) << all;
+  EXPECT_NE(all.find("21.0 km SE (155\xC2\xB0) of you | takeoff 21.2 km SE (155\xC2\xB0)\n"), std::string::npos) << all;
 }

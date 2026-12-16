@@ -1,13 +1,13 @@
-#include "GuardLog.h"
+#include "FileLog.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "../detector/SealedRecord.h"   // det::crc32()
-#include "../detector/TimeText.h"
+#include "SealedRecord.h"   // det::crc32()
+#include "TimeText.h"
 
-namespace guard {
+namespace evlog {
 
 static const uint8_t ENTRY_MARK = 0xE7;
 
@@ -68,13 +68,18 @@ static size_t validEntry(const uint8_t* src, size_t available) {
   return det::crc32(src, len - 4) == getU32(&src[len - 4]) ? len : 0;
 }
 
-const char* const GuardLog::FILE_PATHS[LOG_FILE_COUNT] = {
+const char* const FileLog::GUARD_PATHS[LOG_FILE_COUNT] = {
   "/glog0", "/glog1", "/glog2", "/glog3", "/glog4", "/glog5", "/glog6", "/glog7",
 };
 
-GuardLog::GuardLog(LogFiles& files, det::TimeSource& clock, LogEntryInfo* index, int index_capacity,
-                   uint8_t* pending, size_t pending_size, uint8_t* cache, size_t cache_size, uint16_t run)
-    : _files(files), _clock(clock), _index(index), _capacity(index_capacity), _first(0), _count(0), _pending(pending),
+const char* const FileLog::DETECTOR_PATHS[LOG_FILE_COUNT] = {
+  "/dlog0", "/dlog1", "/dlog2", "/dlog3", "/dlog4", "/dlog5", "/dlog6", "/dlog7",
+};
+
+FileLog::FileLog(LogFiles& files, const char* const* paths, det::TimeSource& clock, LogEntryInfo* index,
+                 int index_capacity, uint8_t* pending, size_t pending_size, uint8_t* cache, size_t cache_size,
+                 uint16_t run)
+    : _files(files), _paths(paths), _clock(clock), _index(index), _capacity(index_capacity), _first(0), _count(0), _pending(pending),
       _pending_size(pending_size), _pending_len(0), _pending_since(0), _cache(cache), _cache_size(cache_size),
       _cache_file(-1), _cache_offset(0), _cache_len(0), _run(run), _file_count(0), _next_sequence(1), _now(0),
       _wraps(0), _written_before(false), _written_at(0), _nearly_full_armed(true), _nearly_full_due(false),
@@ -89,12 +94,12 @@ GuardLog::GuardLog(LogFiles& files, det::TimeSource& clock, LogEntryInfo* index,
 
 /* ------------------------------------ the index ------------------------------------ */
 
-const LogEntryInfo& GuardLog::at(int rank) const {
+const LogEntryInfo& FileLog::at(int rank) const {
   int position = (_first + _count - 1 - rank) % _capacity;
   return _index[position];
 }
 
-void GuardLog::addInfo(const LogEntryInfo& info) {
+void FileLog::addInfo(const LogEntryInfo& info) {
   if (_count == _capacity) {
     dropOldest();   // still in the files, but not shown any more
   }
@@ -102,7 +107,7 @@ void GuardLog::addInfo(const LogEntryInfo& info) {
   _count++;
 }
 
-void GuardLog::dropOldest() {
+void FileLog::dropOldest() {
   if (_count == 0) {
     return;
   }
@@ -110,13 +115,13 @@ void GuardLog::dropOldest() {
   _count--;
 }
 
-void GuardLog::dropNewest() {
+void FileLog::dropNewest() {
   if (_count > 0) {
     _count--;
   }
 }
 
-uint32_t GuardLog::uptimeNow() const {
+uint32_t FileLog::uptimeNow() const {
   return (uint32_t)((((uint64_t)_wraps << 32) | _now) / 1000);
 }
 
@@ -124,13 +129,13 @@ uint32_t GuardLog::uptimeNow() const {
 
 // Goes through one file and takes its entries into the index ('first_entry_only': only finds
 // the running number of its first entry, to put the files in order).
-void GuardLog::readFile(int file, bool first_entry_only, uint32_t& first_sequence) {
+void FileLog::readFile(int file, bool first_entry_only, uint32_t& first_sequence) {
   size_t size = _file_size[file];
   size_t at = 0;
   bool first = true;
   while (at < size) {
     size_t want = size - at < _cache_size ? size - at : _cache_size;
-    size_t got = _files.read(FILE_PATHS[file], at, _cache, want);
+    size_t got = _files.read(_paths[file], at, _cache, want);
     if (got == 0) {
       break;
     }
@@ -182,12 +187,12 @@ void GuardLog::readFile(int file, bool first_entry_only, uint32_t& first_sequenc
   }
 }
 
-void GuardLog::begin(uint32_t now_millis) {
+void FileLog::begin(uint32_t now_millis) {
   _now = now_millis;
   if (!_usable) {
     return;
   }
-  _files.sizes(FILE_PATHS, LOG_FILE_COUNT, _file_size);
+  _files.sizes(_paths, LOG_FILE_COUNT, _file_size);
   // The files in the order of their first entries.
   uint32_t first_sequence[LOG_FILE_COUNT];
   _file_count = 0;
@@ -219,7 +224,7 @@ void GuardLog::begin(uint32_t now_millis) {
 
 /* ----------------------------------------- writing ----------------------------------------- */
 
-size_t GuardLog::bytesUsed() const {
+size_t FileLog::bytesUsed() const {
   size_t used = _pending_len;
   for (int i = 0; i < LOG_FILE_COUNT; i++) {
     used += _file_size[i];
@@ -227,7 +232,7 @@ size_t GuardLog::bytesUsed() const {
   return used;
 }
 
-void GuardLog::checkFill() {
+void FileLog::checkFill() {
   size_t used = bytesUsed();
   if (used * 100 >= LOG_LIMIT * LOG_FULL_PERCENT) {
     if (_nearly_full_armed) {
@@ -239,13 +244,13 @@ void GuardLog::checkFill() {
   }
 }
 
-bool GuardLog::takeNearlyFull() {
+bool FileLog::takeNearlyFull() {
   bool due = _nearly_full_due;
   _nearly_full_due = false;
   return due;
 }
 
-void GuardLog::record(uint8_t kind, const char* text, uint32_t age_millis) {
+void FileLog::record(uint8_t kind, const char* text, uint32_t age_millis) {
   if (!_usable) {
     return;
   }
@@ -289,10 +294,10 @@ void GuardLog::record(uint8_t kind, const char* text, uint32_t age_millis) {
 
 // The file the next entry goes to when the newest one is full: one that is not there, or the
 // oldest, emptied (its entries are lost).
-int GuardLog::newFile() {
+int FileLog::newFile() {
   if (_file_count == LOG_FILE_COUNT) {
     int oldest = _order[0];
-    _files.remove(FILE_PATHS[oldest]);
+    _files.remove(_paths[oldest]);
     while (_count > 0 && !at(_count - 1).pending && at(_count - 1).file == oldest) {
       dropOldest();
       _entries_dropped++;
@@ -320,7 +325,7 @@ int GuardLog::newFile() {
   return -1;   // (cannot happen)
 }
 
-bool GuardLog::flush() {
+bool FileLog::flush() {
   if (!_usable || _pending_len == 0) {
     return true;
   }
@@ -347,12 +352,12 @@ bool GuardLog::flush() {
       bytes += at(last).len;
       last--;
     }
-    if (!_files.append(FILE_PATHS[file], &_pending[start], bytes)) {
+    if (!_files.append(_paths[file], &_pending[start], bytes)) {
       // Lost: these and the ones after them. (A part may be in the file: skipped as damaged when read.)
       ok = false;
       _write_failures++;
       size_t size_now[LOG_FILE_COUNT];
-      _files.sizes(FILE_PATHS, LOG_FILE_COUNT, size_now);
+      _files.sizes(_paths, LOG_FILE_COUNT, size_now);
       _file_size[file] = size_now[file] > LOG_FILE_LIMIT ? LOG_FILE_LIMIT : size_now[file];
       for (int i = 0; i <= rank; i++) {
         dropNewest();
@@ -374,7 +379,7 @@ bool GuardLog::flush() {
   return ok;
 }
 
-void GuardLog::tick(uint32_t now_millis) {
+void FileLog::tick(uint32_t now_millis) {
   if (now_millis < _now) {
     _wraps++;
   }
@@ -389,11 +394,11 @@ void GuardLog::tick(uint32_t now_millis) {
   }
 }
 
-bool GuardLog::clear() {
+bool FileLog::clear() {
   bool ok = true;
   for (int file = 0; file < LOG_FILE_COUNT; file++) {
     if (_file_size[file] > 0) {
-      ok = _files.remove(FILE_PATHS[file]) && ok;
+      ok = _files.remove(_paths[file]) && ok;
     }
     _file_size[file] = 0;
     _order[file] = -1;
@@ -411,7 +416,7 @@ bool GuardLog::clear() {
 
 /* ----------------------------------------- reading ----------------------------------------- */
 
-uint32_t GuardLog::dateOf(int rank) const {
+uint32_t FileLog::dateOf(int rank) const {
   if (rank < 0 || rank >= _count) {
     return 0;
   }
@@ -438,11 +443,11 @@ uint32_t GuardLog::dateOf(int rank) const {
   return 0;
 }
 
-uint32_t GuardLog::uptimeOf(int rank) const {
+uint32_t FileLog::uptimeOf(int rank) const {
   return rank >= 0 && rank < _count ? at(rank).uptime : 0;
 }
 
-bool GuardLog::readLine(int rank, LogLine& dest) {
+bool FileLog::readLine(int rank, LogLine& dest) {
   if (!_usable || rank < 0 || rank >= _count) {
     return false;
   }
@@ -462,7 +467,7 @@ bool GuardLog::readLine(int rank, LogLine& dest) {
     if (!cached) {
       // Entries are shown newest first: the piece read ends with this one, the older ones are in it too.
       size_t start = end > _cache_size ? end - _cache_size : 0;
-      _cache_len = _files.read(FILE_PATHS[info.file], start, _cache, end - start);
+      _cache_len = _files.read(_paths[info.file], start, _cache, end - start);
       _cache_offset = start;
       _cache_file = _cache_len == end - start ? info.file : -1;
       if (_cache_file < 0) {
@@ -483,40 +488,56 @@ bool GuardLog::readLine(int rank, LogLine& dest) {
 
 /* ------------------------------------- the commands ------------------------------------- */
 
-GuardLogModule::GuardLogModule(GuardLog& log, det::TimeSource& clock) : _log(log), _clock(clock) { }
+LogCommands::LogCommands(det::TimeSource& clock) : _clock(clock), _count(0) { }
 
-void GuardLogModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
-  _log.tick(now_millis);
-  if (_log.takeNearlyFull()) {
-    channel.alert("Guard log %u%% full (%u of %u kB): the oldest entries will be removed to make room "
-                  "('guard log clear' empties it)",
-                  (unsigned)(_log.bytesUsed() * 100 / LOG_LIMIT), (unsigned)(_log.bytesUsed() / 1024),
-                  (unsigned)(LOG_LIMIT / 1024));
+bool LogCommands::addLog(const char* word, const char* title, const char* label, FileLog& log) {
+  if (_count >= LOG_COUNT) {
+    return false;
+  }
+  _logs[_count].word = word;
+  _logs[_count].title = title;
+  _logs[_count].label = label;
+  _logs[_count].log = &log;
+  _count++;
+  return true;
+}
+
+void LogCommands::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
+  for (int i = 0; i < _count; i++) {
+    FileLog& log = *_logs[i].log;
+    log.tick(now_millis);
+    if (log.takeNearlyFull()) {
+      channel.alert("%s %u%% full (%u of %u kB): the oldest entries will be removed to make room "
+                    "('%s clear' empties it)",
+                    _logs[i].label, (unsigned)(log.bytesUsed() * 100 / LOG_LIMIT), (unsigned)(log.bytesUsed() / 1024),
+                    (unsigned)(LOG_LIMIT / 1024), _logs[i].title);
+    }
   }
 }
 
-void GuardLogModule::showHeader(cmdch::Reply& reply) {
+void LogCommands::showHeader(const Entry& entry, cmdch::Reply& reply) {
+  FileLog& log = *entry.log;
   char extra[64] = "";
   size_t used = 0;
-  if (_log.entriesDropped() > 0) {
-    used = det::appendText(extra, sizeof(extra), used, ", %u oldest removed", (unsigned)_log.entriesDropped());
+  if (log.entriesDropped() > 0) {
+    used = det::appendText(extra, sizeof(extra), used, ", %u oldest removed", (unsigned)log.entriesDropped());
   }
-  if (_log.damagedBytes() > 0) {
+  if (log.damagedBytes() > 0) {
     used = det::appendText(extra, sizeof(extra), used, ", damaged data skipped");
   }
-  if (_log.writeFailures() > 0) {
-    det::appendText(extra, sizeof(extra), used, ", %u write errors", (unsigned)_log.writeFailures());
+  if (log.writeFailures() > 0) {
+    det::appendText(extra, sizeof(extra), used, ", %u write errors", (unsigned)log.writeFailures());
   }
-  size_t bytes = _log.bytesUsed();
-  reply.printf("guard log: %d entries, %u of %u kB (%u%%)%s, times UTC", _log.count(),
+  size_t bytes = log.bytesUsed();
+  reply.printf("%s: %d entries, %u of %u kB (%u%%)%s, times UTC", entry.title, log.count(),
                (unsigned)((bytes + 1023) / 1024), (unsigned)(LOG_LIMIT / 1024), (unsigned)(bytes * 100 / LOG_LIMIT),
                extra);
 }
 
 // "12-16 21:30:05 WIFI ATTACK: deauth flood on ..."
-void GuardLogModule::showLine(int rank, cmdch::Reply& reply) {
+void LogCommands::showLine(FileLog& log, int rank, cmdch::Reply& reply) {
   LogLine line;
-  if (!_log.readLine(rank, line)) {
+  if (!log.readLine(rank, line)) {
     return;
   }
   char when[48];
@@ -527,11 +548,36 @@ void GuardLogModule::showLine(int rank, cmdch::Reply& reply) {
     det::formatDuration(line.uptime, up, sizeof(up));
     snprintf(when, sizeof(when), "[clock not set, up %s]", up);
   }
-  reply.printf("%s %s", when, line.damaged ? "(damaged entry)" : line.text);
+  if (line.damaged) {
+    reply.printf("%s (damaged entry)", when);
+    return;
+  }
+  // An entry of several lines (an alert about a drone) is handed over line by line, so that the
+  // answer is split into messages between lines and not in the middle of one.
+  char* text = line.text;
+  char* end = strchr(text, '\n');
+  if (end != NULL) {
+    *end = 0;
+  }
+  reply.printf("%s %s", when, text);
+  while (end != NULL) {
+    text = end + 1;
+    end = strchr(text, '\n');
+    if (end != NULL) {
+      *end = 0;
+    }
+    reply.line(text);
+  }
 }
 
-bool GuardLogModule::handleCommand(const char* command, const char* args, cmdch::Reply& reply) {
-  if (strcmp(command, "guard") != 0) {
+bool LogCommands::handleCommand(const char* command, const char* args, cmdch::Reply& reply) {
+  const Entry* entry = NULL;
+  for (int i = 0; i < _count; i++) {
+    if (strcmp(command, _logs[i].word) == 0) {
+      entry = &_logs[i];
+    }
+  }
+  if (entry == NULL) {
     return false;
   }
   // "log" and the word after it, lower case
@@ -551,69 +597,76 @@ bool GuardLogModule::handleCommand(const char* command, const char* args, cmdch:
     words[w][len] = 0;
   }
   if (strcmp(words[0], "log") != 0) {
-    return false;   // the guard's own command
+    return false;   // the module's own command
   }
-  const char* value = words[1];
+  answer(*entry, words[1], reply);
+  return true;
+}
 
-  if (!_log.usable()) {
-    reply.line("Guard log unavailable: not enough memory");
-    return true;
+void LogCommands::answer(const Entry& entry, const char* value, cmdch::Reply& reply) {
+  FileLog& log = *entry.log;
+  if (!log.usable()) {
+    reply.printf("%s unavailable: not enough memory", entry.label);
+    return;
   }
   if (strcmp(value, "clear") == 0) {
-    int removed = _log.count();
-    bool ok = _log.clear();
-    reply.printf("Guard log cleared: %d entries removed%s", removed, ok ? "" : " (storage error)");
-    return true;
+    int removed = log.count();
+    bool ok = log.clear();
+    reply.printf("%s cleared: %d entries removed%s", entry.label, removed, ok ? "" : " (storage error)");
+    return;
   }
 
-  int total = _log.count();
-  if (value[0] == 0 || (value[0] >= '0' && value[0] <= '9' && strchr(value, '-') == NULL)) {
-    int shown = LOG_SHOW_DEFAULT;
-    if (value[0] != 0) {
+  int total = log.count();
+  bool all = strcmp(value, "all") == 0;
+  if (value[0] == 0 || all || (value[0] >= '0' && value[0] <= '9' && strchr(value, '-') == NULL)) {
+    int shown = all ? LOG_SHOW_MAX : LOG_SHOW_DEFAULT;
+    if (value[0] != 0 && !all) {
       char* end;
       long number = strtol(value, &end, 10);
       if (*end != 0 || number < 1) {
-        reply.line("Usage: guard log [n | 2026-12-16 | 12-16 | today | yesterday | clear]");
-        return true;
+        reply.printf("Usage: %s [n | 2026-12-16 | 12-16 | today | yesterday | clear]", entry.title);
+        return;
       }
       shown = number > LOG_SHOW_MAX ? LOG_SHOW_MAX : (int)number;
     }
-    showHeader(reply);
+    showHeader(entry, reply);
     if (total == 0) {
       reply.line("No entries yet");
-      return true;
+      return;
     }
     if (shown > total) {
       shown = total;
     }
     for (int rank = 0; rank < shown; rank++) {
-      showLine(rank, reply);
+      showLine(log, rank, reply);
     }
     if (shown < total) {
-      reply.printf("+%d older: 'guard log <n>' (up to %d) or 'guard log <day>'", total - shown, LOG_SHOW_MAX);
+      reply.printf("+%d older: '%s <n>' (up to %d) or '%s <day>'", total - shown, entry.title, LOG_SHOW_MAX,
+                   entry.title);
     }
-    return true;
+    return;
   }
 
   int32_t day;
   if (!det::parseDay(value, _clock.epochSeconds(), day)) {
-    reply.line("Usage: guard log [n | 2026-12-16 | 12-16 | today | yesterday | clear] (12-16, today and "
-               "yesterday need the clock set)");
-    return true;
+    reply.printf("Usage: %s [n | 2026-12-16 | 12-16 | today | yesterday | clear] (12-16, today and "
+                 "yesterday need the clock set)",
+                 entry.title);
+    return;
   }
   int found = 0;
   int shown = 0;
   for (int rank = 0; rank < total; rank++) {
-    uint32_t epoch = _log.dateOf(rank);
+    uint32_t epoch = log.dateOf(rank);
     if (epoch == 0 || (int32_t)(epoch / 86400) != day) {
       continue;
     }
     if (found == 0) {
-      showHeader(reply);
+      showHeader(entry, reply);
     }
     found++;
     if (shown < LOG_SHOW_MAX) {
-      showLine(rank, reply);
+      showLine(log, rank, reply);
       shown++;
     }
   }
@@ -622,7 +675,6 @@ bool GuardLogModule::handleCommand(const char* command, const char* args, cmdch:
   } else if (found > shown) {
     reply.printf("+%d older entries that day not shown", found - shown);
   }
-  return true;
 }
 
-}  // namespace guard
+}  // namespace evlog

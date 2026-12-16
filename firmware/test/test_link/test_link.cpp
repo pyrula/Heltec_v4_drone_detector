@@ -1276,7 +1276,7 @@ struct MirrorList {
 };
 
 // What the guard of a board handed to the log.
-class RecordingLog : public guard::EventLog {
+class RecordingLog : public evlog::EventSink {
 public:
   struct Entry {
     uint8_t kind;
@@ -1304,9 +1304,8 @@ struct DetectionModules {
         guard_module(guard_radio != nullptr ? *guard_radio : radio, guard_store),
         detector_work(det::STORE_WORK_SIZE),
         detector_store(files, detector_work.data(), detector_work.size()),
-        tracks(det::TRACK_CAPACITY),
-        log(det::LOG_CAPACITY),
-        tracker(tracks.data(), det::TRACK_CAPACITY, log.data(), det::LOG_CAPACITY),
+        tracks(det::TRACK_CAPACITY),
+        tracker(tracks.data(), det::TRACK_CAPACITY),
         detector_module(detector_radio != nullptr ? *detector_radio : radio, detector_store, tracker, position,
                         clock) {
     switched[0] = &detector_module;   // the order both boards agree on
@@ -1332,8 +1331,7 @@ struct DetectionModules {
   guard::GuardModule guard_module;
   std::vector<uint8_t> detector_work;
   det::SealedStore detector_store;
-  std::vector<det::Track> tracks;
-  std::vector<det::LogEntry> log;
+  std::vector<det::Track> tracks;
   det::Tracker tracker;
   det::DetectorModule detector_module;
   cmdch::Module* switched[2];
@@ -1362,7 +1360,8 @@ struct UnitBoard {
     if (two_radios) {
       node.attachRadio(remote);
     }
-    modules.guard_module.attachEventLog(events);
+    modules.detector_module.attachEventLog(events.port(evlog::LOG_DETECTOR));
+    modules.guard_module.attachEventLog(events.port(evlog::LOG_GUARD));
     node.attachEvents(events);
     channel.addModule(&modules.detector_module);
     channel.addModule(&modules.guard_module);
@@ -1403,8 +1402,10 @@ struct StoreRig : det::PositionSource, det::TimeSource {
         handed_over(host_node, HANDED_OVER, 2),
         host_channel(user, 154),
         deferred(2 * det::STATS_RECORD_SIZE),
-        intake(board_log) {
+        intake() {
     mirror_host.setDeferredMemory(deferred.data(), deferred.size());
+    intake.attach(evlog::LOG_DETECTOR, board_det_log);
+    intake.attach(evlog::LOG_GUARD, board_log);
     host_node.attachEvents(intake);
     host_node.attachFiles(mirror_host);
     host_node.attachContext(*this, *this);
@@ -1492,6 +1493,7 @@ struct StoreRig : det::PositionSource, det::TimeSource {
   cmdch::CommandChannel host_channel;
   std::vector<uint8_t> deferred;
   RecordingLog board_log;
+  RecordingLog board_det_log;   // the detector's log
   unitlink::EventIntake intake;
   std::unique_ptr<UnitBoard> unit;
   det::Position position;
@@ -1740,9 +1742,12 @@ struct SwitchRig : det::PositionSource, det::TimeSource, unitlink::UnitPower, un
         unit_switch(host_node, HANDED_OVER, 2, policy),
         host_channel(user, 154),
         deferred(2 * det::STATS_RECORD_SIZE),
-        intake(board_log) {
+        intake() {
     mirror_host.setDeferredMemory(deferred.data(), deferred.size());
+    intake.attach(evlog::LOG_DETECTOR, board_det_log);
+    intake.attach(evlog::LOG_GUARD, board_log);
     host_node.attachEvents(intake);
+    board.detector_module.attachEventLog(board_det_log);
     board.guard_module.attachEventLog(board_log);
     host_node.attachFiles(mirror_host);
     host_node.attachContext(*this, *this);
@@ -1888,6 +1893,7 @@ struct SwitchRig : det::PositionSource, det::TimeSource, unitlink::UnitPower, un
   cmdch::CommandChannel host_channel;
   std::vector<uint8_t> deferred;
   RecordingLog board_log;   // the guard's log the Heltec keeps: its own guard and the unit's log here
+  RecordingLog board_det_log;   // the detector's log
   unitlink::EventIntake intake;
   std::unique_ptr<UnitBoard> unit;
   bool enabled = true;         // the level of the unit's enable pin (pulled up while nobody drives it)
@@ -2124,43 +2130,46 @@ TEST(LinkSwitch, SettingsChangedOnOneBoardAreTheOthersAfterTheSwitch) {
   EXPECT_FALSE(rig.unit->modules.guard_module.settings().autostart);
 }
 
-TEST(LinkSwitch, TheLogOfDetectionsTravelsWithTheWork) {
+TEST(LinkSwitch, TheDetectionsOfBothBoardsGoToTheLogOfTheBoard) {
   SwitchRig rig;
   rig.boot();
   rig.type("det on");
   auto run = [&rig](uint32_t millis) { rig.run(millis); };
+  auto logged = [&rig](uint8_t kind, const std::string& part) {
+    int found = 0;
+    for (const RecordingLog::Entry& entry : rig.board_det_log.entries) {
+      if (entry.kind == kind && entry.text.find(part) != std::string::npos) {
+        found++;
+      }
+    }
+    return found;
+  };
 
   // a drone heard by the board
   rig.board.hearDroneFor(4000, "TEST-DRONE-ON-BOARD1", 0x11, run);
   ASSERT_TRUE(contains(rig.alertsSince(0), "DRONE TEST-DRONE-ON-BOARD1"));
-  ASSERT_EQ(1, rig.board.tracker.logCount());
+  EXPECT_EQ(1, logged(evlog::EVENT_BEGINS, "DRONE TEST-DRONE-ON-BOARD1"));
   EXPECT_EQ(1u, rig.host_channel.alertCount());
 
-  // The unit takes over. Its log has the board's entry, and has it closed: the board wrote
-  // its log when it handed the work over, although it had written it seconds before.
+  // the unit takes over: the drone the board still hears is not followed further there
   rig.powerUnit();
   rig.run(3000);
-  Lines log = rig.type("det log");
-  ASSERT_EQ(1u, log.size());
-  EXPECT_NE(std::string::npos, log[0].find("TEST-DRONE-ON-BOARD1 for ")) << log[0];
-  EXPECT_EQ(std::string::npos, log[0].find("still here")) << log[0];
+  EXPECT_EQ(1, logged(evlog::EVENT_INTERRUPTED, "(not followed further: the work moved to the other board)"));
 
-  // a drone heard by the unit: the alert reaches the user, and counts as one
+  // a drone heard by the unit: the alert reaches the user, counts as one, and is in the board's log
   size_t before = rig.user.said.size();
   rig.unit->modules.hearDroneFor(4000, "TEST-DRONE-ON-UNIT-1", 0x22, run);
   EXPECT_TRUE(contains(rig.alertsSince(before), "DRONE TEST-DRONE-ON-UNIT-1"));
   EXPECT_EQ(1u, rig.host_node.alertsFromUnit());   // (its "started" notices are no alerts)
   EXPECT_EQ(2u, rig.host_channel.alertCount());
+  rig.run(1000);
+  EXPECT_EQ(1, logged(evlog::EVENT_BEGINS, "DRONE TEST-DRONE-ON-UNIT-1"));
 
-  // the unit goes: the board's log has both
+  // the unit goes: what it counted is not forgotten with it
   rig.run(3000);
   rig.unplugUnit();
   rig.run(5000);
-  log = rig.type("det log");
-  ASSERT_EQ(1u, log.size());
-  EXPECT_NE(std::string::npos, log[0].find("TEST-DRONE-ON-BOARD1")) << log[0];
-  EXPECT_NE(std::string::npos, log[0].find("TEST-DRONE-ON-UNIT-1")) << log[0];
-  EXPECT_EQ(2u, rig.host_channel.alertCount());   // what the unit counted is not forgotten with it
+  EXPECT_EQ(2u, rig.host_channel.alertCount());
   EXPECT_EQ(0u, rig.mirror_host.writesFailed());
 }
 
@@ -2585,7 +2594,7 @@ TEST(LinkRest, TwoCommandsAreKeptForTheWakingUnitAndAThirdIsSentBack) {
   rig.dead = true;   // (the unit of the rig starts in no time: this one takes a moment)
   rig.host_channel.submit("det", 3);
   rig.host_channel.submit("guard", 5);
-  rig.host_channel.submit("det log", 7);
+  rig.host_channel.submit("det list", 8);
   rig.run(1000);
   rig.dead = false;
   rig.startUnit();
@@ -2608,8 +2617,8 @@ TEST(LinkRest, WhatTheUnitHadNotStoredYetIsStoredBeforeItsPowerIsCut) {
   rig.run(3000);
   auto run = [&rig](uint32_t millis) { rig.run(millis); };
 
-  // The log was written a moment ago, with the drone still there; 'det off' closes the entry,
-  // and the module would write that only half a minute after its last writing.
+  // 'det off' with a drone still there: what the unit logs then reaches the board before the unit
+  // is switched off.
   rig.unit->modules.hearDroneFor(4000, "TEST-DRONE-ON-UNIT-1", 0x22, run);
   ASSERT_TRUE(contains(rig.alertsSince(0), "DRONE TEST-DRONE-ON-UNIT-1"));
   rig.run(3000);
@@ -2619,10 +2628,14 @@ TEST(LinkRest, WhatTheUnitHadNotStoredYetIsStoredBeforeItsPowerIsCut) {
   EXPECT_EQ(0u, rig.mirror_host.writesFailed());
   EXPECT_EQ(1u, rig.host_channel.alertCount());   // what the unit counted is not forgotten with it
 
-  Lines log = rig.type("det log", 2000);   // the unit that comes back reads it from the board's files
-  ASSERT_EQ(1u, log.size());
-  EXPECT_NE(std::string::npos, log[0].find("TEST-DRONE-ON-UNIT-1 for ")) << log[0];
-  EXPECT_EQ(std::string::npos, log[0].find("still here")) << log[0];
+  ASSERT_EQ(4u, rig.board_det_log.entries.size());
+  EXPECT_EQ("Detect ON", rig.board_det_log.entries[0].text);   // (typed while the board worked alone)
+  EXPECT_EQ(evlog::EVENT_BEGINS, rig.board_det_log.entries[1].kind);
+  EXPECT_EQ(evlog::EVENT_INTERRUPTED, rig.board_det_log.entries[2].kind);
+  EXPECT_NE(std::string::npos, rig.board_det_log.entries[2].text.find("TEST-DRONE-ON-UNIT-1"));
+  EXPECT_NE(std::string::npos, rig.board_det_log.entries[2].text.find("(not followed further: det off)"))
+      << rig.board_det_log.entries[2].text;
+  EXPECT_EQ("Detect OFF", rig.board_det_log.entries[3].text);
 }
 
 TEST(LinkRest, ASettingChangedOnAUnitWokenForItIsKept) {
@@ -3049,8 +3062,8 @@ TEST(LinkTwoRadios, ADroneHeardByTheBoardsRadioIsReportedByTheUnit) {
   size_t before = rig.user.said.size();
   rig.board.hearDroneFor(4000, "TEST-ON-BOARD-RADIO1", 0x31, run);
   EXPECT_TRUE(contains(rig.alertsSince(before), "DRONE TEST-ON-BOARD-RADIO1")) << "heard there, decoded on the unit";
-  EXPECT_EQ(1, rig.unit->modules.tracker.logCount());
-  EXPECT_EQ(0, rig.board.tracker.logCount());
+  EXPECT_EQ(1, rig.unit->modules.tracker.visibleCount());
+  EXPECT_EQ(0, rig.board.tracker.visibleCount());
   EXPECT_EQ(1u, rig.host_node.alertsFromUnit());
 
   // ... and one heard by the unit's own radio, as ever
@@ -3083,7 +3096,7 @@ TEST(LinkTwoRadios, WhenTheUnitGoesTheBoardsRadioIsTheBoardsAgain) {
   before = rig.user.said.size();
   rig.board.hearDroneFor(4000, "TEST-BOARD-ALONE-001", 0x33, run);
   EXPECT_TRUE(contains(rig.alertsSince(before), "DRONE TEST-BOARD-ALONE-001"));
-  EXPECT_EQ(1, rig.board.tracker.logCount());
+  EXPECT_EQ(1, rig.board.tracker.visibleCount());
 
   // the unit comes back: lent again
   rig.powerUnit();
@@ -3243,7 +3256,7 @@ TEST(LinkEvents, TheUnitsGuardLogsIntoTheLogOfTheBoard) {
   rig.type("guard off", 1000);
   ASSERT_EQ(2u, rig.board_log.entries.size());
   EXPECT_EQ("Guard ON", rig.board_log.entries[0].text);
-  EXPECT_EQ(guard::EVENT_NOTE, rig.board_log.entries[0].kind);
+  EXPECT_EQ(evlog::EVENT_NOTE, rig.board_log.entries[0].kind);
   EXPECT_EQ("Guard OFF", rig.board_log.entries[1].text);
   EXPECT_EQ(0, rig.unit->events.waiting());   // the board has them: the unit keeps none
 }
@@ -3273,14 +3286,17 @@ TEST(LinkEvents, AnEventLostWithTheSessionComesInTheNextOneOnceAndDatedRight) {
 
 TEST(LinkEvents, TheBoardTakesAnEventItHasOnlyOnce) {
   RecordingLog log;
-  unitlink::EventIntake intake(log);
+  RecordingLog other_log;
+  unitlink::EventIntake intake;
+  intake.attach(evlog::LOG_GUARD, log);
+  intake.attach(evlog::LOG_DETECTOR, other_log);
   Frame frame;
   memset(&frame, 0, sizeof(frame));
-  frame.type = unitlink::MSG_GUARD_EVENT;
-  const uint8_t header[13] = { 1, 0, 0, 0, 7, 0, 0, 0, 0xE8, 0x03, 0, 0, guard::EVENT_BEGINS };
+  frame.type = unitlink::MSG_LOG_EVENT;
+  const uint8_t header[14] = { 1, 0, 0, 0, 7, 0, 0, 0, 0xE8, 0x03, 0, 0, evlog::LOG_GUARD, evlog::EVENT_BEGINS };
   memcpy(frame.payload, header, sizeof(header));
-  memcpy(&frame.payload[13], "WIFI ATTACK: x", 14);
-  frame.len = 27;
+  memcpy(&frame.payload[14], "WIFI ATTACK: x", 14);
+  frame.len = 28;
   EXPECT_TRUE(intake.handle(frame));
   EXPECT_TRUE(intake.handle(frame));   // again: its answer was lost
   ASSERT_EQ(1u, log.entries.size());
@@ -3289,6 +3305,11 @@ TEST(LinkEvents, TheBoardTakesAnEventItHasOnlyOnce) {
   frame.payload[0] = 2;   // the same number from a unit that started anew is another event
   EXPECT_TRUE(intake.handle(frame));
   EXPECT_EQ(2u, log.entries.size());
+  EXPECT_TRUE(other_log.entries.empty());   // each log gets its own
+  frame.payload[4] = 8;
+  frame.payload[12] = evlog::LOG_DETECTOR;
+  EXPECT_TRUE(intake.handle(frame));
+  EXPECT_EQ(1u, other_log.entries.size());
   frame.type = unitlink::MSG_TEXT;
   EXPECT_FALSE(intake.handle(frame));
 }

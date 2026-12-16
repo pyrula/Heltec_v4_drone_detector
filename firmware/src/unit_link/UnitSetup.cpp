@@ -14,7 +14,7 @@
 
 #include "../cmd_channel/ModuleVersion.h"
 #include "../detector/DetectorSetup.h"
-#include "../guard/GuardLog.h"
+#include "../detector/FileLog.h"
 #include "LinkEvents.h"
 #include "LinkModules.h"
 #include "LinkNodes.h"
@@ -244,11 +244,17 @@ cmdch::Module* setupUnitSwitch(cmdch::Module* detector, cmdch::Module* guard, cm
   mirror->setDeferredMemory(deferred, unitlink::MIRRORED_DEFERRED_TOTAL);   // the counters the unit writes often
   node->attachFiles(*mirror);
   node->attachContext(*position, *clock);
-  // The unit's guard logs into the log kept here.
-  guard::GuardLog* log = guardLog();
-  void* intake_memory = log != NULL ? allocateForGood(sizeof(unitlink::EventIntake)) : NULL;
+  // The unit's modules log into the logs kept here.
+  void* intake_memory = allocateForGood(sizeof(unitlink::EventIntake));
   if (intake_memory != NULL) {
-    node->attachEvents(*new (intake_memory) unitlink::EventIntake(*log));
+    unitlink::EventIntake* intake = new (intake_memory) unitlink::EventIntake();
+    if (detectorLog() != NULL) {
+      intake->attach(evlog::LOG_DETECTOR, *detectorLog());
+    }
+    if (guardLog() != NULL) {
+      intake->attach(evlog::LOG_GUARD, *guardLog());
+    }
+    node->attachEvents(*intake);
   }
   node->attachModules(switched, unitlink::SWITCHED_MODULE_COUNT);
 

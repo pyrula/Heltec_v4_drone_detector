@@ -5,23 +5,27 @@
 
 #include "ScanBackend.h"
 #include "SealedRecord.h"
-#include "Tracker.h"
 
-// Keeps what the detector stores (settings, ignore list, detection log) in one sealed
-// record: two files, a sequence number and a checksum, so that it survives a power cut
-// at any moment and damage is noticed. How that works is in SealedRecord.
+// Keeps what the detector stores (settings, ignore list) in one sealed record: two files, a
+// sequence number and a checksum, so that it survives a power cut at any moment and damage
+// is noticed. How that works is in SealedRecord.
 //
-// The record is read once and kept in memory; a save writes all three parts together.
+// The record is read once and kept in memory; a save writes it whole.
 //
-// The three separate files of earlier firmware are read once and taken over.
+// Up to version 0.9.0 the record held the detection log as well; the log has files of its
+// own now (evlog::FileLog). Its place stays, so that the record keeps its size and a record
+// of earlier firmware is read as it is; what was in it is wiped at the first start.
+//
+// The separate files of still earlier firmware are read once and taken over.
 //
 // No hardware dependencies: the file system is behind det::BlobFiles.
 
 namespace det {
 
-// The record: header, then the three parts at fixed places.
+// The record: header, then the parts at fixed places.
 const size_t STORE_HEADER_SIZE = SEALED_HEADER_SIZE;
-const size_t STORE_CONTENT_SIZE = 2 + SETTINGS_BLOB_SIZE + IGNORE_BLOB_SIZE + 2 + LOG_BLOB_MAX_SIZE;
+const size_t STORE_OLD_LOG_SIZE = 4 + 20 * 56;   // the detection log of version 0.9.0 and earlier
+const size_t STORE_CONTENT_SIZE = 2 + SETTINGS_BLOB_SIZE + IGNORE_BLOB_SIZE + 2 + STORE_OLD_LOG_SIZE;
 const size_t STORE_RECORD_SIZE = STORE_HEADER_SIZE + STORE_CONTENT_SIZE;
 
 // Work memory the store needs: the record, and room to read a file for comparison.
@@ -41,8 +45,6 @@ public:
   bool save(const Settings& src) override;
   bool loadIgnoreList(IgnoreList& dest) override;
   bool saveIgnoreList(const IgnoreList& src) override;
-  size_t loadLog(uint8_t* dest, size_t max_len) override;
-  bool saveLog(const uint8_t* src, size_t len) override;
 
   // Stored data was there but unreadable (both files damaged), so defaults are in use.
   bool damagedDataFound() const override { return _damaged_found; }

@@ -29,6 +29,7 @@
 #include "../../src/cmd_channel/CommandChannel.h"
 #include "../../src/detector/DetectorModule.h"
 #include "../../src/detector/DronePatterns.h"
+#include "../../src/detector/FileLog.h"
 #include "../../src/detector/RemoteId.h"
 #include "../../src/detector/RemoteIdSamples.h"
 #include "../../src/detector/SealedStore.h"
@@ -295,10 +296,39 @@ static void fuzzDecoders(const std::vector<Seed>& seeds, long iterations, long c
 
 /* ------------------------------------- part 2: blobs ------------------------------------- */
 
+// The files of a log, in memory.
+class FuzzLogFiles : public evlog::LogFiles {
+public:
+  std::map<std::string, Bytes> files;
+  void sizes(const char* const* paths, int count, size_t* dest) override {
+    for (int i = 0; i < count; i++) {
+      auto found = files.find(paths[i]);
+      dest[i] = found == files.end() ? 0 : found->second.size();
+    }
+  }
+  size_t read(const char* path, size_t offset, uint8_t* dest, size_t len) override {
+    auto found = files.find(path);
+    if (found == files.end() || offset >= found->second.size()) {
+      return 0;
+    }
+    size_t got = found->second.size() - offset < len ? found->second.size() - offset : len;
+    memcpy(dest, &found->second[offset], got);
+    return got;
+  }
+  bool append(const char* path, const uint8_t* src, size_t len) override {
+    files[path].insert(files[path].end(), src, src + len);
+    return true;
+  }
+  bool remove(const char* path) override { return files.erase(path) > 0; }
+};
+
+class LogFuzzClock : public det::TimeSource {
+public:
+  uint32_t epoch = 0;
+  uint32_t epochSeconds() override { return epoch; }
+};
+
 static void fuzzBlobs(long iterations, long accepted[3]) {
-  det::Track tracks[4];
-  det::LogEntry log[det::LOG_CAPACITY];
-  det::Tracker tracker(tracks, 4, log, det::LOG_CAPACITY);
 
   for (long i = 0; i < iterations; i++) {
     // settings
@@ -364,24 +394,43 @@ static void fuzzBlobs(long iterations, long accepted[3]) {
       }
     }
 
-    // log: export what the tracker holds, damage it, read it back
-    static uint8_t log_blob[det::LOG_BLOB_MAX_SIZE];
-    size_t log_len = tracker.exportLog(log_blob, 100000 + (uint32_t)i, chance(2) ? 0 : 1700000000u + (uint32_t)i);
-    CHECK(log_len <= sizeof(log_blob), "log of %zu bytes", log_len);
-    blob = chance(4) ? randomBytes(det::LOG_BLOB_MAX_SIZE + 20) : mutate(Bytes(log_blob, log_blob + log_len));
-    {
-      ExactCopy copy(blob);
-      if (tracker.importLog(copy.block, copy.len)) {
-        accepted[2]++;
-        int count = tracker.logCount();
-        CHECK(count <= det::LOG_CAPACITY, "log count %d", count);
-        for (int rank = 0; rank < count; rank++) {
-          const det::LogEntry* entry = tracker.logEntry(rank);
-          CHECK(entry != NULL, "log entry %d of %d missing", rank, count);
-          checkText(entry->label, sizeof(entry->label), "log label");
+    // log: a file of a few entries, damaged, read back by a log that starts on it
+    if (i % 8 == 0) {
+      Bytes file;
+      int entries = 1 + (int)randomBelow(6);
+      for (int k = 0; k < entries; k++) {
+        std::string text(1 + randomBelow(300), 'x');
+        for (char& c : text) {
+          c = (char)(0x20 + randomBelow(0x5F));
         }
-        CHECK(tracker.logEntry(count) == NULL, "log entry beyond the end");
+        uint8_t entry[evlog::LOG_ENTRY_MAX_SIZE];
+        size_t len = evlog::encodeLogEntry((uint32_t)k + 1, chance(2) ? 0 : 1700000000u, (uint16_t)randomBelow(65536),
+                                           (uint32_t)randomBelow(100000), (uint8_t)(1 + randomBelow(5)), text.c_str(),
+                                           entry, sizeof(entry));
+        file.insert(file.end(), entry, entry + len);
       }
+      FuzzLogFiles log_files;
+      log_files.files[evlog::FileLog::GUARD_PATHS[randomBelow(evlog::LOG_FILE_COUNT)]] =
+          chance(4) ? randomBytes(2000) : mutate(file);
+      LogFuzzClock log_clock;
+      log_clock.epoch = chance(2) ? 0 : 1700000000u;
+      std::vector<evlog::LogEntryInfo> index(16);
+      std::vector<uint8_t> pending(evlog::LOG_PENDING_SIZE);
+      std::vector<uint8_t> cache(evlog::LOG_ENTRY_MAX_SIZE + randomBelow(1000));
+      evlog::FileLog log(log_files, evlog::FileLog::GUARD_PATHS, log_clock, index.data(), (int)index.size(),
+                         pending.data(), pending.size(), cache.data(), cache.size(), 7);
+      log.begin(1000);
+      CHECK(log.count() <= (int)index.size(), "log count %d", log.count());
+      for (int rank = 0; rank < log.count(); rank++) {
+        evlog::LogLine line;
+        CHECK(log.readLine(rank, line), "log entry %d of %d missing", rank, log.count());
+        if (!line.damaged) {
+          accepted[2]++;
+          checkText(line.text, sizeof(line.text), "log text");
+        }
+      }
+      log.record(evlog::EVENT_NOTE, "after", 0);   // and it goes on
+      CHECK(log.flush(), "log not written");
     }
     // watched networks
     guard::WatchList watched;
@@ -421,30 +470,6 @@ static void fuzzBlobs(long iterations, long accepted[3]) {
           CHECK(loaded.networks[k].transmitter_count >= 1 &&
                     loaded.networks[k].transmitter_count <= guard::WATCH_TRANSMITTERS,
                 "watched transmitters %u", loaded.networks[k].transmitter_count);
-        }
-      }
-    }
-
-    // keep some real entries in the log so the next export has content
-    if (chance(3)) {
-      det::Frame frame;
-      memset(&frame, 0, sizeof(frame));
-      for (int b = 0; b < 6; b++) {
-        frame.address[b] = (uint8_t)rng();
-      }
-      frame.rssi = (int8_t)(-30 - (int)randomBelow(70));
-      rid::Report report;
-      rid::clear(report);
-      report.present = rid::HAS_BASIC_ID;
-      report.basic_id_count = 1;
-      report.basic_ids[0].id_type = rid::ID_TYPE_SERIAL_NUMBER;
-      snprintf(report.basic_ids[0].id, sizeof(report.basic_ids[0].id), "FUZZ%08X", (unsigned)rng());
-      det::Position own = { false, 0, 0 };
-      det::Track* track = tracker.update(frame, report, 1000 + (uint32_t)i, own);
-      if (track != NULL) {
-        tracker.markAnnounced(*track, 2000 + (uint32_t)i, chance(2) ? 0 : 1700000000u);
-        if (chance(2)) {
-          tracker.release(*track);
         }
       }
     }
@@ -758,16 +783,15 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
   if (files.files.empty() && chance(3)) {
     files.files[det::SealedStore::OLD_SETTINGS_PATH] = randomBytes(12);
     files.files[det::SealedStore::OLD_IGNORE_PATH] = randomBytes(det::IGNORE_BLOB_SIZE + 8);
-    files.files[det::SealedStore::OLD_LOG_PATH] = randomBytes(det::LOG_BLOB_MAX_SIZE + 8);
+    files.files[det::SealedStore::OLD_LOG_PATH] = randomBytes(det::STORE_OLD_LOG_SIZE + 8);
   }
   uint8_t* store_work = (uint8_t*)malloc(det::STORE_WORK_SIZE);
   backend.fail_wifi = chance(10);
   backend.fail_ble = chance(10);
 
   det::Track* tracks = (det::Track*)malloc(sizeof(det::Track) * det::TRACK_CAPACITY);
-  det::LogEntry* log = (det::LogEntry*)malloc(sizeof(det::LogEntry) * det::LOG_CAPACITY);
   {
-    det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
+    det::Tracker tracker(tracks, det::TRACK_CAPACITY);
     det::SealedStore store(files, store_work, det::STORE_WORK_SIZE);
     det::DetectorModule detector(backend, store, tracker, position, clock);
     uint8_t guard_work[guard::GUARD_STORE_WORK_SIZE];
@@ -910,7 +934,6 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
 
       int visible = tracker.visibleCount();
       CHECK(visible >= 0 && visible <= det::TRACK_CAPACITY, "visible %d", visible);
-      CHECK(tracker.logCount() <= det::LOG_CAPACITY, "log count %d", tracker.logCount());
       int attacks = guard_module.attacksNow();
       CHECK(attacks >= 0 && attacks <= guard::INCIDENT_CAPACITY + 4 + guard::WATCH_CAPACITY * guard::TWIN_SIGN_COUNT, "attacks %d", attacks);
       int tools_nearby = guard_module.toolsNearby();
@@ -940,7 +963,6 @@ static void fuzzSystem(const std::vector<Seed>& seeds, long steps, FuzzFiles& fi
     totals.rejected += detector.rejectedFrames();
   }
   free(tracks);
-  free(log);
   free(store_work);
 
   totals.messages += sink.messages;
@@ -966,7 +988,8 @@ void runAll(uint32_t seed, long iterations, int sessions) {
 
   long accepted[3] = { 0, 0, 0 };
   fuzzBlobs(iterations / 4, accepted);
-  printf("blobs: %ld rounds -> damaged content accepted by the content readers alone: settings %ld, ignore list %ld, log %ld\n",
+  printf("blobs: %ld rounds -> damaged content accepted by the content readers alone: settings %ld, ignore list %ld; "
+         "log entries read intact from damaged files %ld\n",
          iterations / 4, accepted[0], accepted[1], accepted[2]);
 
   SystemTotals totals;

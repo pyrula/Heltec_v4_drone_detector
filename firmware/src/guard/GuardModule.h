@@ -5,7 +5,7 @@
 #include "../detector/ScanBackend.h"
 #include "../detector/StatsStore.h"
 #include "../detector/Tracker.h"
-#include "GuardEvents.h"
+#include "../detector/EventLog.h"
 #include "GuardFrames.h"
 #include "GuardNetworks.h"
 #include "GuardStore.h"
@@ -24,7 +24,7 @@
 //   guard unwatch <n>        stop watching network <n> of the watched ones
 //   guard learn <n>          take watched network <n> in anew, as it is on the air now
 //   guard stats [reset]      the counters since they were last reset (kept in flash); reset them
-//   guard log ...            the log of attacks: answered by the Heltec (GuardLogModule), not here
+//   guard log ...            the log of attacks: answered by the Heltec (evlog::LogCommands), not here
 //
 // Recognised so far:
 //  - floods of frames that disconnect devices from a network (deauthentication,
@@ -294,7 +294,7 @@ public:
     _stats_save_millis = save_millis;
   }
   // Where the beginnings and ends of attacks go ("guard log").
-  void attachEventLog(EventLog& log) { _events = &log; }
+  void attachEventLog(evlog::EventSink& log) { _events = &log; }
 
   // The work moves to the detector unit and back, see cmdch::Module.
   bool wantsToWork() const override { return _wanted; }
@@ -422,7 +422,7 @@ private:
   uint32_t _counted_at;        // watching time up to here is in the totals
   uint32_t _counted_millis;    // ... and this much of less than a second
 
-  EventLog* _events;
+  evlog::EventSink* _events;
   cmdch::AlertBudget _own_budget;   // used unless a shared one is set
   cmdch::AlertBudget* _budget;
 

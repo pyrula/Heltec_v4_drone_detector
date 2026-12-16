@@ -177,13 +177,8 @@ public:
   virtual bool loadIgnoreList(IgnoreList& dest) = 0;   // false: nothing stored, 'dest' untouched
   virtual bool saveIgnoreList(const IgnoreList& src) = 0;
 
-  // The detection log, as produced by Tracker::exportLog(). loadLog() returns the number
-  // of bytes read, 0 when nothing is stored.
-  virtual size_t loadLog(uint8_t* dest, size_t max_len) = 0;
-  virtual bool saveLog(const uint8_t* src, size_t len) = 0;
-
   // True when a stored file was found damaged and was ignored: the user should know
-  // that settings or the log are not what was saved.
+  // that the settings are not what was saved.
   virtual bool damagedDataFound() const { return false; }
 
   // What is stored may have been changed by another board: read it anew on the next use.

@@ -4,17 +4,17 @@
 #include <stdint.h>
 
 #include "../cmd_channel/CommandChannel.h"
-#include "../detector/Tracker.h"   // det::TimeSource
-#include "GuardEvents.h"
+#include "EventLog.h"
+#include "Tracker.h"   // det::TimeSource
 
-// The log of the WiFi guard ("guard log"): the beginning and the end of every attack, restarts
-// of watched networks and the rest of GuardEvents.h, kept in flash so that it survives restarts
-// and power cuts. The Heltec keeps it, for the guard of either board.
+// A log of events kept in flash ("det log", "guard log"): the beginning and the end of every
+// detection or attack, and the rest of EventLog.h, so that it survives restarts and power cuts.
+// The Heltec keeps one for each module, for the module of either board.
 //
 // Storage. Up to LOG_FILE_COUNT files of up to LOG_FILE_LIMIT bytes each, written by appending.
 // When all of them are full the oldest file is removed: the oldest entries are lost (about an
 // eighth of the log at a time) and the log goes on. When the log reaches LOG_FULL_PERCENT of
-// its room the user is told once (GuardLogModule), and again after the next removal.
+// its room the user is told once (LogCommands), and again after the next removal.
 //
 // An entry: a mark, its length, a running number, the date (seconds since 1970, 0 while the
 // clock was not set), a number of the board's run, the time since that run began, the kind, the
@@ -30,7 +30,7 @@
 //
 // No hardware dependencies: the file system is behind LogFiles.
 
-namespace guard {
+namespace evlog {
 
 const int LOG_FILE_COUNT = 8;
 const size_t LOG_FILE_LIMIT = 65536;
@@ -42,12 +42,14 @@ const size_t LOG_ENTRY_HEADER_SIZE = 17;
 const size_t LOG_ENTRY_MIN_SIZE = LOG_ENTRY_HEADER_SIZE + 4;
 const size_t LOG_ENTRY_MAX_SIZE = 255;
 const size_t LOG_TEXT_MAX = LOG_ENTRY_MAX_SIZE - LOG_ENTRY_MIN_SIZE;
+static_assert(LOG_TEXT_MAX == EVENT_TEXT_MAX, "an event's text fits one entry");
 
 const uint32_t LOG_WRITE_DELAY_MILLIS = 2000;
 const uint32_t LOG_WRITE_INTERVAL_MILLIS = 30000;
 
 // Memory the Heltec gives the log (external RAM).
 const int LOG_INDEX_CAPACITY = 8192;   // entries it knows of; the files hold no more than this
+const int LOG_INDEX_CAPACITY_SMALL = 4096;   // for a log with long entries (drones: about 150 bytes each)
 const size_t LOG_PENDING_SIZE = 4096;  // entries not written yet
 const size_t LOG_CACHE_SIZE = 8192;    // a piece of a file, read to show entries
 
@@ -92,11 +94,12 @@ struct LogLine {
 size_t encodeLogEntry(uint32_t sequence, uint32_t epoch, uint16_t run, uint32_t uptime, uint8_t kind,
                       const char* text, uint8_t* dest, size_t dest_size);
 
-class GuardLog : public EventLog {
+class FileLog : public EventSink {
 public:
-  // The memory must stay valid. 'run': the number of this run of the board (random).
-  GuardLog(LogFiles& files, det::TimeSource& clock, LogEntryInfo* index, int index_capacity, uint8_t* pending,
-           size_t pending_size, uint8_t* cache, size_t cache_size, uint16_t run);
+  // 'paths': the names of its LOG_FILE_COUNT files. The memory must stay valid. 'run': the number
+  // of this run of the board (random).
+  FileLog(LogFiles& files, const char* const* paths, det::TimeSource& clock, LogEntryInfo* index, int index_capacity,
+          uint8_t* pending, size_t pending_size, uint8_t* cache, size_t cache_size, uint16_t run);
 
   bool usable() const { return _usable; }
 
@@ -126,7 +129,8 @@ public:
   uint32_t damagedBytes() const { return _damaged_bytes; }
   uint32_t entriesDropped() const { return _entries_dropped; }   // with the oldest files, to make room
 
-  static const char* const FILE_PATHS[LOG_FILE_COUNT];
+  static const char* const GUARD_PATHS[LOG_FILE_COUNT];      // "/glog0" ...
+  static const char* const DETECTOR_PATHS[LOG_FILE_COUNT];   // "/dlog0" ...
 
 private:
   const LogEntryInfo& at(int rank) const;
@@ -141,6 +145,7 @@ private:
   uint32_t uptimeNow() const;
 
   LogFiles& _files;
+  const char* const* _paths;
   det::TimeSource& _clock;
   LogEntryInfo* _index;
   int _capacity;
@@ -175,29 +180,42 @@ private:
   uint32_t _entries_dropped;
 };
 
-// The "guard log" commands, answered by the Heltec whichever board the guard works on. Add it
-// to the command channel before the unit's link (which would hand "guard" over) and before the
-// guard.
+// The "det log" and "guard log" commands, answered by the Heltec whichever board the modules work
+// on. Add it to the command channel before the unit's link (which would hand "det" and "guard"
+// over) and before the modules.
 //
-//   guard log            the newest entries, and how many there are
-//   guard log <n>        the newest n (at most LOG_SHOW_MAX)
-//   guard log <day>      the entries of a day: 2026-12-16, 12-16, today, yesterday (UTC)
-//   guard log clear      removes all of it
-class GuardLogModule : public cmdch::Module {
+//   <word> log            the newest entries, and how many there are
+//   <word> log <n>        the newest n (at most LOG_SHOW_MAX); "all": as many as that
+//   <word> log <day>      the entries of a day: 2026-12-16, 12-16, today, yesterday (UTC)
+//   <word> log clear      removes all of it
+class LogCommands : public cmdch::Module {
 public:
-  GuardLogModule(GuardLog& log, det::TimeSource& clock);
+  explicit LogCommands(det::TimeSource& clock);
 
-  const char* name() const override { return "guard log"; }
-  void help(cmdch::Reply&) override { }   // the guard lists it with its own commands
+  // 'word': the command word ("det"); 'title': the log's name in answers ("det log"); 'label':
+  // in the alert about a full log ("Detect log"). The strings and the log must stay valid.
+  bool addLog(const char* word, const char* title, const char* label, FileLog& log);
+
+  const char* name() const override { return "logs"; }
+  void help(cmdch::Reply&) override { }   // the modules list it with their own commands
   bool handleCommand(const char* command, const char* args, cmdch::Reply& reply) override;
   void loop(cmdch::CommandChannel& channel, uint32_t now_millis) override;
 
 private:
-  void showHeader(cmdch::Reply& reply);
-  void showLine(int rank, cmdch::Reply& reply);
+  struct Entry {
+    const char* word;
+    const char* title;
+    const char* label;
+    FileLog* log;
+  };
 
-  GuardLog& _log;
+  void showHeader(const Entry& entry, cmdch::Reply& reply);
+  void showLine(FileLog& log, int rank, cmdch::Reply& reply);
+  void answer(const Entry& entry, const char* value, cmdch::Reply& reply);
+
   det::TimeSource& _clock;
+  Entry _logs[LOG_COUNT];
+  int _count;
 };
 
-}  // namespace guard
+}  // namespace evlog

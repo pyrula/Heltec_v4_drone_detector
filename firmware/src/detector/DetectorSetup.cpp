@@ -12,10 +12,10 @@
 #include <new>
 #include <target.h>   // sensors: where MeshCore keeps this node's position
 
-#include "../guard/GuardLog.h"
 #include "../guard/GuardModule.h"
 #include "../guard/GuardStore.h"
 #include "Esp32Scanner.h"
+#include "FileLog.h"
 #include "RadioShare.h"
 #include "SealedStore.h"
 #include "StatsStore.h"
@@ -66,8 +66,8 @@ private:
   }
 };
 
-// The guard's log: files that only ever grow at their end, until they are removed.
-class SpiffsLogFiles : public guard::LogFiles {
+// The logs of the detector and the guard: files that only ever grow at their end, until they are removed.
+class SpiffsLogFiles : public evlog::LogFiles {
 public:
   // One pass through the file system's list instead of a look-up per file (each costs about 0.4 s).
   void sizes(const char* const* paths, int count, size_t* dest) override {
@@ -240,35 +240,55 @@ static det::StatsStore* statsStore() {
   return store;
 }
 
-// The guard's log, read from its files at the first call.
-guard::GuardLog* guardLog() {
-  static guard::GuardLog* log = NULL;
+// A log of events, read from its files when it is made. NULL: no memory for it.
+static evlog::FileLog* makeLog(const char* const* paths, int index_capacity) {
+  static SpiffsLogFiles files;
+  evlog::LogEntryInfo* index = (evlog::LogEntryInfo*)allocateTable(sizeof(evlog::LogEntryInfo) * index_capacity);
+  uint8_t* pending = (uint8_t*)allocateTable(evlog::LOG_PENDING_SIZE);
+  uint8_t* cache = (uint8_t*)allocateTable(evlog::LOG_CACHE_SIZE);
+  void* memory = allocateTable(sizeof(evlog::FileLog));
+  if (index == NULL || pending == NULL || cache == NULL || memory == NULL) {
+    return NULL;
+  }
+  static uint16_t run = (uint16_t)(esp_random() & 0xFFFF);   // this start of the board, the same for both logs
+  evlog::FileLog* log = new (memory) evlog::FileLog(files, paths, ownClock(), index, index_capacity, pending,
+                                                    evlog::LOG_PENDING_SIZE, cache, evlog::LOG_CACHE_SIZE, run);
+  log->begin(millis());
+  return log;
+}
+
+evlog::FileLog* guardLog() {
+  static evlog::FileLog* log = NULL;
   static bool tried = false;
   if (!tried) {
     tried = true;
-    static SpiffsLogFiles files;
-    guard::LogEntryInfo* index =
-        (guard::LogEntryInfo*)allocateTable(sizeof(guard::LogEntryInfo) * guard::LOG_INDEX_CAPACITY);
-    uint8_t* pending = (uint8_t*)allocateTable(guard::LOG_PENDING_SIZE);
-    uint8_t* cache = (uint8_t*)allocateTable(guard::LOG_CACHE_SIZE);
-    void* memory = allocateTable(sizeof(guard::GuardLog));
-    if (index == NULL || pending == NULL || cache == NULL || memory == NULL) {
-      return NULL;
-    }
-    uint16_t run = (uint16_t)(esp_random() & 0xFFFF);
-    log = new (memory) guard::GuardLog(files, ownClock(), index, guard::LOG_INDEX_CAPACITY, pending,
-                                       guard::LOG_PENDING_SIZE, cache, guard::LOG_CACHE_SIZE, run);
-    log->begin(millis());
+    log = makeLog(evlog::FileLog::GUARD_PATHS, evlog::LOG_INDEX_CAPACITY);
   }
   return log;
 }
 
-cmdch::Module* setupGuardLogModule() {
-  guard::GuardLog* log = guardLog();
-  if (log == NULL) {
+evlog::FileLog* detectorLog() {
+  static evlog::FileLog* log = NULL;
+  static bool tried = false;
+  if (!tried) {
+    tried = true;
+    log = makeLog(evlog::FileLog::DETECTOR_PATHS, evlog::LOG_INDEX_CAPACITY_SMALL);
+  }
+  return log;
+}
+
+cmdch::Module* setupLogCommands() {
+  evlog::LogCommands* commands = createForGood<evlog::LogCommands>(ownClock());
+  if (commands == NULL) {
     return NULL;
   }
-  return createForGood<guard::GuardLogModule>(*log, ownClock());
+  if (detectorLog() != NULL) {
+    commands->addLog("det", "det log", "Detect log", *detectorLog());
+  }
+  if (guardLog() != NULL) {
+    commands->addLog("guard", "guard log", "Guard log", *guardLog());
+  }
+  return commands;
 }
 
 det::ScanBackend* lentRadio(bool with_frames) {
@@ -279,15 +299,14 @@ det::ScanBackend* lentRadio(bool with_frames) {
 
 cmdch::Module* setupDetectorModule() {
   det::Track* tracks = (det::Track*)allocateTable(sizeof(det::Track) * det::TRACK_CAPACITY);
-  det::LogEntry* log = (det::LogEntry*)allocateTable(sizeof(det::LogEntry) * det::LOG_CAPACITY);
   uint8_t* store_work = (uint8_t*)allocateTable(det::STORE_WORK_SIZE);
-  if (tracks == NULL || log == NULL || store_work == NULL) {
+  if (tracks == NULL || store_work == NULL) {
     return NULL;   // no detector rather than a crash
   }
 
   static det::RadioUser radio(radioShare(), RADIO_USER_DETECTOR, true);
   static det::SealedStore settings_store(storedFiles(), store_work, det::STORE_WORK_SIZE);
-  static det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
+  static det::Tracker tracker(tracks, det::TRACK_CAPACITY);
   static det::DetectorModule* detector_module =
       createForGood<det::DetectorModule>(radio, settings_store, tracker, ownPosition(), ownClock());
   if (detector_module == NULL) {
@@ -298,7 +317,18 @@ cmdch::Module* setupDetectorModule() {
   if (statsStore() != NULL) {
     detector_module->attachStats(*statsStore());
   }
+  if (detectorLog() != NULL) {
+    detector_module->attachEventLog(*detectorLog());
+  }
   detector_module->begin();
+  // The log tells every start of the detector (a unit may take the work over before detection
+  // here starts by itself): gaps in listening can be told from quiet times.
+  if (detectorLog() != NULL) {
+    detectorLog()->record(evlog::EVENT_NOTE,
+                          detector_module->settings().autostart ? "Detector started, det autostart on"
+                                                                : "Detector started, det autostart off",
+                          0);
+  }
   return detector_module;
 }
 
@@ -325,7 +355,7 @@ cmdch::Module* setupGuardModule() {
   // The log tells every start of the detector (a unit may take the work over before the guard
   // here starts by itself): gaps in watching can be told from quiet times.
   if (guardLog() != NULL) {
-    guardLog()->record(guard::EVENT_NOTE,
+    guardLog()->record(evlog::EVENT_NOTE,
                        guard_module->settings().autostart ? "Detector started, guard autostart on"
                                                           : "Detector started, guard autostart off",
                        0);
@@ -343,11 +373,15 @@ cmdch::Module* setupGuardModule() {
   return NULL;
 }
 
-cmdch::Module* setupGuardLogModule() {
+cmdch::Module* setupLogCommands() {
   return NULL;
 }
 
-guard::GuardLog* guardLog() {
+evlog::FileLog* guardLog() {
+  return NULL;
+}
+
+evlog::FileLog* detectorLog() {
   return NULL;
 }
 

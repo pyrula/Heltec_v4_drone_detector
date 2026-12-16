@@ -8,12 +8,12 @@ namespace det {
 static const size_t OFFSET_PARTS = 0;                            // which parts hold something
 static const size_t OFFSET_SETTINGS = OFFSET_PARTS + 2;          // one spare byte after the flags
 static const size_t OFFSET_IGNORE = OFFSET_SETTINGS + SETTINGS_BLOB_SIZE;
-static const size_t OFFSET_LOG_LEN = OFFSET_IGNORE + IGNORE_BLOB_SIZE;
+static const size_t OFFSET_LOG_LEN = OFFSET_IGNORE + IGNORE_BLOB_SIZE;   // the old detection log
 static const size_t OFFSET_LOG = OFFSET_LOG_LEN + 2;
 
 static const uint8_t PART_SETTINGS = 0x01;
 static const uint8_t PART_IGNORE = 0x02;
-static const uint8_t PART_LOG = 0x04;
+static const uint8_t PART_LOG = 0x04;   // (version 0.9.0 and earlier)
 static const uint8_t PART_ALL = PART_SETTINGS | PART_IGNORE | PART_LOG;
 
 const char* const SealedStore::SLOT_PATHS[2] = { "/detector.a", "/detector.b" };
@@ -21,18 +21,13 @@ const char* const SealedStore::OLD_SETTINGS_PATH = "/detector.cfg";
 const char* const SealedStore::OLD_IGNORE_PATH = "/detector.ign";
 const char* const SealedStore::OLD_LOG_PATH = "/detector.log";
 
-static void putU16(uint8_t* dest, size_t value) {
-  dest[0] = (uint8_t)(value & 0xFF);
-  dest[1] = (uint8_t)((value >> 8) & 0xFF);
-}
-
 static size_t getU16(const uint8_t* src) {
   return (size_t)src[0] | ((size_t)src[1] << 8);
 }
 
 // Checksum right, content impossible: not written by this code.
 static bool contentPossible(const uint8_t* content) {
-  return (content[OFFSET_PARTS] & ~PART_ALL) == 0 && getU16(&content[OFFSET_LOG_LEN]) <= LOG_BLOB_MAX_SIZE;
+  return (content[OFFSET_PARTS] & ~PART_ALL) == 0 && getU16(&content[OFFSET_LOG_LEN]) <= STORE_OLD_LOG_SIZE;
 }
 
 bool storeRecordValid(const uint8_t* record, size_t len, uint32_t& sequence) {
@@ -64,6 +59,12 @@ bool SealedStore::ensureLoaded() {
   uint8_t* content = _record.content();
   if (result == SEALED_LOADED) {
     if (contentPossible(content)) {
+      if ((content[OFFSET_PARTS] & PART_LOG) != 0) {
+        // the detection log of earlier firmware: it has files of its own now, this one goes
+        memset(&content[OFFSET_LOG_LEN], 0, 2 + STORE_OLD_LOG_SIZE);
+        content[OFFSET_PARTS] &= (uint8_t)~PART_LOG;
+        _record.commit();
+      }
       return true;
     }
     memset(content, 0, STORE_CONTENT_SIZE);
@@ -99,13 +100,7 @@ bool SealedStore::takeOverOldFiles() {
     memcpy(&content[OFFSET_IGNORE], scratch, IGNORE_BLOB_SIZE);
     parts |= PART_IGNORE;
   }
-  size_t log_len = files.read(OLD_LOG_PATH, scratch, scratch_size);
-  if (log_len > 0 && log_len <= LOG_BLOB_MAX_SIZE) {
-    memcpy(&content[OFFSET_LOG], scratch, log_len);
-    putU16(&content[OFFSET_LOG_LEN], log_len);
-    parts |= PART_LOG;
-  }
-  content[OFFSET_PARTS] = parts;
+  content[OFFSET_PARTS] = parts;   // (the old log file is not taken over: removed with the others)
   return parts != 0;
 }
 
@@ -140,31 +135,6 @@ bool SealedStore::saveIgnoreList(const IgnoreList& src) {
   uint8_t* content = _record.content();
   encodeIgnoreList(src, &content[OFFSET_IGNORE]);
   content[OFFSET_PARTS] |= PART_IGNORE;
-  return _record.commit();
-}
-
-size_t SealedStore::loadLog(uint8_t* dest, size_t max_len) {
-  if (!ensureLoaded() || (_record.content()[OFFSET_PARTS] & PART_LOG) == 0) {
-    return 0;
-  }
-  const uint8_t* content = _record.content();
-  size_t len = getU16(&content[OFFSET_LOG_LEN]);
-  if (len > max_len) {
-    return 0;
-  }
-  memcpy(dest, &content[OFFSET_LOG], len);
-  return len;
-}
-
-bool SealedStore::saveLog(const uint8_t* src, size_t len) {
-  if (!ensureLoaded() || len > LOG_BLOB_MAX_SIZE) {
-    return false;
-  }
-  uint8_t* content = _record.content();
-  memset(&content[OFFSET_LOG], 0, LOG_BLOB_MAX_SIZE);   // nothing of a longer, older log stays behind
-  memcpy(&content[OFFSET_LOG], src, len);
-  putU16(&content[OFFSET_LOG_LEN], len);
-  content[OFFSET_PARTS] |= PART_LOG;
   return _record.commit();
 }
 

@@ -205,17 +205,44 @@ node: 1581F5FJD239N00A multirotor, airborne
       pilot 52.22850,21.01100
       180 m E (93°) of you | pilot 450 m N (355°)
       operator FRA-OP-1234567
-> det log
-node: 1s ago 1581F5FJD239N00A, still here, closest 120 m
-      2m 20s ago possible "TELLO-5A3F21" for 49s
 ```
 
-- `det list` – co jest słyszane teraz (do 8 obiektów); `det list <n>` – wszystko, co wiadomo o
-  jednym.
-- `det log` – 5 ostatnich wykryć, także z czasu, gdy telefon był rozłączony; `det log all` –
-  wszystkie 20 przechowywanych; `det log clear` czyści dziennik. Dziennik przetrwa restart i zanik
-  zasilania. Wpisy sprzed restartu pokazują swój wiek, gdy zegar płytki jest ustawiony (z telefonu
-  albo GPS); w przeciwnym razie `before restart:`.
+`det list` – co jest słyszane teraz (do 8 obiektów); `det list <n>` – wszystko, co wiadomo o
+jednym.
+
+### Dziennik wykryć
+
+Każde wykrycie trafia też do dziennika w pamięci flash płytki, który przetrwa restarty i zaniki
+zasilania: pierwszy alert o każdym dronie i możliwym dronie (cały, z pozycją, także gdy limit
+alertów go wstrzymał), notatka o jego zniknięciu oraz to, co było jeszcze słyszane w chwili
+wyłączenia wykrywania. Aktualizacji co minutę dziennik nie zapisuje. Czas to chwila zdarzenia:
+pierwsza ramka drona, a dla notatki o zniknięciu – ostatnia.
+
+```
+> det log
+node: det log: 4 entries, 1 of 512 kB (0%), times UTC
+      12-16 18:05:37 Detector started, det autostart on
+      12-16 18:04:24 DRONE TEST-HELTEC-0001 lost after 13s, closest 21.0 km
+      12-16 18:04:10 DRONE TEST-HELTEC-0001 (RID WiFi) rssi -54
+      drone 52.23105,21.01232 height 60 m, 8.0 m/s
+      21.0 km SE (155°) of you | takeoff 21.2 km SE (155°)
+      +1 older: 'det log <n>' (up to 50) or 'det log <day>'
+```
+
+| Komenda | Skutek |
+|---|---|
+| `det log` | 5 najnowszych wpisów i liczba starszych |
+| `det log <n>`, `det log all` | n najnowszych wpisów, najwyżej 50; `all`: 50 |
+| `det log <dzień>` | wpisy z jednego dnia: `2026-12-16`, `12-16`, `today`, `yesterday` (UTC; trzy ostatnie wymagają ustawionego zegara) |
+| `det log clear` | usuwa cały dziennik |
+
+- `(not followed further: det off)` – dron był jeszcze słyszany, gdy wykrywanie zostało wyłączone
+  (albo praca przeszła na drugą płytkę, albo wyłączono możliwe drony).
+- `POSSIBLE DRONE "…" is a drone with Remote ID` – możliwy dron, który się przedstawił; następny
+  wpis to jego alert jako drona.
+- Dziennik działa jak dziennik strażnika (rozdział 4): własne 512 kB, około 3000 alertów o dronach;
+  alert przy zapełnieniu w 95%; potem, gdy brakuje miejsca, usuwana jest najstarsza ósma część.
+  Czasy są w UTC. Z jednostką detektora dziennik prowadzi Heltec.
 
 ### Sprawdzenie, że działa
 
@@ -592,7 +619,7 @@ Wpisywane na kanale `NodeCmd`.
 | `det autostart on\|off` | start po restarcie |
 | `det list` | drony słyszane teraz |
 | `det list <n>` | wszystko o dronie `n` z listy |
-| `det log`, `det log all`, `det log clear` | 5 ostatnich wykryć; wszystkie 20; wyczyszczenie dziennika |
+| `det log`, `det log <n>`, `det log <dzień>`, `det log clear` | dziennik wykryć: 5 najnowszych; n najnowszych (do 50, `all`: 50); jeden dzień; wyczyszczenie |
 | `det stats`, `det stats reset` | liczniki od ostatniego wyzerowania; wyzerowanie |
 | `det update <sekundy>\|off` | odstęp aktualizacji o dronie (10–3600 s, domyślnie 60) |
 | `det possible on\|off` | alerty o sieciach WiFi wyglądających na drona |

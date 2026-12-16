@@ -12,15 +12,17 @@ cmdch::Module* setupDetectorModule();
 // without a supported radio.
 cmdch::Module* setupGuardModule();
 
-namespace guard {
-class GuardLog;
+namespace evlog {
+class FileLog;
 }
 
-// The log of the WiFi guard and its commands ("guard log"), kept on this board for the guard of
-// either board. Call after setupGuardModule(), add it to the command channel before the link to
-// a detector unit. NULL on platforms without a supported radio, or without memory for it.
-cmdch::Module* setupGuardLogModule();
-guard::GuardLog* guardLog();   // for the link to a detector unit; NULL when there is none
+// The logs of the detector and of the WiFi guard and their commands ("det log", "guard log"),
+// kept on this board for the modules of either board. Call after setupDetectorModule() and
+// setupGuardModule(), add it to the command channel before the link to a detector unit. NULL on
+// platforms without a supported radio, or without memory for it.
+cmdch::Module* setupLogCommands();
+evlog::FileLog* detectorLog();   // for the link to a detector unit; NULL when there is none
+evlog::FileLog* guardLog();
 
 // What the link to a detector unit passes on (unit_link/UnitSetup.cpp): the file system the
 // modules keep their stored data in, where this board is and what time it is. Not available
