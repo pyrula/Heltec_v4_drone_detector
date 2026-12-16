@@ -108,21 +108,35 @@ the distance and the direction.
 | `det on`, `det off` | start and stop listening |
 | `det autostart on` / `off` | start by itself after a restart (default: off) |
 | `det` | the state |
+| `det stats` | the counters, also while detection is off |
+| `det stats reset` | the counters back to zero |
 
 ```
 > det
 node: detect ON, autostart on, running 2h 10m
-      wifi: 51260 frames, 21200 beacons, 9/s
-      ble: 187780 adverts, 18/s
+      counting since 2026-12-14 18:02 UTC, detecting 1d 21h
+      wifi: 1451260 frames, 921200 beacons, 9/s
+      ble: 2187780 adverts, 18/s
       rid: 0 decoded, 0 rejected
       now: 0 drones | alerts: 0
       queue: peak 3 of 256
 ```
 
-- `wifi`, `ble`: how much was received and examined so far, and how much per second now. Numbers
+- `running`: since `det on` or the last start.
+- `counting since … UTC, detecting …`: the counters below go on across restarts, losses of power
+  and the work moving to the detector unit; only `det stats reset` sets them to zero. `detecting`
+  is the time detection was on since then. Times are in UTC, as the board's clock keeps them
+  (Polish winter time is UTC+1). A count begun while the clock was not set shows
+  `counting for … (clock not set)` and gets its date once the clock is set (from the phone or
+  GPS); one from an earlier run without the clock says `counting since before …`.
+- `wifi`, `ble`: how much was received and examined; the number per second is of now. Numbers
   that grow mean the radio hears.
 - `rid`: Remote ID messages read, and messages rejected as damaged.
-- `now`: drones followed at this moment; `alerts`: alerts sent since the start.
+- `now`: drones followed at this moment; `alerts`: alerts sent.
+
+The counters are written to flash every 5 minutes while detection is on and when it stops; with a
+detector unit, the unit hands them to the Heltec every 10 s. A loss of power of the whole device
+can cost the last 5 minutes of counting.
 
 ### A drone with Remote ID
 
@@ -237,20 +251,25 @@ stored and survive a restart. `det on` itself is not stored: that is what autost
 | `guard autostart on` / `off` | start by itself after a restart (default: off) |
 | `guard` | the state |
 | `guard list` | attacks going on now and attack tools nearby |
+| `guard stats`, `guard stats reset` | the counters, also while the guard is off; back to zero |
+| `guard log` | the log of attacks (see below) |
 
 `guard` and `det` are independent: the radio listens while at least one of them is on.
 
 ```
 > guard
 node: guard ON, autostart on, running 2h 10m
-      disconnect frames: 12 (0 to all devices), repeats: 9
+      counting since 2026-12-14 18:02 UTC, watching 1d 21h, attacks 3
+      disconnect frames: 1791 (0 to all devices), repeats: 33
       networks heard: 43, most sharing a clock: 1
-      attacks now: 0 | tools nearby: 0 | alerts: 0
+      attacks now: 0 | tools nearby: 0 | alerts: 9
       watched networks: 2
 ```
 
-A few disconnect frames are normal: routers send them too. `(learning)` after `networks heard`
-means the first 30 s, in which the guard gets to know the surroundings.
+A few disconnect frames are normal: routers send them too. The counting line and the counters
+behave as those of `det` (`guard stats reset` sets them to zero); `networks heard` and `most
+sharing a clock` are of the current run. `(learning)` after `networks heard` means the first 30 s,
+in which the guard gets to know the surroundings.
 
 ### What the alerts mean
 
@@ -281,6 +300,43 @@ Details that can follow in an alert:
 - `open (yours: WPA2)`, `WPA2 like yours`: how the twin is protected compared with your network.
 
 The module cannot tell where the transmitter is; the signal strength is all there is.
+
+### The log of attacks
+
+Everything the guard found is also written to a log in the board's flash memory, which survives
+restarts and losses of power: the beginning and the end of every attack and of every attack tool
+nearby, attacks still going on when the guard stopped following them, restarts of watched networks,
+`guard on` / `guard off`, and every start of the device. The text is that of the alert; the time
+is when it happened (the end of an attack: its last frame, although the summary comes later).
+
+```
+> guard log
+node: guard log: 37 entries, 5 of 512 kB (0%), times UTC
+      12-16 16:18:11 WIFI ATTACK over: deauth flood on 02:47:55:41:52:44 ch 6, lasted 3s, 73 frames, …
+      12-16 16:18:08 WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 6, 40 frames in 1 s, …
+      12-16 15:43:04 Guard ON
+      12-16 15:43:01 Guard OFF
+      12-16 15:37:52 Detector started, guard autostart on
+      +32 older: 'guard log <n>' (up to 50) or 'guard log <day>'
+```
+
+| Command | Effect |
+|---|---|
+| `guard log` | the newest 5 entries and how many older ones there are |
+| `guard log <n>` | the newest n entries, up to 50 |
+| `guard log <day>` | the entries of one day: `2026-12-16`, `12-16`, `today`, `yesterday` (UTC; the last three need the clock set) |
+| `guard log clear` | removes all of it |
+
+- `not followed further (guard off): …` – the attack was still going on when the guard was
+  switched off (or the work moved to the other board): what was known of it at that moment.
+- `[clock not set, up 2h 13m]` instead of a date: the entry comes from a time when the clock was
+  not set, and nothing of that run tells the date; the time since that start is shown instead.
+- The log holds up to 512 kB, about 4000 entries. When it is 95% full an alert says so; after that
+  the oldest eighth of the log is removed whenever room is needed, and the log goes on.
+- With a detector unit the log is still kept by the Heltec: the unit sends its entries over the
+  wires and keeps them until they have arrived.
+- Entries are written 2 s after an event, at most once every 30 s: a loss of power in that moment
+  can cost the latest ones (the alerts themselves have reached you).
 
 ### Watching your own network
 
@@ -388,8 +444,7 @@ an evil twin: send `guard learn <n>` once for each watched network.
 Limits: Remote ID over Bluetooth 5 Long Range is still not received. In the 5 GHz band channel
 149 (where Remote ID is sent) is listened to a third of the time; any other 5 GHz channel only for
 a tenth of a second about every 4 s, so a drone there is reported after several seconds, sometimes
-after half a minute. The counters of `det` and `guard` start from zero whenever the work moves
-between the boards.
+after half a minute.
 
 ## 6. Saving battery
 
@@ -489,8 +544,9 @@ node: LoRa started after reboot
   from before that save is used.
 
 What is kept across a restart and a loss of power: all settings of `det`, `guard` and `lora`,
-the ignore list, the watched networks, the detection log, and the summary of the previous run.
-Counters start from zero.
+the ignore list, the watched networks, the detection log, the guard's log, the counters of `det`
+and `guard` (up to the last 5 minutes), and the summary of the previous run. The counters of
+`status` start from zero.
 
 ## 9. When something is not as expected
 
@@ -533,6 +589,7 @@ Typed on the `NodeCmd` channel.
 | `det list` | drones heard now |
 | `det list <n>` | everything about drone `n` of the list |
 | `det log`, `det log all`, `det log clear` | the latest 5 detections; all 20; empty the log |
+| `det stats`, `det stats reset` | the counters since they were last reset; back to zero |
 | `det update <seconds>\|off` | interval of the updates about a drone (10–3600 s, default 60) |
 | `det possible on\|off` | alerts about WiFi networks that look like a drone |
 | `det ignore <n>`, `det ignore`, `det ignore clear` | do not report possible drone `n` any more; the ignored ones; empty that list |
@@ -544,6 +601,8 @@ Typed on the `NodeCmd` channel.
 | `guard on`, `guard off` | start, stop |
 | `guard autostart on\|off` | start after a restart |
 | `guard list` | attacks going on now, attack tools nearby |
+| `guard stats`, `guard stats reset` | the counters since they were last reset; back to zero |
+| `guard log`, `guard log <n>`, `guard log <day>`, `guard log clear` | the log of attacks: newest 5; newest n (up to 50); one day; empty it |
 | `guard scan` | the WiFi networks heard now (the list comes after 10 s) |
 | `guard watch <n>` | watch network `n` of the last scan |
 | `guard watch` | the watched networks |

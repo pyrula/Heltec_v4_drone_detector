@@ -21,9 +21,11 @@
 #include "detector/Esp32Scanner.h"
 #include "detector/RadioShare.h"
 #include "detector/SealedStore.h"
+#include "detector/StatsStore.h"
 #include "detector/Tracker.h"
 #include "guard/GuardModule.h"
 #include "guard/GuardStore.h"
+#include "unit_link/LinkEvents.h"
 #include "unit_link/LinkModules.h"
 #include "unit_link/LinkNodes.h"
 #include "unit_link/LinkRadio.h"
@@ -182,11 +184,12 @@ bool build(unitlink::UnitReport& report) {
   uint8_t* files_memory = (uint8_t*)allocateForGood(unitlink::MIRRORED_TOTAL);
   uint8_t* detector_work = (uint8_t*)allocateForGood(det::STORE_WORK_SIZE);
   uint8_t* guard_work = (uint8_t*)allocateForGood(guard::GUARD_STORE_WORK_SIZE);
+  uint8_t* stats_work = (uint8_t*)allocateForGood(det::STATS_STORE_WORK_SIZE);
   det::Track* tracks = (det::Track*)allocateForGood(sizeof(det::Track) * det::TRACK_CAPACITY);
   det::LogEntry* log = (det::LogEntry*)allocateForGood(sizeof(det::LogEntry) * det::LOG_CAPACITY);
   det::Frame* remote_frames = (det::Frame*)allocateForGood(sizeof(det::Frame) * REMOTE_FRAME_ROOM);
-  if (queue == NULL || files_memory == NULL || detector_work == NULL || guard_work == NULL || tracks == NULL ||
-      log == NULL || remote_frames == NULL) {
+  if (queue == NULL || files_memory == NULL || detector_work == NULL || guard_work == NULL || stats_work == NULL ||
+      tracks == NULL || log == NULL || remote_frames == NULL) {
     return false;
   }
 
@@ -231,15 +234,23 @@ bool build(unitlink::UnitReport& report) {
   static cmdch::CommandChannel channel(unit_node.sink(), cmdch::MAX_MESSAGE_LEN);
   static det::SealedStore detector_store(mirror, detector_work, det::STORE_WORK_SIZE);
   static guard::SealedGuardStore guard_store(mirror, guard_work, guard::GUARD_STORE_WORK_SIZE);
+  static det::SealedStatsStore stats_store(mirror, stats_work, det::STATS_STORE_WORK_SIZE);
   static det::Tracker tracker(tracks, det::TRACK_CAPACITY, log, det::LOG_CAPACITY);
   det::DetectorModule* detector_module =
       createForGood<det::DetectorModule>(detector_radio, detector_store, tracker, context, context);
   guard::GuardModule* guard_module = createForGood<guard::GuardModule>(guard_radio, guard_store);
-  if (!mirror.usable() || detector_module == NULL || guard_module == NULL) {
+  // the guard's log is kept on the Heltec: its events go there
+  uint32_t run = esp_random();
+  unitlink::EventRelay* events = createForGood<unitlink::EventRelay>(run);
+  if (!mirror.usable() || detector_module == NULL || guard_module == NULL || events == NULL) {
     return false;
   }
   detector_module->shareAlertBudget(alert_budget);
   guard_module->shareAlertBudget(alert_budget);
+  // The counters go to the Heltec every few seconds: lost with this board is little of them.
+  detector_module->attachStats(stats_store, det::STATS_SAVE_MILLIS_ON_UNIT);
+  guard_module->attachStats(stats_store, context, det::STATS_SAVE_MILLIS_ON_UNIT);
+  guard_module->attachEventLog(*events);
 
   channel.addModule(detector_module);
   channel.addModule(guard_module);
@@ -248,6 +259,7 @@ bool build(unitlink::UnitReport& report) {
 
   unit_node.attach(channel);
   unit_node.attachFiles(mirror);
+  unit_node.attachEvents(*events);
   unit_node.attachContext(context);
   unit_node.attachModules(switched, unitlink::SWITCHED_MODULE_COUNT);   // paused until the Heltec says who works
   unit_node.attachRadio(*heltec_radio);

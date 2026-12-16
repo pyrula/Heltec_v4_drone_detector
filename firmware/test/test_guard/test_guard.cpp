@@ -683,7 +683,7 @@ TEST(Guard, IsOffUntilSwitchedOn) {
   EXPECT_EQ(rig.run("guard on"), "Guard is already ON");
 
   rig.advance(65000);
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 1m 05s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 0\nattacks now: 0 | alerts: 0");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 1m 05s\ncounting for 1m 05s (clock not set), watching 1m 05s, attacks 0\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 0\nattacks now: 0 | alerts: 0");
 
   EXPECT_EQ(rig.run("Guard OFF"), "Guard OFF");
   EXPECT_FALSE(rig.radio.wifi_on);
@@ -700,7 +700,7 @@ TEST(Guard, SaysWhyItCannotStart) {
 
 TEST(Guard, UnknownSubcommandShowsUsageAndOtherCommandsAreNotTaken) {
   Rig rig;
-  EXPECT_EQ(rig.run("guard bogus"), "Usage: guard [on|off|list|scan] | guard watch [n] | guard unwatch n | guard learn n | "
+  EXPECT_EQ(rig.run("guard bogus"), "Usage: guard [on|off|list|scan|stats|log] | guard watch [n] | guard unwatch n | guard learn n | "
                                     "guard autostart on|off");
   EXPECT_EQ(rig.run("guardian"), "Unknown command 'guardian'. Send 'help'.");
   EXPECT_NE(rig.run("help").find("guard - WiFi attack watch; guard on|off"), std::string::npos);
@@ -718,7 +718,7 @@ TEST(Guard, AFewDisconnectsAreNormalLife) {
   rig.radio.hear(HOME, 3);   // nine within ten seconds: one short of the limit
   rig.advance(60000);
   EXPECT_TRUE(rig.sink.alerts().empty());
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 1m 08s\ndisconnect frames: 9 (0 to all devices), repeats: 0\nnetworks heard: 0\nattacks now: 0 | alerts: 0");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 1m 08s\ncounting for 1m 08s (clock not set), watching 1m 08s, attacks 0\ndisconnect frames: 9 (0 to all devices), repeats: 0\nnetworks heard: 0\nattacks now: 0 | alerts: 0");
   EXPECT_EQ(rig.run("guard list"), "No attacks now");
 }
 
@@ -733,7 +733,7 @@ TEST(Guard, AFloodOnOneNetworkRaisesAnAlert) {
 
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
   EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: deauth flood on 02:47:55:41:52:44 ch 11, 14 frames in 2 s, from the network, reason 7, rssi -48");
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 2s\ndisconnect frames: 14 (0 to all devices), repeats: 0\nnetworks heard: 0 (learning)\nattacks now: 1 | alerts: 1");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 2s\ncounting for 2s (clock not set), watching 2s, attacks 1\ndisconnect frames: 14 (0 to all devices), repeats: 0\nnetworks heard: 0 (learning)\nattacks now: 1 | alerts: 1");
 }
 
 TEST(Guard, TheChannelReportedIsWhereTheFramesAreLoudest) {
@@ -1978,11 +1978,11 @@ TEST(GuardFlood, TheSurroundingsAtTheStartAreTakenInNotJudged) {
   rig.advance(2000);
   rig.hearNetworks(60, 30);
   rig.advance(2000);
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 4s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 90 (learning)\nattacks now: 0 | alerts: 0");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 4s\ncounting for 4s (clock not set), watching 4s, attacks 0\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 90 (learning)\nattacks now: 0 | alerts: 0");
 
   rig.advanceHearing(120000, 0, 90);
   EXPECT_TRUE(rig.sink.alerts().empty());
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 2m 04s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 90\nattacks now: 0 | alerts: 0");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 2m 04s\ncounting for 2m 04s (clock not set), watching 2m 04s, attacks 0\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 90\nattacks now: 0 | alerts: 0");
 }
 
 TEST(GuardFlood, AFewNewNetworksAreNormalLife) {
@@ -2017,7 +2017,7 @@ TEST(GuardFlood, ManyNewNetworksWithinSecondsRaiseAnAlert) {
 
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
   EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: network flood, 25 new networks in 2 s, mostly ch 11, rssi -48, e.g. \"Net-124\"");
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 33s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 55\nattacks now: 1 | alerts: 1");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 33s\ncounting for 33s (clock not set), watching 33s, attacks 1\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 55\nattacks now: 1 | alerts: 1");
   EXPECT_EQ(rig.run("guard list"), "1. network flood, 2s, 25 networks, mostly ch 11, strongest rssi -48");
 }
 
@@ -2142,7 +2142,7 @@ TEST(GuardFlood, SwitchingOffForgetsTheFloodAndTheNetworks) {
   rig.advance(60000);
   EXPECT_EQ(rig.sink.alerts().size(), 1u);
   // (the counters run on from before: 30 around, 30 of the flood, and the same 30 again)
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 1m 00s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 90\nattacks now: 0 | alerts: 1");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 1m 00s\ncounting for 2m 31s (clock not set), watching 1m 31s, attacks 1\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 90\nattacks now: 0 | alerts: 1");
 }
 
 TEST(GuardFlood, WhatWasHeardWhileTheMainLoopStoodStillAtTheStartIsStillTheStart) {
@@ -2394,7 +2394,7 @@ TEST(GuardOneClock, TenNetworksOfOneTransmitterAreAFloodThoughFewerThanTheLimitF
 
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
   EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: network flood, 12 networks from one transmitter, ch 11, rssi -43, e.g. \"Fake-111\"");
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 31s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 42, most sharing a clock: 12\nattacks now: 1 | alerts: 1");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 31s\ncounting for 31s (clock not set), watching 31s, attacks 1\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 42, most sharing a clock: 12\nattacks now: 1 | alerts: 1");
   EXPECT_EQ(rig.run("guard list"), "1. network flood, 0s, 12 networks from one transmitter, ch 11, strongest rssi -43");
 }
 
@@ -2403,7 +2403,7 @@ TEST(GuardOneClock, NineNetworksWithOneClockCanBeARouterWithManyNames) {
   rig.startAndLearn(30);
   rig.advanceHearingOneTransmitter(120000, 100, 9, 30);
   EXPECT_TRUE(rig.sink.alerts().empty());
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 2m 31s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 39, most sharing a clock: 9\nattacks now: 0 | alerts: 0");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 2m 31s\ncounting for 2m 31s (clock not set), watching 2m 31s, attacks 0\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 39, most sharing a clock: 9\nattacks now: 0 | alerts: 0");
 }
 
 TEST(GuardOneClock, AFloodThatWasThereBeforeTheGuardStartedIsRecognised) {
@@ -2476,7 +2476,7 @@ TEST(GuardOneClock, SwitchingOffForgetsIt) {
   rig.run("guard on");
   rig.advanceHearing(40000, 0, 30);
   EXPECT_EQ(rig.sink.alerts().size(), 1u);
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 40s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 72\nattacks now: 0 | alerts: 1");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 40s\ncounting for 1m 11s (clock not set), watching 1m 11s, attacks 1\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 72\nattacks now: 0 | alerts: 1");
 }
 
 TEST(GuardOneClock, EveryTextFitsOneMessage) {
@@ -2657,7 +2657,7 @@ TEST(GuardNames, FourNamesFromOneAddressRaiseAnAlert) {
 
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
   EXPECT_EQ(rig.sink.alerts()[0], "WIFI ATTACK: karma, 02:99:00:00:03:84 gives 5 network names, ch 6, rssi -48, e.g. \"Name-4\", \"Name-3\"");
-  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 33s\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 31\nattacks now: 1 | alerts: 1");
+  EXPECT_EQ(rig.run("guard"), "guard ON, autostart off, running 33s\ncounting for 33s (clock not set), watching 33s, attacks 1\ndisconnect frames: 0 (0 to all devices), repeats: 0\nnetworks heard: 31\nattacks now: 1 | alerts: 1");
   EXPECT_EQ(rig.run("guard list"), "1. karma, 02:99:00:00:03:84, 0s, 5 network names, ch 6, strongest rssi -48");
 }
 
@@ -5258,4 +5258,350 @@ TEST(GuardTwoRadios, WhenTheSessionEndsTheUnitsRadioIsOnItsOwnAgain) {
   rig.heltec.hear(HOME, 14, false, 12, -48, 11);
   rig.advance(600);
   EXPECT_EQ(rig.guard_module.attacksNow(), 1);
+}
+
+
+/* ------------------------ counters kept across restarts, and the log ------------------------ */
+
+namespace {
+
+// The counters' record, in memory: outlives a rig, so a test can "restart" the module.
+class MemoryStats : public det::StatsStore {
+public:
+  std::map<int, std::vector<uint32_t>> parts;
+  int saves = 0;
+  bool can_save = true;
+
+  bool load(int part, uint32_t* dest, int count) override {
+    memset(dest, 0, sizeof(uint32_t) * (size_t)count);
+    auto found = parts.find(part);
+    if (found == parts.end()) {
+      return false;
+    }
+    for (int i = 0; i < count && i < (int)found->second.size(); i++) {
+      dest[i] = found->second[i];
+    }
+    return true;
+  }
+  bool save(int part, const uint32_t* src, int count) override {
+    if (!can_save) {
+      return false;
+    }
+    parts[part].assign(src, src + count);
+    saves++;
+    return true;
+  }
+};
+
+class StubClock : public det::TimeSource {
+public:
+  uint32_t epoch = 0;
+  uint32_t epochSeconds() override { return epoch; }
+};
+
+struct LoggedEvent {
+  uint8_t kind;
+  std::string text;
+  uint32_t age_millis;
+};
+
+class RecordingLog : public guard::EventLog {
+public:
+  std::vector<LoggedEvent> events;
+  void record(uint8_t kind, const char* text, uint32_t age_millis) override {
+    events.push_back({ kind, text, age_millis });
+  }
+  std::vector<LoggedEvent> ofKind(uint8_t kind) const {
+    std::vector<LoggedEvent> found;
+    for (const LoggedEvent& event : events) {
+      if (event.kind == kind) {
+        found.push_back(event);
+      }
+    }
+    return found;
+  }
+};
+
+const uint32_t DECEMBER_EVENING = 1797454800;   // 2026-12-16 21:00:00 UTC
+const uint32_t STATS_TEST_SAVE_MILLIS = 60000;
+
+// A guard with its counters in 'stats' and its log in 'log', as the firmware wires it.
+struct StatsRig {
+  CaptureSink sink;
+  FakeRadio radio;
+  FakeGuardStore store;
+  MemoryStats& stats;
+  StubClock clock;
+  RecordingLog log;
+  guard::GuardModule guard_module;
+  cmdch::CommandChannel channel;
+  uint32_t now;
+
+  explicit StatsRig(MemoryStats& shared_stats, uint32_t epoch = 0, uint32_t boot_time = 1000)
+      : stats(shared_stats), guard_module(radio, store), channel(sink, 154), now(boot_time) {
+    clock.epoch = epoch;
+    guard_module.attachStats(stats, clock, STATS_TEST_SAVE_MILLIS);
+    guard_module.attachEventLog(log);
+    guard_module.begin();
+    channel.addModule(&guard_module);
+    channel.loop(now);
+  }
+
+  std::string run(const std::string& command) {
+    size_t before = sink.messages.size();
+    channel.submit(command.c_str(), command.size());
+    channel.loop(now);
+    std::string answer;
+    for (size_t i = before; i < sink.messages.size(); i++) {
+      if (!sink.messages[i].is_alert) {
+        answer += (answer.empty() ? "" : "\n") + sink.messages[i].text;
+      }
+    }
+    return answer;
+  }
+
+  void advance(uint32_t millis) {
+    while (millis > 0) {
+      uint32_t step = millis < 100 ? millis : 100;
+      now += step;
+      millis -= step;
+      if (clock.epoch != 0 && now % 1000 < step) {
+        clock.epoch++;
+      }
+      channel.loop(now);
+    }
+  }
+};
+
+}  // namespace
+
+TEST(GuardStats, CountersSurviveARestartAndGoBackToZeroOnlyWhenReset) {
+  MemoryStats stats;
+  {
+    StatsRig rig(stats);
+    rig.run("guard on");
+    rig.advance(1000);
+    rig.radio.hear(HOME, 14);
+    rig.advance(1000);
+    ASSERT_EQ(rig.guard_module.attacksNow(), 1);
+    rig.advance(5000);
+    rig.run("guard off");   // written when watching stops
+  }
+  StatsRig after_restart(stats);
+  std::string totals = after_restart.run("guard stats");
+  EXPECT_NE(totals.find("watching 7s, attacks 1"), std::string::npos) << totals;
+  EXPECT_NE(totals.find("totals: disconnect frames 14 (0 to all devices), repeats 0, alerts 1"), std::string::npos)
+      << totals;
+  // switching on and off again does not reset them
+  after_restart.run("guard on");
+  after_restart.advance(2000);
+  after_restart.run("guard off");
+  EXPECT_NE(after_restart.run("guard stats").find("disconnect frames 14"), std::string::npos);
+
+  EXPECT_EQ(after_restart.run("guard stats reset"), "Guard counters reset");
+  StatsRig after_reset(stats);
+  totals = after_reset.run("guard stats");
+  EXPECT_NE(totals.find("watching 0s, attacks 0"), std::string::npos) << totals;
+  EXPECT_NE(totals.find("disconnect frames 0 (0 to all devices), repeats 0, alerts 0"), std::string::npos);
+  EXPECT_EQ(after_reset.run("guard stats bogus"), "Usage: guard stats [reset]");
+}
+
+TEST(GuardStats, TheStatusShowsSinceWhenItCountsAndTheTotals) {
+  MemoryStats stats;
+  StatsRig rig(stats, DECEMBER_EVENING);
+  rig.run("guard on");
+  rig.advance(2000);
+  rig.radio.hear(HOME, 3);
+  rig.advance(1000);
+  std::string status = rig.run("guard");
+  EXPECT_NE(status.find("\ncounting since 2026-12-16 21:00 UTC, watching 3s, attacks 0\n"), std::string::npos)
+      << status;
+  EXPECT_NE(status.find("disconnect frames: 3 (0 to all devices), repeats: 0"), std::string::npos) << status;
+}
+
+TEST(GuardStats, ACountBegunWithoutTheClockGetsItsStartOnceTheClockIsSet) {
+  MemoryStats stats;
+  StatsRig rig(stats);   // the clock is not set
+  rig.run("guard on");
+  rig.advance(60000);
+  EXPECT_NE(rig.run("guard").find("counting for 1m 00s (clock not set)"), std::string::npos) << rig.run("guard");
+  rig.clock.epoch = DECEMBER_EVENING + 3600 + 30;   // the app sets it
+  rig.advance(500);
+  EXPECT_NE(rig.run("guard").find("counting since 2026-12-16 21:59 UTC"), std::string::npos) << rig.run("guard");
+}
+
+TEST(GuardStats, ACountFromAnEarlierRunWithoutTheClockIsDatedByTheTimeWatched) {
+  MemoryStats stats;
+  {
+    StatsRig rig(stats);
+    rig.run("guard on");
+    rig.advance(120000);
+    rig.run("guard off");
+  }
+  StatsRig after_restart(stats);
+  EXPECT_NE(after_restart.run("guard stats").find("counting since: not known (clock not set), watching 2m 00s"),
+            std::string::npos);
+  after_restart.clock.epoch = DECEMBER_EVENING;
+  after_restart.advance(500);
+  // at least as long ago as it has watched
+  EXPECT_NE(after_restart.run("guard stats").find("counting since before 2026-12-16 20:58 UTC"), std::string::npos)
+      << after_restart.run("guard stats");
+}
+
+TEST(GuardStats, WrittenWhileWatchingAtTheIntervalNotOnEveryChange) {
+  MemoryStats stats;
+  StatsRig rig(stats);
+  rig.run("guard on");
+  int at_start = stats.saves;
+  for (int i = 0; i < 50; i++) {   // something counted every second
+    rig.radio.hear(HOME, 1);
+    rig.advance(1000);
+  }
+  EXPECT_LE(stats.saves - at_start, 1);
+  rig.advance(STATS_TEST_SAVE_MILLIS);
+  EXPECT_GE(stats.saves - at_start, 1);
+  EXPECT_EQ(stats.parts[det::STATS_PART_GUARD][guard::GUARD_TOTAL_FRAMES], 50u);
+}
+
+TEST(GuardStats, AStorageErrorIsShown) {
+  MemoryStats stats;
+  stats.can_save = false;
+  StatsRig rig(stats);
+  rig.run("guard on");
+  rig.radio.hear(HOME, 2);
+  rig.advance(STATS_TEST_SAVE_MILLIS + 1000);
+  EXPECT_NE(rig.run("guard").find("counters NOT saved: storage error"), std::string::npos);
+  EXPECT_EQ(rig.run("guard stats reset"), "Guard counters reset (NOT saved: storage error)");
+}
+
+TEST(GuardStats, TheCountersMoveWithTheWorkToTheOtherBoard) {
+  MemoryStats stats;   // the record both boards work on (on the unit: its copy of the Heltec's)
+  StatsRig heltec(stats);
+  heltec.run("guard on");
+  heltec.radio.hear(HOME, 5);
+  heltec.advance(3000);
+  heltec.guard_module.pause();   // a unit takes over: what was counted is written
+
+  StatsRig unit(stats);
+  unit.guard_module.resume(true);
+  unit.advance(guard::GUARD_RESUME_DELAY_MILLIS + 500);
+  unit.radio.hear(HOME, 4);
+  unit.advance(1000);
+  EXPECT_NE(unit.run("guard").find("disconnect frames: 9 (0 to all devices)"), std::string::npos) << unit.run("guard");
+}
+
+TEST(GuardLogEvents, TheBeginningAndTheEndOfAnAttackAreLogged) {
+  MemoryStats stats;
+  StatsRig rig(stats);
+  rig.run("guard on");
+  rig.advance(1000);
+  rig.radio.hear(HOME, 14);
+  rig.advance(1000);
+  std::vector<LoggedEvent> begins = rig.log.ofKind(guard::EVENT_BEGINS);
+  ASSERT_EQ(begins.size(), 1u);
+  EXPECT_EQ(begins[0].text, rig.sink.alerts()[0]);   // what the user was told
+  EXPECT_LT(begins[0].age_millis, 1000u);
+  EXPECT_TRUE(rig.log.ofKind(guard::EVENT_OVER).empty());
+
+  rig.advance(guard::ATTACK_MERGE_MILLIS + 1000);   // quiet: over, and no further burst came
+  std::vector<LoggedEvent> overs = rig.log.ofKind(guard::EVENT_OVER);
+  ASSERT_EQ(overs.size(), 1u);
+  EXPECT_EQ(overs[0].text.find("WIFI ATTACK over: deauth flood on 02:47:55:41:52:44"), 0u) << overs[0].text;
+  // dated to its last frame, not to the summary
+  EXPECT_GE(overs[0].age_millis, guard::ATTACK_MERGE_MILLIS);
+  EXPECT_EQ(rig.guard_module.total(guard::GUARD_TOTAL_ATTACKS), 1u);
+}
+
+TEST(GuardLogEvents, AnAttackGoingOnWhenTheGuardIsSwitchedOffIsLoggedAsNotFollowedFurther) {
+  MemoryStats stats;
+  StatsRig rig(stats);
+  rig.run("guard on");
+  rig.advance(1000);
+  rig.radio.hear(HOME, 14);
+  rig.advance(1000);
+  rig.run("guard off");
+  ASSERT_EQ(rig.log.events.size(), 4u);
+  EXPECT_EQ(rig.log.events[0].kind, guard::EVENT_NOTE);
+  EXPECT_EQ(rig.log.events[0].text, "Guard ON");
+  EXPECT_EQ(rig.log.events[1].kind, guard::EVENT_BEGINS);
+  EXPECT_EQ(rig.log.events[2].kind, guard::EVENT_INTERRUPTED);
+  EXPECT_EQ(rig.log.events[2].text.find("WIFI ATTACK not followed further (guard off): deauth flood on 02:47:55:41:52:44"),
+            0u)
+      << rig.log.events[2].text;
+  EXPECT_EQ(rig.log.events[3].text, "Guard OFF");
+}
+
+TEST(GuardLogEvents, AnAttackOverButNotSummedUpYetIsLoggedAsOverWhenTheWorkMoves) {
+  MemoryStats stats;
+  StatsRig rig(stats);
+  rig.run("guard on");
+  rig.advance(1000);
+  rig.radio.hear(HOME, 14);
+  rig.advance(guard::ATTACK_OVER_MILLIS + 5000);   // over; the summary waits for further bursts
+  ASSERT_TRUE(rig.log.ofKind(guard::EVENT_OVER).empty());
+  rig.guard_module.pause();
+  std::vector<LoggedEvent> overs = rig.log.ofKind(guard::EVENT_OVER);
+  ASSERT_EQ(overs.size(), 1u);
+  EXPECT_EQ(overs[0].text.find("WIFI ATTACK over: deauth flood"), 0u);
+  EXPECT_TRUE(rig.log.ofKind(guard::EVENT_INTERRUPTED).empty());
+}
+
+TEST(GuardLogEvents, AnAttackHeldBackByTheAlertLimitIsLoggedFromItsFirstFrame) {
+  MemoryStats stats;
+  StatsRig rig(stats);
+  cmdch::AlertBudget spent;
+  for (int i = 0; i < cmdch::ALERTS_PER_MINUTE; i++) {
+    spent.allow(rig.now);
+  }
+  rig.guard_module.shareAlertBudget(spent);
+  rig.run("guard on");
+  rig.advance(1000);
+  rig.radio.hear(HOME, 14);
+  rig.advance(guard::ATTACK_OVER_MILLIS + 1000);   // over before an alert could go out
+  std::vector<LoggedEvent> begins = rig.log.ofKind(guard::EVENT_BEGINS);
+  ASSERT_EQ(begins.size(), 1u);
+  EXPECT_GE(begins[0].age_millis, guard::ATTACK_OVER_MILLIS);
+}
+
+TEST(GuardLogEvents, AToolNearbyIsLoggedButNotCountedAsAnAttack) {
+  MemoryStats stats;
+  StatsRig rig(stats);
+  rig.run("guard on");
+  rig.advance(1000);
+  rig.radio.hearPwnagotchi(rig.now, numbered(3), "pwny");
+  rig.advance(1000);
+  std::vector<LoggedEvent> begins = rig.log.ofKind(guard::EVENT_BEGINS);
+  ASSERT_EQ(begins.size(), 1u);
+  EXPECT_EQ(begins[0].text.find("WIFI TOOL: "), 0u) << begins[0].text;
+  EXPECT_EQ(rig.guard_module.total(guard::GUARD_TOTAL_ATTACKS), 0u);
+  rig.run("guard off");
+  std::vector<LoggedEvent> stopped = rig.log.ofKind(guard::EVENT_INTERRUPTED);
+  ASSERT_EQ(stopped.size(), 1u);
+  EXPECT_EQ(stopped[0].text.find("WIFI TOOL not followed further (guard off): "), 0u) << stopped[0].text;
+}
+
+TEST(GuardLogEvents, ARestartOfAWatchedNetworkIsLogged) {
+  WatchRig rig;
+  RecordingLog log;
+  rig.guard_module.attachEventLog(log);
+  rig.watchHome();
+  rig.advanceWithHome(20000);
+  for (int i = 0; i < 240; i++) {   // the router came back with its clock at zero
+    rig.radio.hearSighting(rig.now, HOME, "Home", guard::SECURITY_WPA2, 5000000, 6, -48);
+    rig.radio.hearSighting(rig.now, REPEATER, "Home", guard::SECURITY_WPA2, REPEATER_CLOCK, 11, -70);
+    rig.advance(500);
+  }
+  std::vector<LoggedEvent> restarts = log.ofKind(guard::EVENT_RESTART);
+  ASSERT_EQ(restarts.size(), 1u);
+  EXPECT_EQ(restarts[0].text, "WIFI: watched network \"Home\" restarted (its transmitter 02:47:55:41:52:44 ch 6 started anew)");
+  EXPECT_GE(restarts[0].age_millis, guard::RESTART_GATHER_MILLIS);
+}
+
+TEST(GuardLogEvents, TheAutostartIsNotedButTakingTheWorkOverIsNot) {
+  MemoryStats stats;
+  StatsRig rig(stats);
+  rig.guard_module.resume(true);   // the work came from the other board
+  rig.advance(guard::GUARD_RESUME_DELAY_MILLIS + 500);
+  EXPECT_TRUE(rig.guard_module.isRunning());
+  EXPECT_TRUE(rig.log.events.empty());
 }

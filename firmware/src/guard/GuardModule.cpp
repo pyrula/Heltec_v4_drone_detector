@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../detector/TimeText.h"
 #include "../detector/Tracker.h"   // formatDuration(), appendText()
 
 namespace guard {
@@ -691,9 +692,12 @@ GuardModule::GuardModule(det::ScanBackend& backend, GuardStore& store)
     : _backend(backend), _store(store), _running(false), _first_loop_done(false), _autostart_pending(false),
       _autostart_at(0), _now(0), _started_at(0), _taken_at(0), _learning(false), _learning_since(0),
       _scan_valid(false), _scanning(false),
-      _scan_started(0), _learn_index(-1), _networks_total(0), _one_clock_now(0), _frames_total(0),
-      _to_everyone_total(0), _repeats_total(0), _alerts_sent(0), _budget(&_own_budget), _wanted(false),
-      _paused(false), _resumed(false), _start_delay(GUARD_AUTOSTART_DELAY_MILLIS) {
+      _scan_started(0), _learn_index(-1), _networks_total(0), _one_clock_now(0), _alerts_sent(0), _stats(NULL),
+      _clock(NULL), _stats_save_millis(det::STATS_SAVE_MILLIS), _totals_changed(false), _totals_saved_at(0),
+      _totals_save_failed(false), _counted_at(0), _counted_millis(0), _events(NULL), _budget(&_own_budget),
+      _wanted(false), _paused(false), _resumed(false), _start_delay(GUARD_AUTOSTART_DELAY_MILLIS) {
+  memset(_totals, 0, sizeof(_totals));
+  _since.begin(0, 0);
   memset(&_watched, 0, sizeof(_watched));
   memset(_twins, 0, sizeof(_twins));
   memset(_restarts, 0, sizeof(_restarts));
@@ -711,6 +715,7 @@ void GuardModule::begin() {
   _store.loadWatchList(_watched);   // empty when nothing valid is stored
   _autostart_pending = _settings.autostart;
   _wanted = _settings.autostart;
+  loadTotals();
 }
 
 void GuardModule::pause() {
@@ -719,19 +724,25 @@ void GuardModule::pause() {
   }
   _autostart_pending = false;
   if (_running) {
-    stop();
+    stop("the work moved to the other board");
+  }
+  if (_totals_changed) {
+    saveTotals();   // (stop() has written them when it ran: this is for a reset while off)
   }
   _paused = true;
 }
 
 void GuardModule::resume(bool work) {
   if (_running) {
-    stop();   // (not paused before: start afresh all the same)
+    stop("guard restarted");   // (not paused before: start afresh all the same)
   }
   _paused = false;
 
   // Everything that came from the files is read again: the other board may have changed it.
   _store.reopen();
+  if (_stats != NULL) {
+    _stats->reopen();
+  }
   _settings = GuardSettings();
   begin();
 
@@ -753,7 +764,8 @@ bool GuardModule::describeState(char* text, size_t size) const {
 void GuardModule::help(cmdch::Reply& reply) {
   reply.line("guard - WiFi attack watch; guard on|off");
   reply.line("guard list - attacks going on now, attack tools nearby");
-  reply.line("guard autostart on|off");
+  reply.line("guard autostart on|off; guard stats [reset] - counters since the last reset");
+  reply.line("guard log [n|day|clear] - log of attacks, kept in flash");
   reply.line("guard scan - networks on the air; guard watch [n] | unwatch n | learn n - watched networks");
 }
 
@@ -827,10 +839,37 @@ bool GuardModule::start() {
   _running = true;
   _started_at = _now;
   _taken_at = _now;
+  _counted_at = _now;
+  _counted_millis = 0;
   return true;
 }
 
-void GuardModule::stop() {
+void GuardModule::stop(const char* reason) {
+  if (_running) {
+    // What is going on is not followed further: the log gets what is known of it.
+    for (int i = 0; i < INCIDENT_CAPACITY; i++) {
+      logStopped(_incidents[i], ATTACK_ON_NETWORK, reason);
+    }
+    logStopped(_many, ATTACK_ON_MANY_NETWORKS, reason);
+    logStopped(_flood, ATTACK_NETWORK_FLOOD, reason);
+    logStopped(_names, ATTACK_MANY_NAMES, reason);
+    logStopped(_fakes, ATTACK_FAKE_NETWORKS, reason);
+    for (int i = 0; i < WATCH_CAPACITY * TWIN_SIGN_COUNT; i++) {
+      logStopped(_twins[i], ATTACK_EVIL_TWIN, reason);
+    }
+    for (int i = 0; i < TOOL_CAPACITY; i++) {
+      logStopped(_tools[i], TOOL_NEARBY, reason);
+    }
+    for (uint8_t i = 0; i < _watched.count && i < WATCH_CAPACITY; i++) {
+      if (_restarts[i].pending) {
+        char text[cmdch::MAX_MESSAGE_LEN];
+        restartText(i, text, sizeof(text));
+        logEvent(EVENT_RESTART, text, _now - _restarts[i].first_at);
+      }
+    }
+    addWatchingTime();
+    saveTotals();   // the other board, or the next start, goes on from here
+  }
   _backend.setGuardListening(false);
   _backend.stopWifi();
   _running = false;
@@ -897,8 +936,13 @@ void GuardModule::showStatus(cmdch::Reply& reply) {
   char running_for[16];
   det::formatDuration((_now - _started_at) / 1000, running_for, sizeof(running_for));
   reply.printf("guard ON, autostart %s, running %s", autostart, running_for);
-  reply.printf("disconnect frames: %u (%u to all devices), repeats: %u", (unsigned)_frames_total,
-               (unsigned)_to_everyone_total, (unsigned)_repeats_total);
+  // The counts are those since the last 'guard stats reset', over restarts and both boards.
+  addWatchingTime();
+  char counting[96];
+  describeCounting(counting, sizeof(counting));
+  reply.line(counting);
+  reply.printf("disconnect frames: %u (%u to all devices), repeats: %u", (unsigned)_totals[GUARD_TOTAL_FRAMES],
+               (unsigned)_totals[GUARD_TOTAL_TO_EVERYONE], (unsigned)_totals[GUARD_TOTAL_REPEATS]);
   if (_one_clock_now >= 2) {   // normal up to a handful: a router that announces several names
     reply.printf("networks heard: %u%s, most sharing a clock: %u", (unsigned)_networks_total,
                  _learning ? " (learning)" : "", (unsigned)_one_clock_now);
@@ -907,16 +951,181 @@ void GuardModule::showStatus(cmdch::Reply& reply) {
   }
   if (toolsNearby() > 0) {
     reply.printf("attacks now: %d | tools nearby: %d | alerts: %u", attacksNow(), toolsNearby(),
-                 (unsigned)_alerts_sent);
+                 (unsigned)_totals[GUARD_TOTAL_ALERTS]);
   } else {
-    reply.printf("attacks now: %d | alerts: %u", attacksNow(), (unsigned)_alerts_sent);
+    reply.printf("attacks now: %d | alerts: %u", attacksNow(), (unsigned)_totals[GUARD_TOTAL_ALERTS]);
   }
   if (_watched.count > 0) {
     reply.printf("watched networks: %u", (unsigned)_watched.count);
   }
+  if (_totals_save_failed) {
+    reply.line("counters NOT saved: storage error");
+  }
   if (_store.damagedDataFound()) {
     reply.line(STORAGE_DAMAGED_NOTE);
   }
+}
+
+/* ------------------------------ counters kept in flash ------------------------------ */
+
+void GuardModule::loadTotals() {
+  uint32_t now_epoch = _clock != NULL ? _clock->epochSeconds() : 0;
+  bool stored = _stats != NULL && _stats->load(det::STATS_PART_GUARD, _totals, GUARD_TOTAL_COUNT);
+  if (stored) {
+    _since.epoch = _totals[GUARD_TOTAL_SINCE];   // 0: began while the clock was not set; estimated once it is
+    _since.pending = false;
+    _totals_changed = false;
+  } else {
+    memset(_totals, 0, sizeof(_totals));
+    _since.begin(_now, now_epoch);
+    _totals[GUARD_TOTAL_SINCE] = _since.epoch;
+    _totals_changed = _stats != NULL;
+  }
+  _totals_saved_at = _now;
+  _totals_save_failed = false;
+}
+
+void GuardModule::addWatchingTime() {
+  if (!_running) {
+    return;
+  }
+  uint32_t elapsed = _now - _counted_at + _counted_millis;
+  if (elapsed >= 1000) {
+    _totals[GUARD_TOTAL_SECONDS] += elapsed / 1000;
+    _totals_changed = true;
+  }
+  _counted_millis = elapsed % 1000;
+  _counted_at = _now;
+}
+
+bool GuardModule::saveTotals() {
+  _totals_changed = false;
+  _totals_saved_at = _now;
+  if (_stats == NULL) {
+    return true;
+  }
+  _totals[GUARD_TOTAL_SINCE] = _since.epoch;
+  _totals_save_failed = !_stats->save(det::STATS_PART_GUARD, _totals, GUARD_TOTAL_COUNT);
+  return !_totals_save_failed;
+}
+
+void GuardModule::saveTotalsWhenDue() {
+  if (_stats != NULL && _totals_changed && _now - _totals_saved_at >= _stats_save_millis) {
+    addWatchingTime();
+    saveTotals();
+  }
+}
+
+// A count that began while the clock was not set gets its start once the clock is set.
+void GuardModule::settleSince() {
+  if (_since.epoch != 0 || _clock == NULL) {
+    return;
+  }
+  uint32_t epoch_now = _clock->epochSeconds();
+  if (_since.settle(_now, epoch_now)) {
+    _totals_changed = true;
+  } else if (epoch_now != 0 && !_since.pending) {
+    // begun in an earlier run: it is at least as old as the time spent watching since
+    addWatchingTime();
+    uint32_t watched_for = _totals[GUARD_TOTAL_SECONDS];
+    _since.epoch = epoch_now > watched_for ? epoch_now - watched_for : 1;
+    _totals[GUARD_TOTAL_SINCE_ESTIMATED] = 1;
+    _totals_changed = true;
+  }
+}
+
+// "counting since 2026-12-16 21:04 UTC, watching 3d 04h"
+void GuardModule::describeCounting(char* dest, size_t dest_size) {
+  char watching[16];
+  det::formatDuration(_totals[GUARD_TOTAL_SECONDS], watching, sizeof(watching));
+  if (_since.epoch != 0) {
+    char when[24];
+    det::formatDateTime(_since.epoch, true, when, sizeof(when));
+    snprintf(dest, dest_size, "counting since %s%s UTC, watching %s, attacks %u",
+             _totals[GUARD_TOTAL_SINCE_ESTIMATED] != 0 ? "before " : "", when, watching,
+             (unsigned)_totals[GUARD_TOTAL_ATTACKS]);
+  } else if (_since.pending) {
+    char counting_for[16];
+    det::formatDuration((_now - _since.began_millis) / 1000, counting_for, sizeof(counting_for));
+    snprintf(dest, dest_size, "counting for %s (clock not set), watching %s, attacks %u", counting_for, watching,
+             (unsigned)_totals[GUARD_TOTAL_ATTACKS]);
+  } else {
+    snprintf(dest, dest_size, "counting since: not known (clock not set), watching %s, attacks %u", watching,
+             (unsigned)_totals[GUARD_TOTAL_ATTACKS]);
+  }
+}
+
+void GuardModule::showTotals(cmdch::Reply& reply) {
+  char counting[96];
+  describeCounting(counting, sizeof(counting));
+  reply.line(counting);
+  reply.printf("totals: disconnect frames %u (%u to all devices), repeats %u, alerts %u",
+               (unsigned)_totals[GUARD_TOTAL_FRAMES], (unsigned)_totals[GUARD_TOTAL_TO_EVERYONE],
+               (unsigned)_totals[GUARD_TOTAL_REPEATS], (unsigned)_totals[GUARD_TOTAL_ALERTS]);
+}
+
+void GuardModule::statsCommand(const char* value, cmdch::Reply& reply) {
+  if (value[0] == 0) {
+    addWatchingTime();
+    showTotals(reply);
+    return;
+  }
+  if (strcmp(value, "reset") != 0) {
+    reply.line("Usage: guard stats [reset]");
+    return;
+  }
+  memset(_totals, 0, sizeof(_totals));
+  _since.begin(_now, _clock != NULL ? _clock->epochSeconds() : 0);
+  _counted_at = _now;
+  _counted_millis = 0;
+  _totals_changed = true;
+  reply.printf("Guard counters reset%s", saveTotals() ? "" : " (NOT saved: storage error)");
+}
+
+/* ---------------------------------------- the log ---------------------------------------- */
+
+void GuardModule::logEvent(uint8_t kind, const char* text, uint32_t age_millis) {
+  if (_events != NULL) {
+    _events->record(kind, text, age_millis);
+  }
+}
+
+// The beginning of an attack, once: when its alert goes out, or when it is over before that
+// could happen (the limit on alerts held it back). Dated to its first frame.
+void GuardModule::logBegin(AttackLife& attack, AttackKind kind) {
+  if (attack.logged) {
+    return;
+  }
+  attack.logged = true;
+  if (kind != TOOL_NEARBY) {
+    _totals[GUARD_TOTAL_ATTACKS]++;
+    _totals_changed = true;
+  }
+  char text[cmdch::MAX_MESSAGE_LEN];
+  describe(attack, kind, TEXT_BEGINS, _now, text, sizeof(text));
+  logEvent(EVENT_BEGINS, text, _now - attack.first_frame_at);
+}
+
+// An attack the guard stops following: one that was over has its summary logged, one that
+// went on is logged as not followed further, with what was known of it.
+void GuardModule::logStopped(AttackLife& attack, AttackKind kind, const char* reason) {
+  if (attack.state != INCIDENT_ATTACK_NEW && attack.state != INCIDENT_ATTACK && attack.state != INCIDENT_OVER) {
+    return;
+  }
+  logBegin(attack, kind);
+  char text[cmdch::MAX_MESSAGE_LEN];
+  if (attack.state == INCIDENT_OVER) {
+    describe(attack, kind, TEXT_OVER, _now, text, sizeof(text));
+    appendBursts(attack, text, sizeof(text));
+    logEvent(EVENT_OVER, text, _now - attack.last_frame_at);
+    return;
+  }
+  char going_on[cmdch::MAX_MESSAGE_LEN];
+  describe(attack, kind, TEXT_GOES_ON, _now, going_on, sizeof(going_on));
+  const char* body = strstr(going_on, ": ");
+  snprintf(text, sizeof(text), "%s not followed further (%s): %s", kind == TOOL_NEARBY ? "WIFI TOOL" : "WIFI ATTACK",
+           reason, body != NULL ? body + 2 : going_on);
+  logEvent(EVENT_INTERRUPTED, text, 0);
 }
 
 void GuardModule::showList(cmdch::Reply& reply) {
@@ -1000,6 +1209,7 @@ bool GuardModule::handleCommand(const char* command, const char* args, cmdch::Re
       reply.line("Guard is already ON");
     } else if (start()) {
       reply.line("Guard ON: watching WiFi for attacks");
+      logEvent(EVENT_NOTE, "Guard ON", 0);
     } else {
       reply.printf("Guard NOT started: wifi unavailable (%s)", _backend.wifiError());
     }
@@ -1007,13 +1217,16 @@ bool GuardModule::handleCommand(const char* command, const char* args, cmdch::Re
     _wanted = false;
     _autostart_pending = false;
     if (_running) {
-      stop();
+      stop("guard off");
+      logEvent(EVENT_NOTE, "Guard OFF", 0);
       reply.line("Guard OFF");
     } else {
       reply.line("Guard is already OFF");
     }
   } else if (strcmp(sub, "list") == 0) {
     showList(reply);
+  } else if (strcmp(sub, "stats") == 0) {
+    statsCommand(value, reply);
   } else if (strcmp(sub, "scan") == 0) {
     startScan(reply, -1);
   } else if (strcmp(sub, "watch") == 0) {
@@ -1041,7 +1254,7 @@ bool GuardModule::handleCommand(const char* command, const char* args, cmdch::Re
                    _store.save(_settings) ? "" : " (NOT saved: storage error)");
     }
   } else {
-    reply.line("Usage: guard [on|off|list|scan] | guard watch [n] | guard unwatch n | guard learn n | "
+    reply.line("Usage: guard [on|off|list|scan|stats|log] | guard watch [n] | guard unwatch n | guard learn n | "
                "guard autostart on|off");
   }
   return true;
@@ -1052,6 +1265,8 @@ bool GuardModule::allowAlert() {
     return false;
   }
   _alerts_sent++;
+  _totals[GUARD_TOTAL_ALERTS]++;
+  _totals_changed = true;
   return true;
 }
 
@@ -1163,9 +1378,10 @@ void GuardModule::count(Incident& incident, const DisconnectBucket& heard) {
 void GuardModule::absorb(const DisconnectReport& report) {
   for (int i = 0; i < report.count; i++) {
     const DisconnectBucket& bucket = report.buckets[i];
-    _frames_total += bucket.frames;
-    _to_everyone_total += bucket.to_everyone;
-    _repeats_total += bucket.repeats;
+    _totals[GUARD_TOTAL_FRAMES] += bucket.frames;
+    _totals[GUARD_TOTAL_TO_EVERYONE] += bucket.to_everyone;
+    _totals[GUARD_TOTAL_REPEATS] += bucket.repeats;
+    _totals_changed = true;
 
     if (bucket.frames == 0) {
       // nothing but repetitions of frames counted before: they belong to an entry that
@@ -1198,7 +1414,8 @@ void GuardModule::absorb(const DisconnectReport& report) {
     }
   }
   if (report.other_frames > 0) {
-    _frames_total += report.other_frames;
+    _totals[GUARD_TOTAL_FRAMES] += report.other_frames;
+    _totals_changed = true;
     DisconnectBucket others;   // the frames about networks beyond the table, as one lot
     memset(&others, 0, sizeof(others));
     others.frames = report.other_frames > 0xFFFF ? 0xFFFF : (uint16_t)report.other_frames;
@@ -1602,26 +1819,34 @@ void GuardModule::absorbWatch(const WatchReport& report) {
 }
 
 // 'WIFI: watched network "Home" restarted (its transmitter AA:BB:CC:DD:EE:FF ch 6 started anew)'
+void GuardModule::restartText(int index, char* dest, size_t dest_size) const {
+  const RestartNote& note = _restarts[index];
+  char address[18];
+  char where[12] = "";
+  formatAddress(note.address, address, sizeof(address));
+  if (channelKnown(note.channel)) {
+    snprintf(where, sizeof(where), " ch %u", (unsigned)note.channel);
+  }
+  if (note.transmitters <= 1) {
+    snprintf(dest, dest_size, "WIFI: watched network \"%s\" restarted (its transmitter %s%s started anew)",
+             _watched.networks[index].name, address, where);
+  } else {
+    snprintf(dest, dest_size, "WIFI: watched network \"%s\" restarted (%u transmitters started anew, %s%s among them)",
+             _watched.networks[index].name, (unsigned)note.transmitters, address, where);
+  }
+}
+
 void GuardModule::tellRestarts(cmdch::CommandChannel& channel) {
   for (uint8_t i = 0; i < _watched.count && i < WATCH_CAPACITY; i++) {
     RestartNote& note = _restarts[i];
     if (!note.pending || _now - note.first_at < RESTART_GATHER_MILLIS) {
       continue;
     }
-    char address[18];
-    char where[12] = "";
-    formatAddress(note.address, address, sizeof(address));
-    if (channelKnown(note.channel)) {
-      snprintf(where, sizeof(where), " ch %u", (unsigned)note.channel);
-    }
+    char text[cmdch::MAX_MESSAGE_LEN];
+    restartText(i, text, sizeof(text));
     cmdch::Reply message(channel.sink(), channel.maxMessageLen(), false);   // news, not an attack
-    if (note.transmitters <= 1) {
-      message.printf("WIFI: watched network \"%s\" restarted (its transmitter %s%s started anew)",
-                     _watched.networks[i].name, address, where);
-    } else {
-      message.printf("WIFI: watched network \"%s\" restarted (%u transmitters started anew, %s%s among them)",
-                     _watched.networks[i].name, (unsigned)note.transmitters, address, where);
-    }
+    message.line(text);
+    logEvent(EVENT_RESTART, text, _now - note.first_at);
     note.pending = false;
     note.told = true;
     note.told_at = _now;
@@ -1702,6 +1927,12 @@ void GuardModule::absorbTools(const ToolReport& report) {
   if (isAttack(_flood) || _flood.state == INCIDENT_OVER) {
     // The flood rules tell about these networks, with more to say (how many, one
     // transmitter): what was found here is their hint, not a second attack.
+    if (_fakes.logged && _fakes.state != INCIDENT_FREE) {
+      char text[cmdch::MAX_MESSAGE_LEN];
+      describe(_fakes, ATTACK_FAKE_NETWORKS, TEXT_OVER, _now, text, sizeof(text));
+      det::appendText(text, sizeof(text), strlen(text), " (followed further as a network flood)");
+      logEvent(EVENT_OVER, text, 0);
+    }
     memset(&_fakes, 0, sizeof(_fakes));
     return;
   }
@@ -1778,12 +2009,14 @@ void GuardModule::drive(AttackLife& attack, AttackKind kind, cmdch::CommandChann
     case INCIDENT_ATTACK_NEW:
       if (silent_for >= over_after) {
         attack.state = INCIDENT_OVER;   // over before we could say it began: the summary tells it all
+        logBegin(attack, kind);
       } else if (allowAlert()) {
         describe(attack, kind, TEXT_BEGINS, _now, text, sizeof(text));
         channel.alert("%s", text);
         attack.state = INCIDENT_ATTACK;
         attack.announced = true;
         attack.last_alert_at = _now;
+        logBegin(attack, kind);
       }
       break;
 
@@ -1810,6 +2043,8 @@ void GuardModule::drive(AttackLife& attack, AttackKind kind, cmdch::CommandChann
       appendBursts(attack, text, sizeof(text));
     }
     channel.alert("%s", text);
+    logBegin(attack, kind);   // (logged already, unless it went over in a way not seen above)
+    logEvent(EVENT_OVER, text, silent_for);
     attack.state = INCIDENT_FREE;
   }
 }
@@ -1823,6 +2058,12 @@ void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
   if (!_first_loop_done) {
     _first_loop_done = true;
     _autostart_at = now_millis + _start_delay;
+    // (begin() runs before the first pass, at a time the module may not know: on the unit the
+    // modules stand still while paused) the counters' clocks start from here
+    _totals_saved_at = now_millis;
+    if (_since.pending) {
+      _since.began_millis = now_millis;
+    }
   }
   // (int32_t) difference stays correct when millis() wraps around
   if (_autostart_pending && (int32_t)(now_millis - _autostart_at) >= 0) {
@@ -1838,12 +2079,16 @@ void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     }
   }
 
+  settleSince();
+  saveTotalsWhenDue();
+
   if (!_running) {
     return;
   }
   if (now_millis - _taken_at >= TAKE_INTERVAL_MILLIS) {
     _taken_at = now_millis;
     takeFromRadio();
+    addWatchingTime();
     if (_scanning && now_millis - _scan_started >= SCAN_MILLIS) {
       if (_backend.closeNetworkScan()) {
         finishScan(channel);

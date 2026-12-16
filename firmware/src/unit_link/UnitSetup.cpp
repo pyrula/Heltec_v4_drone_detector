@@ -14,6 +14,8 @@
 
 #include "../cmd_channel/ModuleVersion.h"
 #include "../detector/DetectorSetup.h"
+#include "../guard/GuardLog.h"
+#include "LinkEvents.h"
 #include "LinkModules.h"
 #include "LinkNodes.h"
 #include "LinkWiring.h"
@@ -212,10 +214,12 @@ cmdch::Module* setupUnitSwitch(cmdch::Module* detector, cmdch::Module* guard, cm
 
   uint8_t* queue = (uint8_t*)allocateForGood(UNIT_QUEUE_SIZE);
   uint8_t* scratch = (uint8_t*)allocateForGood(scratch_size);
+  uint8_t* deferred = (uint8_t*)allocateForGood(unitlink::MIRRORED_DEFERRED_TOTAL);
   void* mirror_memory = allocateForGood(sizeof(unitlink::MirrorHost));
   void* node_memory = allocateForGood(sizeof(unitlink::HostNode));
   void* switch_memory = allocateForGood(sizeof(unitlink::UnitSwitch));
-  if (queue == NULL || scratch == NULL || mirror_memory == NULL || node_memory == NULL || switch_memory == NULL) {
+  if (queue == NULL || scratch == NULL || deferred == NULL || mirror_memory == NULL || node_memory == NULL ||
+      switch_memory == NULL) {
     return NULL;
   }
 
@@ -237,8 +241,15 @@ cmdch::Module* setupUnitSwitch(cmdch::Module* detector, cmdch::Module* guard, cm
                                                scratch, scratch_size);
   unitlink::HostNode* node = new (node_memory)
       unitlink::HostNode(port, queue, UNIT_QUEUE_SIZE, MODULE_VERSION, max_message_len, first_session, sink);
+  mirror->setDeferredMemory(deferred, unitlink::MIRRORED_DEFERRED_TOTAL);   // the counters the unit writes often
   node->attachFiles(*mirror);
   node->attachContext(*position, *clock);
+  // The unit's guard logs into the log kept here.
+  guard::GuardLog* log = guardLog();
+  void* intake_memory = log != NULL ? allocateForGood(sizeof(unitlink::EventIntake)) : NULL;
+  if (intake_memory != NULL) {
+    node->attachEvents(*new (intake_memory) unitlink::EventIntake(*log));
+  }
   node->attachModules(switched, unitlink::SWITCHED_MODULE_COUNT);
 
   // This board's radio, which the unit uses for the 2.4 GHz band while the modules here are

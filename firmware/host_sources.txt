@@ -13,6 +13,7 @@ unit_link/LinkSession.cpp
 unit_link/LinkNodes.cpp
 unit_link/LinkFiles.cpp
 unit_link/LinkRadio.cpp
+unit_link/LinkEvents.cpp
 unit_link/UnitFlasher.cpp
 detector/DetectorModule.cpp
 detector/Tracker.cpp
@@ -20,7 +21,10 @@ detector/DronePatterns.cpp
 detector/RemoteId.cpp
 detector/SealedRecord.cpp
 detector/SealedStore.cpp
+detector/StatsStore.cpp
+detector/TimeText.cpp
 guard/GuardFrames.cpp
+guard/GuardLog.cpp
 guard/GuardModule.cpp
 guard/GuardNetworks.cpp
 guard/GuardStore.cpp

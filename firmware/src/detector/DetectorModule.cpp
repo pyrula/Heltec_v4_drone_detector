@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "RemoteIdSamples.h"
+#include "TimeText.h"
 
 namespace det {
 
@@ -166,9 +167,13 @@ DetectorModule::DetectorModule(ScanBackend& backend, SettingsStore& store, Track
       _wifi_active(false), _ble_active(false), _now(0), _started_at(0), _first_loop_done(false),
       _autostart_pending(false), _autostart_at(0), _rate_sample_at(0), _wifi_rate(0), _ble_rate(0),
       _rid_decoded(0), _rid_rejected(0), _saved_log_revision(0), _log_change_pending(false), _log_changed_at(0),
-      _log_saved_before(false), _log_saved_at(0), _log_save_failed(false), _alerts_sent(0),
-      _budget(&_own_budget), _wanted(false), _paused(false), _resumed(false),
+      _log_saved_before(false), _log_saved_at(0), _log_save_failed(false), _alerts_sent(0), _stats(NULL),
+      _stats_save_millis(STATS_SAVE_MILLIS), _totals_changed(false), _totals_saved_at(0),
+      _totals_save_failed(false), _counted_at(0), _counted_millis(0), _rid_decoded_counted(0),
+      _rid_rejected_counted(0), _budget(&_own_budget), _wanted(false), _paused(false), _resumed(false),
       _start_delay(AUTOSTART_DELAY_MILLIS) {
+  memset(_totals, 0, sizeof(_totals));
+  _since.begin(0, 0);
   memset(_ignored.entries, 0, sizeof(_ignored.entries));
   memset(&_frame, 0, sizeof(_frame));
   memset(_log_blob, 0, sizeof(_log_blob));
@@ -186,6 +191,7 @@ void DetectorModule::begin() {
   _saved_log_revision = _tracker.logRevision();
   _autostart_pending = _settings.autostart;
   _wanted = _settings.autostart;
+  loadTotals();
 }
 
 void DetectorModule::pause() {
@@ -200,6 +206,9 @@ void DetectorModule::pause() {
   if (revision != _saved_log_revision) {
     saveLog(revision);   // without the usual delays: the other board reads the file next
   }
+  if (_totals_changed) {
+    saveTotals();   // (stop() has written them when it ran: this is for a reset while off)
+  }
   _paused = true;
 }
 
@@ -211,6 +220,9 @@ void DetectorModule::resume(bool work) {
 
   // Everything that came from the files is read again: the other board may have changed it.
   _store.reopen();
+  if (_stats != NULL) {
+    _stats->reopen();
+  }
   _settings = Settings();
   _ignored.count = 0;
   memset(_ignored.entries, 0, sizeof(_ignored.entries));
@@ -239,6 +251,7 @@ void DetectorModule::help(cmdch::Reply& reply) {
   reply.line("det - detection state; det on|off");
   reply.line("det list [n] - drones heard now");
   reply.line("det log [all|clear] - past detections");
+  reply.line("det stats [reset] - counters since the last reset");
   reply.line("det autostart on|off; det update <s>|off");
   reply.line("det possible on|off - WiFi that looks like a drone");
   reply.line("det ignore [n|clear] - possible drones not to report");
@@ -259,11 +272,16 @@ bool DetectorModule::start() {
     _backend.readCounters(_rate_previous);
     _wifi_rate = 0;
     _ble_rate = 0;
+    countSince(_now);
   }
   return _running;
 }
 
 void DetectorModule::stop() {
+  if (_running) {
+    addToTotals();
+    saveTotals();   // the other board, or the next start, goes on from here
+  }
   if (_wifi_active) {
     _backend.stopWifi();
   }
@@ -318,14 +336,20 @@ void DetectorModule::showStatus(cmdch::Reply& reply) {
   formatDuration((_now - _started_at) / 1000, running_for, sizeof(running_for));
   reply.printf("detect ON, autostart %s, running %s", onOff(_settings.autostart), running_for);
 
+  // The counts are those since the last 'det stats reset', over restarts and both boards.
+  addToTotals();
+  char counting[96];
+  describeCounting(counting, sizeof(counting));
+  reply.line(counting);
+
   ScanCounters counters;
   _backend.readCounters(counters);
 
   if (_wifi_active) {
-    reply.printf("wifi: %u frames, %u beacons, %u/s", (unsigned)counters.wifi_frames,
-                 (unsigned)counters.wifi_beacons, (unsigned)_wifi_rate);
-    if (counters.wifi_5ghz) {   // a radio for both bands: how much of that came from 5 GHz
-      reply.printf("wifi 5 GHz: %u frames", (unsigned)counters.wifi_frames_5ghz);
+    reply.printf("wifi: %u frames, %u beacons, %u/s", (unsigned)_totals[TOTAL_WIFI_FRAMES],
+                 (unsigned)_totals[TOTAL_WIFI_BEACONS], (unsigned)_wifi_rate);
+    if (counters.wifi_5ghz || _totals[TOTAL_WIFI_5GHZ] > 0) {   // how much of that came from 5 GHz
+      reply.printf("wifi 5 GHz: %u frames", (unsigned)_totals[TOTAL_WIFI_5GHZ]);
     }
   } else if (!_settings.wifi_enabled) {
     reply.line("wifi: off");
@@ -334,14 +358,15 @@ void DetectorModule::showStatus(cmdch::Reply& reply) {
   }
 
   if (_ble_active && _backend.bleError()[0] == 0) {
-    reply.printf("ble: %u adverts, %u/s", (unsigned)counters.ble_adverts, (unsigned)_ble_rate);
+    reply.printf("ble: %u adverts, %u/s", (unsigned)_totals[TOTAL_BLE_ADVERTS], (unsigned)_ble_rate);
   } else if (!_settings.ble_enabled) {
     reply.line("ble: off");
   } else {
     reply.printf("ble: unavailable (%s)", _backend.bleError());
   }
 
-  reply.printf("rid: %u decoded, %u rejected", (unsigned)_rid_decoded, (unsigned)_rid_rejected);
+  reply.printf("rid: %u decoded, %u rejected", (unsigned)_totals[TOTAL_RID_DECODED],
+               (unsigned)_totals[TOTAL_RID_REJECTED]);
   int drones = _tracker.visibleCount(TRACK_REMOTE_ID);
   int possible = _tracker.visibleCount(TRACK_NETWORK);
   char now_text[48];
@@ -351,7 +376,7 @@ void DetectorModule::showStatus(cmdch::Reply& reply) {
   } else if (possible > 0) {
     appendText(now_text, sizeof(now_text), used, ", %d possible", possible);
   }
-  reply.printf("%s | alerts: %u", now_text, (unsigned)_alerts_sent);
+  reply.printf("%s | alerts: %u", now_text, (unsigned)_totals[TOTAL_ALERTS]);
 
   // How full the queue between the radio and the main loop has been: the firmware's own
   // pauses (it rewrites its contact file in the main loop) show up here.
@@ -365,6 +390,9 @@ void DetectorModule::showStatus(cmdch::Reply& reply) {
   }
   if (_tracker.ignoredFrames() > 0) {
     reply.printf("table full: %u frames ignored", (unsigned)_tracker.ignoredFrames());
+  }
+  if (_totals_save_failed) {
+    reply.line("counters NOT saved: storage error");
   }
   if (_log_save_failed) {
     reply.line("log NOT saved: storage error");
@@ -604,6 +632,8 @@ bool DetectorModule::allowAlert() {
     return false;
   }
   _alerts_sent++;
+  _totals[TOTAL_ALERTS]++;
+  _totals_changed = true;
   return true;
 }
 
@@ -666,6 +696,140 @@ void DetectorModule::saveLog(uint32_t revision) {
   _log_change_pending = false;
   _log_saved_before = true;
   _log_saved_at = _now;
+}
+
+/* ------------------------------ counters kept in flash ------------------------------ */
+
+void DetectorModule::loadTotals() {
+  bool stored = _stats != NULL && _stats->load(STATS_PART_DETECTOR, _totals, DETECTOR_TOTAL_COUNT);
+  if (stored) {
+    _since.epoch = _totals[TOTAL_SINCE];   // 0: began while the clock was not set; estimated once it is
+    _since.pending = false;
+    _totals_changed = false;
+  } else {
+    memset(_totals, 0, sizeof(_totals));
+    _since.begin(_now, _clock.epochSeconds());
+    _totals[TOTAL_SINCE] = _since.epoch;
+    _totals_changed = _stats != NULL;
+  }
+  _totals_saved_at = _now;
+  _totals_save_failed = false;
+}
+
+void DetectorModule::countSince(uint32_t now_millis) {
+  _backend.readCounters(_counted);
+  _counted_at = now_millis;
+  _counted_millis = 0;
+  _rid_decoded_counted = _rid_decoded;
+  _rid_rejected_counted = _rid_rejected;
+}
+
+// What was counted since the last time goes into the totals. A counter that went back (the
+// radio side started anew) gives nothing this time and is the new baseline.
+void DetectorModule::addToTotals() {
+  if (!_running) {
+    return;
+  }
+  ScanCounters counters;
+  _backend.readCounters(counters);
+  struct Growth {
+    DetectorTotal total;
+    uint32_t now;
+    uint32_t before;
+    bool counts;   // the radio this is about listens for the detector (the other module may use it too)
+  };
+  const Growth growths[] = {
+    { TOTAL_WIFI_FRAMES, counters.wifi_frames, _counted.wifi_frames, _wifi_active },
+    { TOTAL_WIFI_BEACONS, counters.wifi_beacons, _counted.wifi_beacons, _wifi_active },
+    { TOTAL_WIFI_5GHZ, counters.wifi_frames_5ghz, _counted.wifi_frames_5ghz, _wifi_active },
+    { TOTAL_BLE_ADVERTS, counters.ble_adverts, _counted.ble_adverts, _ble_active },
+    { TOTAL_RID_DECODED, _rid_decoded, _rid_decoded_counted, true },
+    { TOTAL_RID_REJECTED, _rid_rejected, _rid_rejected_counted, true },
+  };
+  for (size_t i = 0; i < sizeof(growths) / sizeof(growths[0]); i++) {
+    const Growth& growth = growths[i];
+    if (growth.counts && growth.now > growth.before) {
+      _totals[growth.total] += growth.now - growth.before;
+      _totals_changed = true;
+    }
+  }
+  uint32_t elapsed = _now - _counted_at + _counted_millis;
+  if (elapsed >= 1000) {
+    _totals[TOTAL_SECONDS] += elapsed / 1000;
+    _totals_changed = true;
+  }
+  _counted_millis = elapsed % 1000;
+  _counted = counters;
+  _counted_at = _now;
+  _rid_decoded_counted = _rid_decoded;
+  _rid_rejected_counted = _rid_rejected;
+}
+
+bool DetectorModule::saveTotals() {
+  _totals_changed = false;
+  _totals_saved_at = _now;
+  if (_stats == NULL) {
+    return true;
+  }
+  _totals[TOTAL_SINCE] = _since.epoch;
+  _totals_save_failed = !_stats->save(STATS_PART_DETECTOR, _totals, DETECTOR_TOTAL_COUNT);
+  return !_totals_save_failed;
+}
+
+void DetectorModule::saveTotalsWhenDue() {
+  if (_stats != NULL && _totals_changed && _now - _totals_saved_at >= _stats_save_millis) {
+    addToTotals();
+    saveTotals();
+  }
+}
+
+// "counting since 2026-12-16 21:04 UTC, detecting 3d 04h"
+void DetectorModule::describeCounting(char* dest, size_t dest_size) {
+  char detecting[16];
+  formatDuration(_totals[TOTAL_SECONDS], detecting, sizeof(detecting));
+  if (_since.epoch != 0) {
+    char when[24];
+    formatDateTime(_since.epoch, true, when, sizeof(when));
+    snprintf(dest, dest_size, "counting since %s%s UTC, detecting %s",
+             _totals[TOTAL_SINCE_ESTIMATED] != 0 ? "before " : "", when, detecting);
+  } else if (_since.pending) {
+    char counting_for[16];
+    formatDuration((_now - _since.began_millis) / 1000, counting_for, sizeof(counting_for));
+    snprintf(dest, dest_size, "counting for %s (clock not set), detecting %s", counting_for, detecting);
+  } else {
+    snprintf(dest, dest_size, "counting since: not known (clock not set), detecting %s", detecting);
+  }
+}
+
+void DetectorModule::showTotals(cmdch::Reply& reply) {
+  char counting[96];
+  describeCounting(counting, sizeof(counting));
+  reply.line(counting);
+  char five[24] = "";
+  if (_totals[TOTAL_WIFI_5GHZ] > 0) {
+    snprintf(five, sizeof(five), " (5 GHz %u)", (unsigned)_totals[TOTAL_WIFI_5GHZ]);
+  }
+  reply.printf("totals: wifi %u frames%s, ble %u adverts, rid %u decoded, %u rejected, alerts %u",
+               (unsigned)_totals[TOTAL_WIFI_FRAMES], five, (unsigned)_totals[TOTAL_BLE_ADVERTS],
+               (unsigned)_totals[TOTAL_RID_DECODED], (unsigned)_totals[TOTAL_RID_REJECTED],
+               (unsigned)_totals[TOTAL_ALERTS]);
+}
+
+void DetectorModule::statsCommand(const char* argument, cmdch::Reply& reply) {
+  if (*argument == 0) {
+    addToTotals();
+    showTotals(reply);
+    return;
+  }
+  if (strcmp(argument, "reset") != 0) {
+    reply.line("Usage: det stats [reset]");
+    return;
+  }
+  memset(_totals, 0, sizeof(_totals));
+  _since.begin(_now, _clock.epochSeconds());
+  countSince(_now);
+  _totals_changed = true;
+  reply.printf("Detect counters reset%s", saveTotals() ? "" : " (NOT saved: storage error)");
 }
 
 /* ------------------------------------ self-test ------------------------------------ */
@@ -871,6 +1035,10 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
     showChannels(reply);
     return true;
   }
+  if (strcmp(sub, "stats") == 0) {
+    statsCommand(value, reply);
+    return true;
+  }
   if (strcmp(sub, "selftest") == 0) {
     selfTest(reply);
     return true;
@@ -905,7 +1073,7 @@ bool DetectorModule::handleCommand(const char* command, const char* args, cmdch:
     return true;
   }
 
-  reply.line("Usage: det [on|off|list|log|ch|selftest] | det autostart|wifi|ble|possible on|off | "
+  reply.line("Usage: det [on|off|list|log|ch|stats|selftest] | det autostart|wifi|ble|possible on|off | "
              "det update <s>|off | det ignore [n|clear] | det log [all|clear]");
   return true;
 }
@@ -919,6 +1087,12 @@ void DetectorModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
   if (!_first_loop_done) {
     _first_loop_done = true;
     _autostart_at = now_millis + _start_delay;
+    // (begin() runs before the first pass, at a time the module may not know: on the unit the
+    // modules stand still while paused) the counters' clocks start from here
+    _totals_saved_at = now_millis;
+    if (_since.pending) {
+      _since.began_millis = now_millis;
+    }
   }
 
   // (int32_t) difference stays correct when millis() wraps around
@@ -937,6 +1111,21 @@ void DetectorModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
   }
 
   saveLogWhenDue();   // also when detection is off: switching it off ends the open entries
+
+  // A count that began while the clock was not set gets its start once the clock is set.
+  if (_since.epoch == 0) {
+    uint32_t epoch_now = _clock.epochSeconds();
+    if (_since.settle(now_millis, epoch_now)) {
+      _totals_changed = true;
+    } else if (epoch_now != 0 && !_since.pending) {
+      // begun in an earlier run: it is at least as old as the time spent detecting since
+      addToTotals();
+      _since.epoch = epoch_now > _totals[TOTAL_SECONDS] ? epoch_now - _totals[TOTAL_SECONDS] : 1;
+      _totals[TOTAL_SINCE_ESTIMATED] = 1;
+      _totals_changed = true;
+    }
+  }
+  saveTotalsWhenDue();
 
   if (!_running) {
     return;
@@ -957,6 +1146,7 @@ void DetectorModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
     _ble_rate = (uint32_t)((uint64_t)(counters.ble_adverts - _rate_previous.ble_adverts) * 1000 / elapsed);
     _rate_previous = counters;
     _rate_sample_at = now_millis;
+    addToTotals();
   }
 }
 

@@ -4,6 +4,7 @@
 #include "../cmd_channel/CommandChannel.h"
 #include "RemoteId.h"
 #include "ScanBackend.h"
+#include "StatsStore.h"
 #include "Tracker.h"
 
 // The "det" commands of the command channel: WiFi/Bluetooth detection.
@@ -12,6 +13,7 @@
 //   det on | off            start / stop listening (not kept across a reboot)
 //   det list [n]            drones heard now; with a number, everything known about one
 //   det log [all | clear]   past detections, newest first; kept in flash, so they survive a restart
+//   det stats [reset]       the counters since they were last reset (kept in flash); reset them
 //   det autostart on | off  whether detection starts by itself after a reboot (stored)
 //   det update <s> | off    how often a drone that stays in range is reported again (stored)
 //   det wifi on | off       use the WiFi radio (stored)
@@ -43,12 +45,34 @@ const int LOG_LINES_DEFAULT = 5;
 const uint32_t LOG_SAVE_DELAY_MILLIS = 2000;
 const uint32_t LOG_SAVE_INTERVAL_MILLIS = 30000;
 
+// The counters kept across restarts (StatsStore), in the order they are stored.
+enum DetectorTotal {
+  TOTAL_SINCE = 0,      // when counting began, seconds since 1970; 0 = not known
+  TOTAL_SECONDS,        // time spent detecting
+  TOTAL_WIFI_FRAMES,
+  TOTAL_WIFI_BEACONS,
+  TOTAL_WIFI_5GHZ,      // of the WiFi frames, those from the 5 GHz band
+  TOTAL_BLE_ADVERTS,
+  TOTAL_RID_DECODED,
+  TOTAL_RID_REJECTED,
+  TOTAL_ALERTS,
+  TOTAL_SINCE_ESTIMATED,   // 1: the start was found out afterwards, from the detecting time (it is at least that old)
+  DETECTOR_TOTAL_COUNT,
+};
+
 class DetectorModule : public cmdch::Module {
 public:
   DetectorModule(ScanBackend& backend, SettingsStore& store, Tracker& tracker, PositionSource& position,
                  TimeSource& clock);
 
   void begin();   // loads the settings and the saved log; call once at boot
+
+  // Keeps the counters across restarts in 'store', written this often while detecting (and
+  // when detection stops). Without it they count from the start of the board.
+  void attachStats(StatsStore& store, uint32_t save_millis = STATS_SAVE_MILLIS) {
+    _stats = &store;
+    _stats_save_millis = save_millis;
+  }
 
   // The work moves to the detector unit and back, see cmdch::Module.
   // pause() also writes the log at once: the other board reads it next.
@@ -74,12 +98,22 @@ public:
   uint32_t alertCount() const override { return _alerts_sent; }
   bool describeState(char* text, size_t size) const override;
   const Tracker& tracker() const { return _tracker; }
+  // The counters since the last reset (see DetectorTotal), up to the latest loop() pass.
+  uint32_t total(DetectorTotal which) const { return _totals[which]; }
 
 private:
   bool start();
   void stop();
   void describeStart(char* dest, size_t dest_size) const;
   void showStatus(cmdch::Reply& reply);
+  void showTotals(cmdch::Reply& reply);
+  void describeCounting(char* dest, size_t dest_size);
+  void statsCommand(const char* argument, cmdch::Reply& reply);
+  void loadTotals();
+  void countSince(uint32_t now_millis);   // new baselines: what was counted until now is in the totals
+  void addToTotals();
+  bool saveTotals();
+  void saveTotalsWhenDue();
   void showChannels(cmdch::Reply& reply);
   void showList(const char* argument, cmdch::Reply& reply);
   void showLog(const char* argument, cmdch::Reply& reply);
@@ -134,6 +168,21 @@ private:
   uint8_t _log_blob[LOG_BLOB_MAX_SIZE];   // work buffer for reading and writing the log
 
   uint32_t _alerts_sent;
+
+  // the counters kept across restarts
+  StatsStore* _stats;
+  uint32_t _stats_save_millis;
+  uint32_t _totals[DETECTOR_TOTAL_COUNT];
+  CountingStart _since;
+  bool _totals_changed;      // since they were last written
+  uint32_t _totals_saved_at;
+  bool _totals_save_failed;
+  ScanCounters _counted;     // the radio's counters as of the last addToTotals()
+  uint32_t _counted_at;
+  uint32_t _counted_millis;  // detecting time not yet a whole second in the totals
+  uint32_t _rid_decoded_counted;
+  uint32_t _rid_rejected_counted;
+
   cmdch::AlertBudget _own_budget;   // used unless a shared one is set
   cmdch::AlertBudget* _budget;
 

@@ -6,16 +6,19 @@
 
 #if defined(ESP32)
 
+#include <Arduino.h>
 #include <SPIFFS.h>
 #include <esp_heap_caps.h>
 #include <new>
 #include <target.h>   // sensors: where MeshCore keeps this node's position
 
+#include "../guard/GuardLog.h"
 #include "../guard/GuardModule.h"
 #include "../guard/GuardStore.h"
 #include "Esp32Scanner.h"
 #include "RadioShare.h"
 #include "SealedStore.h"
+#include "StatsStore.h"
 
 // Our files live next to the companion's own, in the same file system.
 // What goes into them, and how a save survives a power cut, is in SealedRecord.
@@ -61,6 +64,55 @@ private:
     }
     return true;
   }
+};
+
+// The guard's log: files that only ever grow at their end, until they are removed.
+class SpiffsLogFiles : public guard::LogFiles {
+public:
+  // One pass through the file system's list instead of a look-up per file (each costs about 0.4 s).
+  void sizes(const char* const* paths, int count, size_t* dest) override {
+    for (int i = 0; i < count; i++) {
+      dest[i] = 0;
+    }
+    File root = SPIFFS.open("/");
+    if (!root) {
+      return;
+    }
+    File file = root.openNextFile();
+    while (file) {
+      const char* path = file.path();
+      for (int i = 0; i < count; i++) {
+        if (path != NULL && strcmp(path, paths[i]) == 0) {
+          dest[i] = file.size();
+        }
+      }
+      file.close();
+      file = root.openNextFile();
+    }
+    root.close();
+  }
+
+  size_t read(const char* path, size_t offset, uint8_t* dest, size_t len) override {
+    File file = SPIFFS.open(path, "r");
+    if (!file || file.isDirectory()) {
+      return 0;
+    }
+    size_t got = file.seek(offset) ? file.read(dest, len) : 0;
+    file.close();
+    return got;
+  }
+
+  bool append(const char* path, const uint8_t* src, size_t len) override {
+    File file = SPIFFS.open(path, "a", true);
+    if (!file || file.isDirectory()) {
+      return false;
+    }
+    size_t written = file.write(src, len);
+    file.close();
+    return written == len;
+  }
+
+  bool remove(const char* path) override { return SPIFFS.remove(path); }
 };
 
 // The firmware's clock. After a power cut it starts from a fixed date in the past and
@@ -174,6 +226,51 @@ static const uint8_t RADIO_USER_GUARD = 0x02;
 static const uint8_t RADIO_USER_UNIT_FRAMES = 0x04;
 static const uint8_t RADIO_USER_UNIT_PLAIN = 0x08;
 
+// The counters of both modules, kept across restarts in one small record.
+static det::StatsStore* statsStore() {
+  static det::SealedStatsStore* store = NULL;
+  static bool tried = false;
+  if (!tried) {
+    tried = true;
+    uint8_t* work = (uint8_t*)allocateTable(det::STATS_STORE_WORK_SIZE);
+    if (work != NULL) {
+      store = createForGood<det::SealedStatsStore>(storedFiles(), work, det::STATS_STORE_WORK_SIZE);
+    }
+  }
+  return store;
+}
+
+// The guard's log, read from its files at the first call.
+guard::GuardLog* guardLog() {
+  static guard::GuardLog* log = NULL;
+  static bool tried = false;
+  if (!tried) {
+    tried = true;
+    static SpiffsLogFiles files;
+    guard::LogEntryInfo* index =
+        (guard::LogEntryInfo*)allocateTable(sizeof(guard::LogEntryInfo) * guard::LOG_INDEX_CAPACITY);
+    uint8_t* pending = (uint8_t*)allocateTable(guard::LOG_PENDING_SIZE);
+    uint8_t* cache = (uint8_t*)allocateTable(guard::LOG_CACHE_SIZE);
+    void* memory = allocateTable(sizeof(guard::GuardLog));
+    if (index == NULL || pending == NULL || cache == NULL || memory == NULL) {
+      return NULL;
+    }
+    uint16_t run = (uint16_t)(esp_random() & 0xFFFF);
+    log = new (memory) guard::GuardLog(files, ownClock(), index, guard::LOG_INDEX_CAPACITY, pending,
+                                       guard::LOG_PENDING_SIZE, cache, guard::LOG_CACHE_SIZE, run);
+    log->begin(millis());
+  }
+  return log;
+}
+
+cmdch::Module* setupGuardLogModule() {
+  guard::GuardLog* log = guardLog();
+  if (log == NULL) {
+    return NULL;
+  }
+  return createForGood<guard::GuardLogModule>(*log, ownClock());
+}
+
 det::ScanBackend* lentRadio(bool with_frames) {
   static det::RadioUser fetching(radioShare(), RADIO_USER_UNIT_FRAMES, true);
   static det::RadioUser plain(radioShare(), RADIO_USER_UNIT_PLAIN, false);
@@ -198,6 +295,9 @@ cmdch::Module* setupDetectorModule() {
   }
 
   detector_module->shareAlertBudget(alertBudget());
+  if (statsStore() != NULL) {
+    detector_module->attachStats(*statsStore());
+  }
   detector_module->begin();
   return detector_module;
 }
@@ -215,7 +315,21 @@ cmdch::Module* setupGuardModule() {
   }
 
   guard_module->shareAlertBudget(alertBudget());
+  if (statsStore() != NULL) {
+    guard_module->attachStats(*statsStore(), ownClock());
+  }
+  if (guardLog() != NULL) {
+    guard_module->attachEventLog(*guardLog());
+  }
   guard_module->begin();
+  // The log tells every start of the detector (a unit may take the work over before the guard
+  // here starts by itself): gaps in watching can be told from quiet times.
+  if (guardLog() != NULL) {
+    guardLog()->record(guard::EVENT_NOTE,
+                       guard_module->settings().autostart ? "Detector started, guard autostart on"
+                                                          : "Detector started, guard autostart off",
+                       0);
+  }
   return guard_module;
 }
 
@@ -226,6 +340,14 @@ cmdch::Module* setupDetectorModule() {
 }
 
 cmdch::Module* setupGuardModule() {
+  return NULL;
+}
+
+cmdch::Module* setupGuardLogModule() {
+  return NULL;
+}
+
+guard::GuardLog* guardLog() {
   return NULL;
 }
 
