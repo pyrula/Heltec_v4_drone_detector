@@ -317,6 +317,7 @@ void writeReport(Writer& out, const guard::WatchReport& report) {
     writeFinding(out, report.stranger[i]);
     writeFinding(out, report.weaker[i]);
     writeFinding(out, report.copied[i]);
+    writeFinding(out, report.restarted[i]);
   }
 }
 
@@ -326,6 +327,7 @@ void readReport(Reader& in, guard::WatchReport& report) {
     readFinding(in, report.stranger[i]);
     readFinding(in, report.weaker[i]);
     readFinding(in, report.copied[i]);
+    readFinding(in, report.restarted[i]);
   }
 }
 
@@ -420,6 +422,7 @@ void clearReport(guard::WatchReport& report) {
     report.stranger[i].rssi = NO_SIGNAL;
     report.weaker[i].rssi = NO_SIGNAL;
     report.copied[i].rssi = NO_SIGNAL;
+    report.restarted[i].rssi = NO_SIGNAL;
   }
 }
 
@@ -735,6 +738,7 @@ void mergeReports(guard::WatchReport& into, const guard::WatchReport& other) {
     mergeFinding(into.stranger[i], other.stranger[i]);
     mergeFinding(into.weaker[i], other.weaker[i]);
     mergeFinding(into.copied[i], other.copied[i]);
+    mergeFinding(into.restarted[i], other.restarted[i]);
   }
 }
 

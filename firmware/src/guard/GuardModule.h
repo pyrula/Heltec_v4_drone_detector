@@ -118,6 +118,10 @@ const uint32_t REMINDER_MILLIS = 300000;          // an attack that goes on is m
 const uint32_t ATTACK_MERGE_MILLIS = 600000;
 // A network whose name or channel is not known yet is asked about again after this long.
 const uint32_t NAME_ASK_MILLIS = 2000;
+// A restart of a watched network is told this long after its first transmitter came back
+// (the others usually follow within seconds), and not again for the time after.
+const uint32_t RESTART_GATHER_MILLIS = 10000;
+const uint32_t RESTART_QUIET_MILLIS = 600000;
 const int INCIDENT_CAPACITY = 8;                  // networks followed at the same time
 
 // A count over the last 5 to 10 seconds, kept in two halves.
@@ -339,6 +343,20 @@ private:
 
   WatchList _watched;
   EvilTwin _twins[WATCH_CAPACITY * TWIN_SIGN_COUNT];   // for each watched network, one for each sign
+  // A watched network that restarted: its transmitters came back with new clocks starting
+  // near zero. Told once, as a plain message (no alert), after the others had a moment to follow.
+  struct RestartNote {
+    bool pending;
+    bool told;
+    uint32_t first_at;
+    uint32_t told_at;
+    uint16_t transmitters;
+    uint8_t address[6];   // the loudest of them
+    uint8_t channel;
+    int8_t rssi;
+  };
+  RestartNote _restarts[WATCH_CAPACITY];
+  void tellRestarts(cmdch::CommandChannel& channel);
   ScanList _scan;                    // the last scan, for "guard watch <n>"
   bool _scan_valid;
   bool _scanning;

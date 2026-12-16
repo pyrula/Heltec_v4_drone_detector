@@ -18,8 +18,11 @@
 //    remembered (the usual twin is an open network: nobody but the owner knows the password);
 //  - a remembered transmitter is heard with two clocks in turns. Every announcement holds
 //    the clock of its transmitter; somebody who copies the address has another clock. A
-//    router that restarts changes its clock once; a copy next to the original gives two
-//    clocks that keep alternating.
+//    router that restarts takes on a new clock (several, when it restarts its radio more
+//    than once while it comes up) and never goes back to the old one; a copy next to the
+//    original keeps going back and forth between two clocks.
+// A new clock that starts near zero is a transmitter just switched on: told as a restart
+// of the network, which is no attack.
 //
 // As with the rest of the guard, the comparing is done where the frames arrive (the radio
 // task). No hardware dependencies.
@@ -119,16 +122,20 @@ struct WatchReport {
   WatchFinding stranger[WATCH_CAPACITY];   // the name from a transmitter that is not remembered
   WatchFinding weaker[WATCH_CAPACITY];     // a remembered transmitter with weaker protection
   WatchFinding copied[WATCH_CAPACITY];     // a remembered transmitter heard with two clocks in turns
+  WatchFinding restarted[WATCH_CAPACITY];  // a remembered transmitter with a new clock that starts near zero
 };
 
 // Two announcements are of one clock when clock minus time of reception agrees to within
 // this (as in NetworkCollector: measured 2026-12-04).
 const uint32_t WATCH_CLOCK_TOLERANCE_MICROS = 2000;
-// A copy next to the original: the clock of a transmitter changes back and forth at least
-// this often, each change no longer after the one before than the time below. A restart of
-// the router is one change.
+// A copy next to the original: the clock of a transmitter goes back to one heard before at
+// least this often, each time no longer after the one before than the time below. A new
+// clock is no such change (found on the air on 2026-12-16: a router that came up at night
+// with several new clocks within seconds was taken for a copy).
 const int WATCH_CLOCK_CHANGES = 3;
 const uint32_t WATCH_CLOCK_CHANGE_SECONDS = 30;
+// A new clock below this: the transmitter was switched on within the last ten minutes.
+const uint64_t WATCH_RESTART_CLOCK_MICROS = 600000000ull;
 
 // add() runs in the radio task, everything else in the main loop: the owner must not let
 // them run at the same time.
@@ -158,8 +165,14 @@ private:
     uint16_t last_change;     // in units of 1.024 s
   };
 
+  enum ClockSays : uint8_t {
+    CLOCK_NOTHING = 0,
+    CLOCK_COPIED,      // back to a clock heard before, often enough: a copy next to the original
+    CLOCK_RESTARTED,   // a new clock that starts near zero
+  };
+
   void noteScan(const Sighting& heard, int8_t rssi, uint8_t channel);
-  bool clockCopied(ClockTrack& track, const Sighting& heard, uint16_t now_seconds);
+  ClockSays checkClock(ClockTrack& track, const Sighting& heard, uint16_t now_seconds);
 
   WatchList _list;
   ClockTrack _clocks[WATCH_CAPACITY][WATCH_TRANSMITTERS];

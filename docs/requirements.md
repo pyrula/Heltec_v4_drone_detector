@@ -346,7 +346,8 @@ detection and still transmits nothing.
 | G-20 | `guard scan` shows the networks heard now: name, channel, signal strength, protection, number of transmitters | M | Done | The list comes after 10 s as an ordinary message: the 16 strongest networks. Names of other people's networks are shown only on this command and kept in memory until the next scan, never stored |
 | G-21 | `guard watch <n>` adds a network from that list to the watched ones, together with all its transmitters heard at that moment; `guard watch` shows the list, `guard unwatch <n>` removes one | M | Done | Up to 4 networks, up to 8 transmitters each (a router and its repeaters). Watching a network that is on the list already takes it in anew |
 | G-22 | The watch list is remembered and survives a restart and a loss of power | M | Done | In the same protected record as the settings of `guard`; a record written by version 0.3.0 is read as an empty list. Checked on the module by a restart; a loss of power during a save in the PC tests of the record |
-| G-23 | Impersonating with a copied address: a watched transmitter heard with two different clocks in turns | S | Done | Every transmitter writes its own clock into its announcements (see G-18); a copy of its address has another. An alert after 3 changes of the clock, each within 30 s of the one before; a router that restarts changes its clock once and is not reported |
+| G-23 | Impersonating with a copied address: a watched transmitter heard with two different clocks in turns | S | Done | Every transmitter writes its own clock into its announcements (see G-18); a copy of its address has another. An alert after 3 returns to a clock heard before, each within 30 s of the one before. A router that restarts takes on new clocks and never goes back to the old one: it is not reported as a copy, also when it comes up with several new clocks within seconds (seen on 2026-12-16 at night, taken for a copy before version 0.8.0) |
+| G-47 | A restart of a watched network is told as news, not as an attack | S | Done | A watched transmitter with a new clock that starts below 10 minutes was just switched on. One plain message per network (no alert: no screen, no buzzer), 10 s after the first of its transmitters came back and not again for 10 minutes: `WIFI: watched network "Home" restarted (2 transmitters started anew, … among them)` |
 | G-24 | `guard learn <n>`: a watched network is taken in anew – the transmitters heard during the next 10 s and their protection replace what was remembered | S | Done | After adding a repeater or replacing the router, so that the alert does not come back. A network that is not heard keeps what was remembered |
 
 ### Alerts and the log
@@ -487,7 +488,7 @@ name: one or two of them cause nothing.
 - G-13, G-23: only networks on the watch list are compared, and without a detector unit only in
   the 2.4 GHz band – a twin on 5 GHz is not heard then. A twin that copies the name, the address and the protection of a network
   whose real transmitter is not within hearing (switched off, or far away) has one clock and is not
-  recognised. Two clocks need both transmitters to be heard in turns, at least 3 changes within
+  recognised. Two clocks need both transmitters to be heard in turns, at least 3 returns within
   30 s each: it was checked with an access point from a computer and the copy next to it, not at the
   edge of the range. A router that changes its own address or lowers its protection (a guest
   mode, a firmware update) is reported until `guard learn`. A network with more than 8 transmitters

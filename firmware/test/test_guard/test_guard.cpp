@@ -4112,6 +4112,29 @@ TEST(WatchCollector, ARouterThatRestartsHasANewClockOnce) {
   }
   collector.take(report);
   EXPECT_EQ(0, report.copied[0].heard);
+  EXPECT_EQ(1, report.restarted[0].heard);   // told as a restart, once
+  EXPECT_EQ(0, memcmp(report.restarted[0].address, HOME.bytes, 6));
+}
+
+// Found on the air (2026-12-16, 4:09): a router that came up with several new clocks within
+// seconds - it restarted its radio more than once - was taken for a copy of itself.
+TEST(WatchCollector, ARouterThatComesUpWithSeveralNewClocksIsNoCopy) {
+  guard::WatchCollector collector;
+  collector.setWatchList(homeList());
+  guard::WatchReport report;
+  uint32_t now = 1000;
+  for (int i = 0; i < 50; i++, now += 500) {
+    collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, HOME_CLOCK, now), -48, 6, now);
+  }
+  for (int restart = 0; restart < 5; restart++) {   // five new clocks, a few seconds apart, each from zero
+    uint64_t offset = 1000000ull * (uint64_t)(restart + 1) - (uint64_t)now * 1000;   // the clock reads ~1 s now
+    for (int i = 0; i < 8; i++, now += 500) {
+      collector.add(sighting(HOME, "Home", guard::SECURITY_WPA2, offset, now), -48, 6, now);
+    }
+  }
+  collector.take(report);
+  EXPECT_EQ(0, report.copied[0].heard);
+  EXPECT_GE(report.restarted[0].heard, 1);
 }
 
 TEST(WatchCollector, ATransmitterHeardWithTwoClocksInTurnsIsACopy) {
@@ -4132,7 +4155,7 @@ TEST(WatchCollector, ATransmitterHeardWithTwoClocksInTurnsIsACopy) {
     collector.take(report);
     heard_as_copy += report.copied[0].heard;
   }
-  EXPECT_EQ(10, heard_as_copy);   // from the third change of clock on
+  EXPECT_EQ(9, heard_as_copy);   // from the third return to a clock heard before on
   EXPECT_EQ(0, memcmp(report.copied[0].address, HOME.bytes, 6));
   EXPECT_EQ(0, report.stranger[0].heard);
 
@@ -4404,8 +4427,11 @@ TEST(GuardWatch, ACopyOfATransmittersAddressIsFoundByItsSecondClock) {
     rig.advance(250);
   }
   ASSERT_EQ(rig.sink.alerts().size(), 1u);
-  EXPECT_EQ(rig.sink.alerts()[0],
-            "WIFI ATTACK: evil twin of \"Home\": copy of its transmitter 02:47:55:41:52:44 ch 6 (two clocks), rssi -33");
+  // (the signal is that of whichever of the two gave it away: the copy or the original)
+  EXPECT_EQ(rig.sink.alerts()[0].rfind(
+                "WIFI ATTACK: evil twin of \"Home\": copy of its transmitter 02:47:55:41:52:44 ch 6 (two clocks), rssi -", 0),
+            0u)
+      << rig.sink.alerts()[0];
 }
 
 TEST(GuardWatch, ACopyThatLeavesIsOverAfterTheUsualSilence) {
@@ -4432,12 +4458,21 @@ TEST(GuardWatch, ARouterThatRestartsIsNoEvilTwin) {
   WatchRig rig;
   rig.watchHome();
   rig.advanceWithHome(20000);
+  size_t before = rig.sink.messages.size();
   for (int i = 0; i < 240; i++) {   // the router came back with its clock at zero; the repeater went on
     rig.radio.hearSighting(rig.now, HOME, "Home", guard::SECURITY_WPA2, 5000000, 6, -48);
     rig.radio.hearSighting(rig.now, REPEATER, "Home", guard::SECURITY_WPA2, REPEATER_CLOCK, 11, -70);
     rig.advance(500);
   }
   EXPECT_TRUE(rig.sink.alerts().empty());
+  // it is told, once, as news and not as an alert
+  std::vector<std::string> told;
+  for (size_t i = before; i < rig.sink.messages.size(); i++) {
+    told.push_back(rig.sink.messages[i].text);
+    EXPECT_FALSE(rig.sink.messages[i].is_alert);
+  }
+  ASSERT_EQ(told.size(), 1u);
+  EXPECT_EQ(told[0], "WIFI: watched network \"Home\" restarted (its transmitter 02:47:55:41:52:44 ch 6 started anew)");
 }
 
 TEST(GuardWatch, EverySignIsToldByItself) {

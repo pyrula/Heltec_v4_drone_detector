@@ -696,6 +696,7 @@ GuardModule::GuardModule(det::ScanBackend& backend, GuardStore& store)
       _paused(false), _resumed(false), _start_delay(GUARD_AUTOSTART_DELAY_MILLIS) {
   memset(&_watched, 0, sizeof(_watched));
   memset(_twins, 0, sizeof(_twins));
+  memset(_restarts, 0, sizeof(_restarts));
   memset(&_scan, 0, sizeof(_scan));
   memset(_incidents, 0, sizeof(_incidents));
   memset(&_many, 0, sizeof(_many));
@@ -840,6 +841,7 @@ void GuardModule::stop() {
   memset(&_fakes, 0, sizeof(_fakes));
   memset(_tools, 0, sizeof(_tools));
   memset(_twins, 0, sizeof(_twins));
+  memset(_restarts, 0, sizeof(_restarts));
   _scanning = false;   // a scan that was running gives no list
   _scan_valid = false;
   _learn_index = -1;
@@ -1577,6 +1579,52 @@ void GuardModule::absorbWatch(const WatchReport& report) {
       }
       comesBack(twin);   // it is back before we said it was over
     }
+
+    const WatchFinding& restarted = report.restarted[i];
+    if (restarted.heard > 0) {
+      RestartNote& note = _restarts[i];
+      if (!note.pending && (!note.told || _now - note.told_at >= RESTART_QUIET_MILLIS)) {
+        memset(&note, 0, sizeof(note));
+        note.pending = true;
+        note.first_at = _now;
+        note.rssi = -128;
+      }
+      if (note.pending) {
+        note.transmitters = (uint16_t)(note.transmitters + restarted.heard);
+        if (restarted.rssi >= note.rssi) {
+          note.rssi = restarted.rssi;
+          memcpy(note.address, restarted.address, 6);
+          note.channel = restarted.channel;
+        }
+      }
+    }
+  }
+}
+
+// 'WIFI: watched network "Home" restarted (its transmitter AA:BB:CC:DD:EE:FF ch 6 started anew)'
+void GuardModule::tellRestarts(cmdch::CommandChannel& channel) {
+  for (uint8_t i = 0; i < _watched.count && i < WATCH_CAPACITY; i++) {
+    RestartNote& note = _restarts[i];
+    if (!note.pending || _now - note.first_at < RESTART_GATHER_MILLIS) {
+      continue;
+    }
+    char address[18];
+    char where[12] = "";
+    formatAddress(note.address, address, sizeof(address));
+    if (channelKnown(note.channel)) {
+      snprintf(where, sizeof(where), " ch %u", (unsigned)note.channel);
+    }
+    cmdch::Reply message(channel.sink(), channel.maxMessageLen(), false);   // news, not an attack
+    if (note.transmitters <= 1) {
+      message.printf("WIFI: watched network \"%s\" restarted (its transmitter %s%s started anew)",
+                     _watched.networks[i].name, address, where);
+    } else {
+      message.printf("WIFI: watched network \"%s\" restarted (%u transmitters started anew, %s%s among them)",
+                     _watched.networks[i].name, (unsigned)note.transmitters, address, where);
+    }
+    note.pending = false;
+    note.told = true;
+    note.told_at = _now;
   }
 }
 
@@ -1826,6 +1874,7 @@ void GuardModule::loop(cmdch::CommandChannel& channel, uint32_t now_millis) {
   for (int i = 0; i < WATCH_CAPACITY * TWIN_SIGN_COUNT; i++) {
     drive(_twins[i], ATTACK_EVIL_TWIN, channel);
   }
+  tellRestarts(channel);
   for (int i = 0; i < TOOL_CAPACITY; i++) {
     drive(_tools[i], TOOL_NEARBY, channel);
   }

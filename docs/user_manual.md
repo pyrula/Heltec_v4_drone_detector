@@ -506,6 +506,7 @@ Counters start from zero.
 | First `DRONE noID-…`, then the same drone with its identifier | The first Bluetooth message carried no identifier yet; the two become one object |
 | Several alerts at once after connecting the phone | They waited in the queue while the phone was away |
 | `evil twin` alerts about your own network | The network changed (repeater, new router, security setting), or a detector unit was added and now hears its 5 GHz transmitters: `guard learn <n>` |
+| `WIFI: watched network "…" restarted (…)` | Not an alert: the router of a watched network was switched on again (a restart, an update by the provider at night). Nothing to do |
 | `Detector unit does not answer: …` | The unit is not found after the start: check its wires and its power. If it was removed for good: `unit forget` |
 | `Detector unit lost: …`, again and again | The unit restarts or hangs: `unit` shows why it last restarted. A weak supply shows as `brownout` |
 | `Detector unit is waking up: send the command again.` | Three commands came while the unit, switched off with detection off, was starting: send the last one again |

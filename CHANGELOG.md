@@ -27,6 +27,13 @@ All notable changes to this project are listed here. The format follows
   The first burst is reported at once, as before. Seen in one night: a neighbour's router sent a
   device off every 50 s for 76 minutes and gave 184 alerts; the same case gives about 17 now.
   On the bench, 4 bursts 46 s apart: one alert and one summary. Other kinds of attack unchanged.
+- **A restart of a watched network is news, not an evil twin** (G-23, G-47). A copy of a
+  transmitter's address shows as the transmitter going back and forth between two clocks; a new
+  clock alone no longer counts as such a change. A router that came up at night with several new
+  clocks within seconds had been reported as `evil twin … copy of its transmitter (two clocks)`.
+  A watched transmitter whose new clock starts below 10 minutes was just switched on: one plain
+  message (no alert) per network, `WIFI: watched network "Home" restarted (…)`. A copy is found
+  one change of clock later than before, within a second when both are heard.
 - **MeshCore's queue of unread messages moved to external RAM, and holds 512 messages instead of
   256.** It took 45 kB of the internal RAM, the scarce one; the patch of MeshCore now allocates
   it in PSRAM (90 kB of 2 MB). Free internal memory in the Bluetooth version with a detector unit:

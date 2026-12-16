@@ -198,6 +198,7 @@ static void forget(WatchReport& report) {
     report.stranger[i].rssi = NO_SIGNAL;
     report.weaker[i].rssi = NO_SIGNAL;
     report.copied[i].rssi = NO_SIGNAL;
+  report.restarted[i].rssi = NO_SIGNAL;
   }
 }
 
@@ -326,7 +327,8 @@ static bool sameClock(uint32_t a, uint32_t b) {
 // Is this transmitter heard with two clocks in turns? True for the announcement that
 // changes the clock once more (not for those in between): when the copy leaves, the changes
 // stop at once.
-bool WatchCollector::clockCopied(ClockTrack& track, const Sighting& heard, uint16_t now_seconds) {
+WatchCollector::ClockSays WatchCollector::checkClock(ClockTrack& track, const Sighting& heard,
+                                                     uint16_t now_seconds) {
   uint32_t offset = (uint32_t)heard.clock - heard.received_micros;
   int which = -1;
   for (int k = 0; k < 2; k++) {
@@ -340,13 +342,19 @@ bool WatchCollector::clockCopied(ClockTrack& track, const Sighting& heard, uint1
       track.offset[0] = offset;
       track.latest = 0;
       track.changes = 0;
-      return false;
+      return CLOCK_NOTHING;
     }
     // A clock not heard under this address so far: it takes the place of the one that is
     // not the latest (a restart of the router, a clock that drifted while it was not heard,
-    // or the first sign of a copy).
+    // or the first sign of a copy). By itself it is no sign of a copy: that shows when the
+    // transmitter goes back to a clock heard before.
     which = 1 - track.latest;
     track.known[which] = true;
+    track.offset[which] = offset;
+    track.latest = (uint8_t)which;
+    track.changes = 0;
+    track.last_change = now_seconds;
+    return heard.clock < WATCH_RESTART_CLOCK_MICROS ? CLOCK_RESTARTED : CLOCK_NOTHING;
   }
   track.offset[which] = offset;   // follows a clock that runs a little faster or slower than ours
 
@@ -359,7 +367,7 @@ bool WatchCollector::clockCopied(ClockTrack& track, const Sighting& heard, uint1
   } else if (track.changes > 0 && long_ago) {
     track.changes = 0;   // it stayed with one clock: whatever that was, it is over
   }
-  return changed && track.changes >= WATCH_CLOCK_CHANGES;
+  return changed && track.changes >= WATCH_CLOCK_CHANGES ? CLOCK_COPIED : CLOCK_NOTHING;
 }
 
 static void note(WatchFinding& finding, const Sighting& heard, int8_t rssi, uint8_t channel) {
@@ -400,8 +408,11 @@ void WatchCollector::add(const Sighting& heard, int8_t rssi, uint8_t channel, ui
       if (heard.security < network.security) {
         note(_noticed.weaker[i], heard, rssi, channel);
       }
-      if (clockCopied(_clocks[i][transmitter], heard, now_seconds)) {
+      ClockSays clock = checkClock(_clocks[i][transmitter], heard, now_seconds);
+      if (clock == CLOCK_COPIED) {
         note(_noticed.copied[i], heard, rssi, channel);
+      } else if (clock == CLOCK_RESTARTED) {
+        note(_noticed.restarted[i], heard, rssi, channel);
       }
     }
     break;   // a name is on the list once

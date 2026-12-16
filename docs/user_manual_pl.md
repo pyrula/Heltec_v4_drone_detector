@@ -509,6 +509,7 @@ zaczynają od zera.
 | Alert bez odległości i kierunku | Płytka nie wie, gdzie jest: ustaw pozycję w aplikacji albo poczekaj na GPS |
 | Najpierw `DRONE noID-…`, potem ten sam dron z identyfikatorem | Pierwszy komunikat Bluetooth nie zawierał jeszcze identyfikatora; oba stają się jednym obiektem |
 | Kilka alertów naraz po połączeniu telefonu | Czekały w kolejce, gdy telefon był rozłączony |
+| `WIFI: watched network "…" restarted (…)` | To nie alert: router pilnowanej sieci uruchomił się ponownie (restart, nocna aktualizacja od dostawcy). Nic nie trzeba robić |
 | Alerty `evil twin` o własnej sieci | Sieć się zmieniła (wzmacniacz, nowy router, ustawienie zabezpieczeń) albo dołożono jednostkę detektora, która słyszy teraz jej nadajniki 5 GHz: `guard learn <n>` |
 | `Detector unit does not answer: …` | Jednostka nie została znaleziona po starcie: sprawdź jej przewody i zasilanie. Jeśli została usunięta na stałe: `unit forget` |
 | `Detector unit lost: …`, raz po raz | Jednostka restartuje się albo zawiesza: `unit` pokazuje, dlaczego ostatnio wystartowała. Słabe zasilanie widać jako `brownout` |
